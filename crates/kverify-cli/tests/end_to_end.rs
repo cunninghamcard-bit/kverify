@@ -812,5 +812,51 @@ fn verify_cross_ecosystem_launch_and_frame_abi_contracts() {
     .expect("ascend c TilingData i64 safe check");
     assert_eq!(cce_tiling_i64.verdict, Verdict::Proved);
     assert!(cce_tiling_i64.findings.is_empty());
+
+    let cuda_2d_race = verify_ir_file(
+        &cuda_dir.join("cuda_2d_grid_write_race.ptx"),
+        &cuda_dir.join("cuda_2d_grid_write.contract.json"),
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("cuda 2d inter-cta write race check");
+    assert_eq!(cuda_2d_race.verdict, Verdict::Refuted);
+    let race_f = cuda_2d_race
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "INTER_BLOCK_PHYSICAL_WRITE_RACE")
+        .expect("expected INTER_BLOCK_PHYSICAL_WRITE_RACE on 2D grid");
+    let cx1 = *race_f.witness.get("ctaid_x_1").expect("ctaid_x_1");
+    let cx2 = *race_f.witness.get("ctaid_x_2").expect("ctaid_x_2");
+    let cy1 = *race_f.witness.get("ctaid_y_1").expect("ctaid_y_1");
+    let cy2 = *race_f.witness.get("ctaid_y_2").expect("ctaid_y_2");
+    assert!(cx1 != cx2 || cy1 != cy2);
+
+    let cuda_2d_safe = verify_ir_file(
+        &cuda_dir.join("cuda_2d_grid_write_strided.ptx"),
+        &cuda_dir.join("cuda_2d_grid_write.contract.json"),
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("cuda 2d strided write safe check");
+    assert_eq!(cuda_2d_safe.verdict, Verdict::Proved);
+    assert!(cuda_2d_safe.findings.is_empty());
+
+    let unbound_param = verify_ir_file(
+        &cuda_dir.join("real_cuda_int64_safe.ptx"),
+        &cuda_dir.join("cuda_unbound_live_scalar.contract.json"),
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("fail-closed unbound live scalar parameter check");
+    assert_eq!(unbound_param.verdict, Verdict::Unknown);
+    assert_eq!(unbound_param.exit_code, 2);
+    assert!(unbound_param
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "UNSUPPORTED_IR_CONSTRUCT"));
 }
 

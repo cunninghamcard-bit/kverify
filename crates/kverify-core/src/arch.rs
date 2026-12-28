@@ -34,6 +34,8 @@ pub struct HardwareSpec {
     pub execution_model: String,
     pub physical_cores: i64,
     pub sub_cores_per_core: i64,
+    pub warp_threads: i64,
+    pub vector_repeat_bytes: i64,
     pub dma_min_granularity_bytes: i64,
     pub dcache_line_bytes: i64,
     pub units: Vec<String>,
@@ -43,6 +45,12 @@ pub struct HardwareSpec {
     pub sram_pools: BTreeMap<String, SramPoolSpec>,
     pub semaphores: BTreeMap<String, SemaphoreSpec>,
     pub coherence_rules: Vec<CoherenceRule>,
+}
+
+impl HardwareSpec {
+    pub fn sram_alignment(&self, space: &str) -> Option<i64> {
+        self.sram_pools.get(space).map(|p| p.alignment_bytes)
+    }
 }
 
 fn req_key<'a>(
@@ -77,6 +85,8 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
             "execution_model",
             "physical_cores",
             "sub_cores_per_core",
+            "warp_threads",
+            "vector_repeat_bytes",
             "dma_min_granularity_bytes",
             "dcache_line_bytes",
             "units",
@@ -98,9 +108,16 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
     let execution_model = req_key(&root, "execution_model", ctx)?.as_str()?.to_string();
     let physical_cores = req_key(&root, "physical_cores", ctx)?.as_int()?;
     let sub_cores_per_core = req_key(&root, "sub_cores_per_core", ctx)?.as_int()?;
+    let warp_threads = req_key(&root, "warp_threads", ctx)?.as_int()?;
+    let vector_repeat_bytes = req_key(&root, "vector_repeat_bytes", ctx)?.as_int()?;
     let dma_min_granularity_bytes = req_key(&root, "dma_min_granularity_bytes", ctx)?.as_int()?;
     let dcache_line_bytes = req_key(&root, "dcache_line_bytes", ctx)?.as_int()?;
-    if physical_cores < 1 || sub_cores_per_core < 1 || dma_min_granularity_bytes < 1 {
+    if physical_cores < 1
+        || sub_cores_per_core < 1
+        || warp_threads < 1
+        || vector_repeat_bytes < 0
+        || dma_min_granularity_bytes < 1
+    {
         return Err(format!("Invalid hardware numeric bounds in {}", ctx));
     }
 
@@ -194,6 +211,8 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
         execution_model,
         physical_cores,
         sub_cores_per_core,
+        warp_threads,
+        vector_repeat_bytes,
         dma_min_granularity_bytes,
         dcache_line_bytes,
         units,

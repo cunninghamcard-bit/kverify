@@ -234,7 +234,7 @@ fn extract_bracket_regs(op: &str, shared_buffers: &BTreeSet<String>, contract: &
     regs
 }
 
-fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Vec<String> {
+fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<String>, String> {
     let mut entries: Vec<(usize, String)> = Vec::new();
     for (idx, ln) in lines.iter().enumerate() {
         if let Some(pos) = ln.find(".entry ") {
@@ -248,9 +248,9 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Vec<String> 
         }
     }
     if entries.is_empty() {
-        return lines;
+        return Ok(lines);
     }
-    let chosen_idx = entries
+    let matched = entries
         .iter()
         .find(|(_, n)| n == target_kernel)
         .or_else(|| {
@@ -258,8 +258,18 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Vec<String> 
                 .iter()
                 .find(|(_, n)| n.contains(target_kernel) || target_kernel.contains(n.as_str()))
         })
-        .map(|(i, _)| *i)
-        .unwrap_or(entries[0].0);
+        .map(|(i, _)| *i);
+    let chosen_idx = match matched {
+        Some(i) => i,
+        None if entries.len() == 1 => entries[0].0,
+        None => {
+            return Err(format!(
+                "Target kernel '{}' not found among {} PTX .entry definitions",
+                target_kernel,
+                entries.len()
+            ));
+        }
+    };
 
     let mut out = Vec::new();
     for ln in lines.iter().take(chosen_idx) {
@@ -281,7 +291,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Vec<String> 
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 fn extract_canonical_param(raw: &str) -> Option<(String, i64)> {
@@ -665,14 +675,15 @@ fn classify_defs_uses(
     (defs, uses, is_poll, is_mem)
 }
 
-fn cta_2d_ntid_x(contract: &KernelContract) -> i64 {
+fn cta_2d_ntid_x(contract: &KernelContract, arch: &HardwareSpec) -> i64 {
     if let Some(nx) = contract.launch_grid.as_ref().and_then(|g| g.ntid_x) {
         if nx >= 1 && contract.threads_per_block % nx == 0 {
             return nx;
         }
     }
-    if contract.threads_per_block >= 32 && contract.threads_per_block % 32 == 0 {
-        32
+    let warp = arch.warp_threads.max(1);
+    if warp > 1 && contract.threads_per_block >= warp && contract.threads_per_block % warp == 0 {
+        warp
     } else {
         contract.threads_per_block.max(1)
     }
@@ -686,13 +697,13 @@ fn cta_ntid_z(contract: &KernelContract) -> i64 {
         .map_or(1, |nz| nz.max(1))
 }
 
-fn cta_2d_ntid_y(contract: &KernelContract) -> i64 {
+fn cta_2d_ntid_y(contract: &KernelContract, arch: &HardwareSpec) -> i64 {
     if let Some(ny) = contract.launch_grid.as_ref().and_then(|g| g.ntid_y) {
         if ny >= 1 {
             return ny;
         }
     }
-    let nx = cta_2d_ntid_x(contract);
+    let nx = cta_2d_ntid_x(contract, arch);
     let nz = cta_ntid_z(contract);
     (contract.threads_per_block / (nx * nz).max(1)).max(1)
 }
@@ -701,9 +712,11 @@ fn parse_atom_sym(
     raw_tok: &str,
     use_map: &BTreeMap<String, String>,
     contract: &KernelContract,
+    arch: &HardwareSpec,
 ) -> SymExpr {
     let t = raw_tok.trim();
     let has_nd_grid = contract.has_nd_grid();
+    let warp = arch.warp_threads.max(1);
     if t == "%ctaid.x" {
         if has_nd_grid {
             return SymExpr::Var("ctaid_x".to_string());
@@ -727,8 +740,8 @@ fn parse_atom_sym(
         if nz <= 1 {
             return SymExpr::Const(0);
         }
-        let nx = cta_2d_ntid_x(contract);
-        let ny = cta_2d_ntid_y(contract);
+        let nx = cta_2d_ntid_x(contract, arch);
+        let ny = cta_2d_ntid_y(contract, arch);
         return SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), (nx * ny).max(1));
     }
     if t == "%nctaid.x" {
@@ -762,12 +775,12 @@ fn parse_atom_sym(
         return SymExpr::Var("tid".to_string());
     }
     if t == "%__tid_x_2d" {
-        let nx = cta_2d_ntid_x(contract);
+        let nx = cta_2d_ntid_x(contract, arch);
         return SymExpr::Mod(Box::new(SymExpr::Var("tid".to_string())), nx);
     }
     if t == "%tid.y" {
-        let nx = cta_2d_ntid_x(contract);
-        let ny = cta_2d_ntid_y(contract);
+        let nx = cta_2d_ntid_x(contract, arch);
+        let ny = cta_2d_ntid_y(contract, arch);
         let nz = cta_ntid_z(contract);
         let q = SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), nx);
         if nz > 1 {
@@ -779,16 +792,16 @@ fn parse_atom_sym(
         return SymExpr::Const(contract.threads_per_block);
     }
     if t == "%__ntid_x_2d" {
-        return SymExpr::Const(cta_2d_ntid_x(contract));
+        return SymExpr::Const(cta_2d_ntid_x(contract, arch));
     }
     if t == "%ntid.y" {
-        return SymExpr::Const(cta_2d_ntid_y(contract));
+        return SymExpr::Const(cta_2d_ntid_y(contract, arch));
     }
     if t == "%laneid" {
-        return SymExpr::Mod(Box::new(SymExpr::Var("tid".to_string())), 32);
+        return SymExpr::Mod(Box::new(SymExpr::Var("tid".to_string())), warp);
     }
     if t == "%warpid" {
-        return SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), 32);
+        return SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), warp);
     }
     if t == "%globaltimer" {
         return SymExpr::Const(0);
@@ -823,6 +836,7 @@ fn resolve_mem_operand(
     ptr_env: &BTreeMap<String, PtrInfo>,
     shared_buffers: &BTreeSet<String>,
     contract: &KernelContract,
+    arch: &HardwareSpec,
 ) -> Option<PtrInfo> {
     let inner = tok.trim().trim_start_matches('[').trim_end_matches(']').trim();
     if let (Some(c_idx), Some(ob_idx), Some(cb_idx)) =
@@ -832,7 +846,7 @@ fn resolve_mem_operand(
             let base_raw = inner[..c_idx].trim();
             let coords_str = inner[ob_idx + 1..cb_idx].trim();
             let first_coord = coords_str.split(',').next().map_or("0", |v| v).trim();
-            let coord_e = parse_atom_sym(first_coord, use_map, contract);
+            let coord_e = parse_atom_sym(first_coord, use_map, contract, arch);
             let base_ssa = match use_map.get(base_raw) {
                 Some(s) => s.as_str(),
                 None => base_raw,
@@ -856,7 +870,7 @@ fn resolve_mem_operand(
         Some(idx) => {
             let b = inner[..idx].trim();
             let o = inner[idx + 1..].trim();
-            (b, parse_atom_sym(o, use_map, contract))
+            (b, parse_atom_sym(o, use_map, contract, arch))
         }
         None => (inner, SymExpr::Const(0)),
     };
@@ -900,6 +914,7 @@ fn resolve_mbar_channel_and_slot(
     ptr_env: &BTreeMap<String, PtrInfo>,
     shared_buffers: &BTreeSet<String>,
     contract: &KernelContract,
+    arch: &HardwareSpec,
 ) -> (String, Option<SymExpr>) {
     let br_op = match ops.iter().find(|o| o.contains('[')) {
         Some(s) => s.as_str(),
@@ -908,7 +923,7 @@ fn resolve_mbar_channel_and_slot(
             None => "mbar_0",
         },
     };
-    if let Some(p) = resolve_mem_operand(br_op, use_map, ptr_env, shared_buffers, contract) {
+    if let Some(p) = resolve_mem_operand(br_op, use_map, ptr_env, shared_buffers, contract, arch) {
         let slot = match p.byte_offset {
             SymExpr::Const(0) => None,
             other => Some(SymExpr::FloorDiv(Box::new(other), 8)),
@@ -919,7 +934,7 @@ fn resolve_mbar_channel_and_slot(
     match inner.find('+') {
         Some(idx) => {
             let base = inner[..idx].trim().to_string();
-            let off = parse_atom_sym(inner[idx + 1..].trim(), use_map, contract);
+            let off = parse_atom_sym(inner[idx + 1..].trim(), use_map, contract, arch);
             (base, Some(SymExpr::FloorDiv(Box::new(off), 8)))
         }
         None => (inner.to_string(), None),
@@ -931,7 +946,8 @@ pub fn parse_ptx_to_cfg(
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> Result<CfgProgram, String> {
-    let mut lines = isolate_target_entry(strip_ptx_comments_and_flatten(text), &contract.kernel_name);
+    let mut lines =
+        isolate_target_entry(strip_ptx_comments_and_flatten(text), &contract.kernel_name)?;
     let uses_2d_tid = lines
         .iter()
         .any(|l| l.contains("%tid.y") || l.contains("%ntid.y"));
@@ -1282,7 +1298,7 @@ pub fn parse_ptx_to_cfg(
 
         let mut bb_insts: Vec<CfgInst> = Vec::new();
 
-        for sst in &ssa_blocks[bb].stmts {
+        for (stmt_idx, sst) in ssa_blocks[bb].stmts.iter().enumerate() {
             let p = &payloads[sst.payload_id];
             let mnem = p.mnemonic.as_str();
             let ops = &p.ops;
@@ -1426,12 +1442,13 @@ pub fn parse_ptx_to_cfg(
                             uses: collect_uses(&[]),
                         });
                     } else {
-                        let chosen = cands
-                            .iter()
-                            .find(|k| contract.dims.contains_key(*k))
-                            .cloned()
-                            .unwrap_or(primary);
-                        let ve = SymExpr::Var(chosen);
+                        let ve = match cands.iter().find(|k| contract.dims.contains_key(*k)) {
+                            Some(d) => SymExpr::Var(d.clone()),
+                            None => SymExpr::UnknownVal(format!(
+                                "Unbound PTX scalar parameter '{}'",
+                                primary
+                            )),
+                        };
                         sym_preview.insert(dst.clone(), ve.clone());
                         bb_insts.push(CfgInst::AssignSym {
                             dst,
@@ -1481,7 +1498,7 @@ pub fn parse_ptx_to_cfg(
                         uses: Vec::new(),
                     });
                 } else {
-                    let se = parse_atom_sym(src_raw, &sst.use_map, contract);
+                    let se = parse_atom_sym(src_raw, &sst.use_map, contract, arch);
                     bb_insts.push(CfgInst::AssignSym {
                         dst,
                         expr: se,
@@ -1572,9 +1589,12 @@ pub fn parse_ptx_to_cfg(
                     if let Some(nw) = narrow_env.get(&src_ssa).cloned() {
                         narrow_env.insert(dst.clone(), nw);
                     }
-                    let se = parse_atom_sym(src_raw, &sst.use_map, contract);
+                    let se = parse_atom_sym(src_raw, &sst.use_map, contract, arch);
                     let se_res = match &se {
-                        SymExpr::Var(vn) => sym_preview.get(vn).cloned().unwrap_or(se.clone()),
+                        SymExpr::Var(vn) => match sym_preview.get(vn) {
+                            Some(prev) => prev.clone(),
+                            None => se.clone(),
+                        },
                         _ => se.clone(),
                     };
                     sym_preview.insert(dst.clone(), se_res);
@@ -1609,10 +1629,10 @@ pub fn parse_ptx_to_cfg(
                     let lane_raw = ops[2].trim();
                     let lane_e = match sst.use_map.get(lane_raw).and_then(|s| sym_preview.get(s)) {
                         Some(le) => le.clone(),
-                        None => parse_atom_sym(lane_raw, &sst.use_map, contract),
+                        None => parse_atom_sym(lane_raw, &sst.use_map, contract, arch),
                     };
                     if lane_e == SymExpr::Const(0) {
-                        let se = parse_atom_sym(src_raw, &sst.use_map, contract);
+                        let se = parse_atom_sym(src_raw, &sst.use_map, contract, arch);
                         sym_preview.insert(dst.clone(), se.clone());
                         bb_insts.push(CfgInst::AssignSym {
                             dst,
@@ -1636,8 +1656,8 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("selp.") && ops.len() >= 4 {
                 let dst = get_def(&ops[0]);
-                let tv = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let fv = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let tv = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let fv = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 let p_raw = ops[3].trim();
                 let (neg, pname) = match p_raw.strip_prefix('!') {
                     Some(s) => (true, s),
@@ -1794,13 +1814,13 @@ pub fn parse_ptx_to_cfg(
                 };
                 if mnem.starts_with("add.") {
                     if let Some((pk, base_off)) = param_ptr_env.get(&a_ssa).cloned() {
-                        if let SymExpr::Const(delta) = parse_atom_sym(&ops[2], &sst.use_map, contract) {
+                        if let SymExpr::Const(delta) = parse_atom_sym(&ops[2], &sst.use_map, contract, arch) {
                             param_ptr_env.insert(dst.clone(), (pk, base_off + delta));
                         }
                     }
                 }
                 if let Some(pa) = ptr_env.get(&a_ssa).cloned() {
-                    let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                    let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                     let np = PtrInfo {
                         space: pa.space,
                         buffer: pa.buffer,
@@ -1815,7 +1835,7 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&[]),
                     });
                 } else if let Some(pb) = ptr_env.get(&b_ssa).cloned() {
-                    let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
+                    let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                     let np = PtrInfo {
                         space: pb.space,
                         buffer: pb.buffer,
@@ -1830,8 +1850,8 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&[]),
                     });
                 } else {
-                    let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                    let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                    let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                    let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                     let sum_raw = SymExpr::add(ea, eb);
                     let expr = if mnem.contains(".s32") {
                         let site = format!("ptx:{}:{}", mnem, dst);
@@ -1857,8 +1877,8 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("sub.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 let expr = SymExpr::sub(ea, eb);
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
@@ -1871,7 +1891,7 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("neg.") && !mnem.starts_with("neg.f") && ops.len() >= 2 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let expr = SymExpr::sub(SymExpr::Const(0), ea);
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
@@ -1884,26 +1904,32 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("mul.hi.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
-                let expr = if mnem.contains(".u16") {
-                    SymExpr::FloorDiv(Box::new(SymExpr::mul(ea, eb)), 65536)
+                let (expr, inst_uses) = if mnem.contains(".u16") {
+                    let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                    let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                    (
+                        SymExpr::FloorDiv(Box::new(SymExpr::mul(ea, eb)), 65536),
+                        collect_uses(&[]),
+                    )
                 } else {
-                    SymExpr::Var(format!("__f2i_mulhi_{}", dst))
+                    (
+                        SymExpr::Var(format!("__f2i_mulhi_{}", dst)),
+                        pred_regs.clone(),
+                    )
                 };
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
                     expr,
-                    uses: collect_uses(&[]),
+                    uses: inst_uses,
                 });
                 continue;
             }
 
             if (mnem.starts_with("mul.lo.") || mnem.starts_with("mul.wide.")) && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let mut ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let mut eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let mut ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let mut eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if mnem.contains(".u32") {
                     if let SymExpr::Const(c) = ea {
                         if c < 0 {
@@ -1962,8 +1988,8 @@ pub fn parse_ptx_to_cfg(
 
             if (mnem.starts_with("mad.lo.") || mnem.starts_with("mad.wide.")) && ops.len() >= 4 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if mnem.starts_with("mad.wide.") {
                     let w_signed = mnem.contains(".s32");
                     for raw_op in &[&ops[1], &ops[2]] {
@@ -2003,7 +2029,7 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&[]),
                     });
                 } else {
-                    let ec = parse_atom_sym(&ops[3], &sst.use_map, contract);
+                    let ec = parse_atom_sym(&ops[3], &sst.use_map, contract, arch);
                     let sum_raw = SymExpr::add(prod, ec);
                     let expr = if mnem.starts_with("mad.lo.")
                         && (mnem.contains(".s32") || mnem.contains(".u32"))
@@ -2032,10 +2058,10 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("shl.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let sh_e = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let sh_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if let SymExpr::Const(sh) = sh_e {
                     if sh >= 0 && sh < 63 {
-                        let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
+                        let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                         let is_w64 = mnem.contains(".b64")
                             || mnem.contains(".u64")
                             || mnem.contains(".s64");
@@ -2091,10 +2117,10 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("shr.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let sh_e = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let sh_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if let SymExpr::Const(sh) = sh_e {
                     if sh >= 0 && sh < 63 {
-                        let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
+                        let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                         let expr = SymExpr::FloorDiv(Box::new(ea), 1i64 << sh);
                         sym_preview.insert(dst.clone(), expr.clone());
                         bb_insts.push(CfgInst::AssignSym {
@@ -2110,15 +2136,15 @@ pub fn parse_ptx_to_cfg(
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
                     expr: dyn_shr,
-                    uses: collect_uses(&[]),
+                    uses: pred_regs.clone(),
                 });
                 continue;
             }
 
             if mnem.starts_with("div.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let den_e = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let den_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if !matches!(den_e, SymExpr::Const(d) if d > 0) {
                     bb_insts.push(CfgInst::CastCheck {
                         site: format!("ptx:{}:{}", mnem, dst),
@@ -2146,8 +2172,8 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("rem.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let den_e = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let den_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if !matches!(den_e, SymExpr::Const(d) if d > 0) {
                     bb_insts.push(CfgInst::CastCheck {
                         site: format!("ptx:{}:{}", mnem, dst),
@@ -2178,8 +2204,8 @@ pub fn parse_ptx_to_cfg(
                 && ops.len() >= 3
             {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 let cmp_op = if mnem.starts_with("max.") {
                     CmpOp::Ge
                 } else {
@@ -2205,8 +2231,8 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("and.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 let expr = SymExpr::BitAnd(Box::new(ea), Box::new(eb));
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -2218,8 +2244,8 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("xor.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 let expr = SymExpr::BitXor(Box::new(ea), Box::new(eb));
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -2231,9 +2257,9 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("bfe.") && ops.len() >= 4 {
                 let dst = get_def(&ops[0]);
-                let ex = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                let epos = parse_atom_sym(&ops[2], &sst.use_map, contract);
-                let elen = parse_atom_sym(&ops[3], &sst.use_map, contract);
+                let ex = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let epos = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                let elen = parse_atom_sym(&ops[3], &sst.use_map, contract, arch);
                 let expr = match (epos, elen) {
                     (SymExpr::Const(pos), SymExpr::Const(len))
                         if (0..62).contains(&pos) && (1..62).contains(&len) =>
@@ -2258,7 +2284,7 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("not.b") && ops.len() >= 2 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract);
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let expr = SymExpr::sub(SymExpr::Const(-1), ea);
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
@@ -2282,7 +2308,7 @@ pub fn parse_ptx_to_cfg(
                                     op: CmpOp::Eq,
                                     lhs: Box::new(SymExpr::Mod(
                                         Box::new(SymExpr::Var("tid".to_string())),
-                                        32,
+                                        arch.warp_threads.max(1),
                                     )),
                                     rhs: Box::new(SymExpr::Const(0)),
                                 },
@@ -2308,7 +2334,7 @@ pub fn parse_ptx_to_cfg(
                     bb_insts.push(CfgInst::AssignSym {
                         dst,
                         expr,
-                        uses: collect_uses(&[]),
+                        uses: pred_regs.clone(),
                     });
                     continue;
                 }
@@ -2341,7 +2367,7 @@ pub fn parse_ptx_to_cfg(
                     });
                     continue;
                 }
-                let inner = parse_atom_sym(src_raw, &sst.use_map, contract);
+                let inner = parse_atom_sym(src_raw, &sst.use_map, contract, arch);
                 if mnem.starts_with("cvt.s64.s32") || mnem.starts_with("cvt.u64.u32") {
                     let sgn = mnem.contains(".s32");
                     let check_e = match narrow_env.get(&src_ssa) {
@@ -2385,8 +2411,8 @@ pub fn parse_ptx_to_cfg(
                         });
                     }
                     Ok(cmp_op) => {
-                        let lhs_e = parse_atom_sym(&ops[1], &sst.use_map, contract);
-                        let rhs_e = parse_atom_sym(&ops[2], &sst.use_map, contract);
+                        let lhs_e = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                        let rhs_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                         let lhs_is_tid = match &lhs_e {
                             SymExpr::Var(vn) => {
                                 vn == "tid"
@@ -2520,6 +2546,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
                 op_counter += 1;
                 bb_insts.push(CfgInst::SyncEvent {
@@ -2568,6 +2595,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
                 bb_insts.push(CfgInst::SyncEvent {
                     op_id: op_counter,
@@ -2593,6 +2621,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
                 if mnem.contains("expect_tx") {
                     if saw_inline_mbar_tx {
@@ -2626,7 +2655,7 @@ pub fn parse_ptx_to_cfg(
                     let tx_bytes = ops
                         .last()
                         .filter(|o| !o.contains('['))
-                        .map(|o| parse_atom_sym(o, &sst.use_map, contract));
+                        .map(|o| parse_atom_sym(o, &sst.use_map, contract, arch));
                     pending_expect_tx = Some((chan, slot, tx_bytes));
                     continue;
                 }
@@ -2682,6 +2711,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
                 let lag = if chan.contains("empty") { -1 } else { 0 };
                 let (src_u, dst_u) = if chan.contains("empty") {
@@ -2730,6 +2760,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
                 let src_ptr = resolve_mem_operand(
                     &ops[1],
@@ -2737,27 +2768,109 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
+                let smem_align = arch
+                    .sram_alignment("smem")
+                    .map_or(arch.dma_min_granularity_bytes, |a| a);
                 let is_tensor_bulk = mnem.starts_with("cp.async.bulk.tensor")
                     || mnem.starts_with("cp.reduce.async.bulk.tensor");
-                let expect_bytes_opt = pending_expect_tx
+                let mut expect_bytes_opt = pending_expect_tx
                     .as_ref()
                     .and_then(|(_, _, b_opt)| b_opt.clone());
+                if expect_bytes_opt.is_none()
+                    && mnem.contains("mbarrier::complete_tx")
+                    && ops.len() >= 3
+                    && ops[2].contains('[')
+                {
+                    let (target_chan, target_slot) = resolve_mbar_channel_and_slot(
+                        &ops[2..3],
+                        &sst.use_map,
+                        &ptr_env,
+                        &shared_buffers,
+                        contract,
+                        arch,
+                    );
+                    let mut fwd_sym = sym_preview.clone();
+                    for nxt in &ssa_blocks[bb].stmts[stmt_idx + 1..] {
+                        let np = &payloads[nxt.payload_id];
+                        let nmn = np.mnemonic.as_str();
+                        if nmn.starts_with("mov.") && np.ops.len() >= 2 {
+                            let ndst = match nxt.def_map.get(&np.ops[0]) {
+                                Some(s) => s.clone(),
+                                None => np.ops[0].clone(),
+                            };
+                            let nval = parse_atom_sym(&np.ops[1], &nxt.use_map, contract, arch);
+                            let nres = match &nval {
+                                SymExpr::Var(vn) => match fwd_sym.get(vn) {
+                                    Some(prev) => prev.clone(),
+                                    None => nval,
+                                },
+                                _ => nval,
+                            };
+                            fwd_sym.insert(ndst, nres);
+                        } else if nmn.starts_with("mbarrier.arrive") && nmn.contains("expect_tx") {
+                            let (nchan, nslot) = resolve_mbar_channel_and_slot(
+                                &np.ops,
+                                &nxt.use_map,
+                                &ptr_env,
+                                &shared_buffers,
+                                contract,
+                                arch,
+                            );
+                            if nchan == target_chan && nslot == target_slot {
+                                if let Some(last_op) = np.ops.last().filter(|o| !o.contains('[')) {
+                                    let raw_tx = parse_atom_sym(last_op, &nxt.use_map, contract, arch);
+                                    let res_tx = match &raw_tx {
+                                        SymExpr::Var(vn) => match fwd_sym.get(vn) {
+                                            Some(prev) => prev.clone(),
+                                            None => raw_tx,
+                                        },
+                                        _ => raw_tx,
+                                    };
+                                    expect_bytes_opt = Some(res_tx);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                let contract_slice_opt = src_ptr
+                    .as_ref()
+                    .filter(|p| p.space == "gm")
+                    .or_else(|| dst_ptr.as_ref().filter(|p| p.space == "gm"))
+                    .and_then(|gp| contract.tensors.get(&gp.buffer))
+                    .and_then(|tb| tb.logical_slice_bytes_per_block_expr.as_ref())
+                    .and_then(|es| kverify_ir::expr::parse_contract_expr(es).ok());
                 let nbytes = if is_tensor_bulk {
-                    expect_bytes_opt.unwrap_or(SymExpr::Const(1024))
+                    if let Some(cs) = contract_slice_opt {
+                        cs
+                    } else if let Some(eb) = expect_bytes_opt {
+                        eb
+                    } else {
+                        SymExpr::Const(smem_align)
+                    }
                 } else if ops.len() >= 3 && !ops[2].contains('[') {
-                    parse_atom_sym(&ops[2], &sst.use_map, contract)
+                    parse_atom_sym(&ops[2], &sst.use_map, contract, arch)
+                } else if let Some(eb) = expect_bytes_opt {
+                    eb
                 } else {
-                    expect_bytes_opt.unwrap_or(SymExpr::Const(16384))
+                    bb_insts.push(CfgInst::UnsupportedEffect {
+                        reason: format!(
+                            "Asynchronous copy without explicit byte length or expect_tx in '{}'",
+                            p.raw_text
+                        ),
+                    });
+                    continue;
                 };
                 units_used.insert("TMA_ENGINE".to_string());
                 let is_bulk = mnem.starts_with("cp.async.bulk")
                     || mnem.starts_with("cp.reduce.async.bulk");
                 let cp_align = if is_bulk || mnem.starts_with("cp.async.cg") {
-                    16
+                    smem_align
                 } else {
                     match &nbytes {
-                        SymExpr::Const(v) if *v == 4 || *v == 8 || *v == 16 => *v,
+                        SymExpr::Const(v) if *v == 4 || *v == 8 || *v == smem_align => *v,
                         _ => 4,
                     }
                 };
@@ -2859,11 +2972,15 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 );
+                let smem_align = arch
+                    .sram_alignment("smem")
+                    .map_or(arch.dma_min_granularity_bytes, |a| a);
                 let nbytes = if ops.len() >= 3 {
-                    parse_atom_sym(&ops[2], &sst.use_map, contract)
+                    parse_atom_sym(&ops[2], &sst.use_map, contract, arch)
                 } else {
-                    SymExpr::Const(16384)
+                    SymExpr::Const(smem_align)
                 };
                 if let Some(sp) = smem_ptr {
                     op_counter += 1;
@@ -2877,7 +2994,7 @@ pub fn parse_ptx_to_cfg(
                         logical_hi: SymExpr::add(sp.byte_offset.clone(), nbytes.clone()),
                         physical_lo: sp.byte_offset.clone(),
                         physical_hi: SymExpr::add(sp.byte_offset, nbytes),
-                        alignment_req: 16,
+                        alignment_req: smem_align,
                         inst_guard: inst_guard.clone(),
                         dcci_covered: false,
                         proxy_fenced,
@@ -2893,6 +3010,7 @@ pub fn parse_ptx_to_cfg(
                         &ptr_env,
                         &shared_buffers,
                         contract,
+                        arch,
                     );
                     op_counter += 1;
                     bb_insts.push(CfgInst::SyncEvent {
@@ -2921,6 +3039,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 ) {
                     None => {
                         bb_insts.push(CfgInst::UnsupportedEffect {
@@ -2928,6 +3047,9 @@ pub fn parse_ptx_to_cfg(
                         });
                     }
                     Some(pi) => {
+                        let smem_align = arch
+                            .sram_alignment(&pi.space)
+                            .map_or(arch.dma_min_granularity_bytes, |a| a);
                         op_counter += 1;
                         bb_insts.push(CfgInst::MemAccess {
                             op_id: op_counter,
@@ -2936,10 +3058,13 @@ pub fn parse_ptx_to_cfg(
                             space: pi.space,
                             buffer: pi.buffer,
                             logical_lo: pi.byte_offset.clone(),
-                            logical_hi: SymExpr::add(pi.byte_offset.clone(), SymExpr::Const(16)),
+                            logical_hi: SymExpr::add(
+                                pi.byte_offset.clone(),
+                                SymExpr::Const(smem_align),
+                            ),
                             physical_lo: pi.byte_offset.clone(),
-                            physical_hi: SymExpr::add(pi.byte_offset, SymExpr::Const(16)),
-                            alignment_req: 16,
+                            physical_hi: SymExpr::add(pi.byte_offset, SymExpr::Const(smem_align)),
+                            alignment_req: smem_align,
                             inst_guard,
                             dcci_covered: false,
                             proxy_fenced,
@@ -2973,6 +3098,7 @@ pub fn parse_ptx_to_cfg(
                         &ptr_env,
                         &shared_buffers,
                         contract,
+                        arch,
                     ) {
                         op_counter += 1;
                         bb_insts.push(CfgInst::MemAccess {
@@ -3018,6 +3144,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 ) {
                     None => {
                         bb_insts.push(CfgInst::UnsupportedEffect {
@@ -3101,6 +3228,7 @@ pub fn parse_ptx_to_cfg(
                     &ptr_env,
                     &shared_buffers,
                     contract,
+                    arch,
                 ) {
                     None => {
                         bb_insts.push(CfgInst::UnsupportedEffect {

@@ -232,12 +232,14 @@ pub fn smt_int(v: i64) -> String {
 pub struct SmtContext<'a> {
     pub contract: &'a KernelContract,
     pub declared_vars: BTreeSet<String>,
-    pub var_bounds: BTreeMap<String, (i64, i64)>,
+    pub allowed_symbols: BTreeSet<String>,
+    pub var_bounds: BTreeMap<String, (i128, i128)>,
     pub assertions: Vec<String>,
     pub bilinear_obligations: Vec<(String, String, String)>,
     euclid_cache: BTreeMap<(String, i64), (String, String)>,
     sym_euclid_cache: BTreeMap<(String, String), (String, String)>,
     pub uninterp_cache: BTreeMap<(String, String), String>,
+    scalar_exprs: BTreeMap<String, SymExpr>,
     prod_cache: BTreeMap<(String, String), String>,
     term_alias: BTreeMap<String, String>,
     fresh_counter: usize,
@@ -248,12 +250,14 @@ impl<'a> SmtContext<'a> {
         let mut ctx = Self {
             contract,
             declared_vars: BTreeSet::new(),
+            allowed_symbols: BTreeSet::new(),
             var_bounds: BTreeMap::new(),
             assertions: Vec::new(),
             bilinear_obligations: Vec::new(),
             euclid_cache: BTreeMap::new(),
             sym_euclid_cache: BTreeMap::new(),
             uninterp_cache: BTreeMap::new(),
+            scalar_exprs: BTreeMap::new(),
             prod_cache: BTreeMap::new(),
             term_alias: BTreeMap::new(),
             fresh_counter: 0,
@@ -264,8 +268,11 @@ impl<'a> SmtContext<'a> {
         for d_name in &contract.dim_order {
             if let Some(d_bound) = contract.dims.get(d_name) {
                 let v = ctx.declare_var(d_name);
-                ctx.var_bounds
-                    .insert(d_name.clone(), (d_bound.min_val, d_bound.max_val));
+                ctx.set_var_bounds_i128(
+                    d_name,
+                    i128::from(d_bound.min_val),
+                    i128::from(d_bound.max_val),
+                );
                 ctx.assertions
                     .push(format!("(>= {} {})", v, smt_int(d_bound.min_val)));
                 ctx.assertions
@@ -280,15 +287,18 @@ impl<'a> SmtContext<'a> {
         for s_name in &contract.scalar_order {
             if let Some(sb) = contract.scalar_bindings.get(s_name) {
                 let s_expr = parse_contract_expr(&sb.expr)?;
-                let (slo, shi) = ctx.infer_bounds(&s_expr).map_or((0, 1048576), |v| v);
+                let inferred = ctx.infer_bounds(&s_expr);
                 let sv = ctx.declare_var(s_name);
-                ctx.set_var_bounds(s_name, slo, shi);
+                if let Some((slo, shi)) = inferred {
+                    ctx.set_var_bounds_i128(s_name, slo, shi);
+                }
                 let lowered = ctx.lower_sym(&s_expr)?;
                 ctx.assertions.push(format!("(= {} {})", sv, lowered));
+                if !matches!(&s_expr, SymExpr::Var(vn) if vn == s_name) {
+                    ctx.scalar_exprs.insert(s_name.clone(), s_expr);
+                }
                 if ctx.declared_vars.contains(&lowered) {
                     ctx.term_alias.insert(sv, lowered);
-                } else if lowered.starts_with('(') {
-                    ctx.term_alias.insert(lowered, sv);
                 }
             }
         }
@@ -296,17 +306,24 @@ impl<'a> SmtContext<'a> {
     }
 
     pub fn declare_var(&mut self, name: &str) -> String {
+        self.allowed_symbols.insert(name.to_string());
         self.declared_vars.insert(name.to_string());
         name.to_string()
     }
 
-    pub fn set_var_bounds(&mut self, name: &str, lo: i64, hi: i64) {
+    pub fn set_var_bounds_i128(&mut self, name: &str, lo: i128, hi: i128) {
+        self.allowed_symbols.insert(name.to_string());
         self.var_bounds.insert(name.to_string(), (lo, hi));
+    }
+
+    pub fn set_var_bounds(&mut self, name: &str, lo: i64, hi: i64) {
+        self.set_var_bounds_i128(name, i128::from(lo), i128::from(hi));
     }
 
     pub fn fresh_var(&mut self, prefix: &str) -> String {
         self.fresh_counter += 1;
         let name = format!("__{}_{}", prefix, self.fresh_counter);
+        self.allowed_symbols.insert(name.clone());
         self.declared_vars.insert(name.clone());
         name
     }
@@ -362,7 +379,7 @@ impl<'a> SmtContext<'a> {
         let r = self.fresh_var("sym_r");
         let q_lo = if n_lo >= 0 { 0 } else { n_lo.min(-n_hi) };
         let q_hi = n_hi.abs().max(n_lo.abs());
-        self.set_var_bounds(&q, q_lo, q_hi);
+        self.set_var_bounds_i128(&q, q_lo, q_hi);
         let q_expr = SymExpr::Var(q.clone());
         let prod_s = self.mccormick_product(&q_expr, den_e, &q, &den_s)?;
         self.assertions.push(format!("(>= {} 1)", den_s));
@@ -371,48 +388,67 @@ impl<'a> SmtContext<'a> {
         self.assertions.push(format!("(>= {} 0)", r));
         self.assertions.push(format!("(< {} {})", r, den_s));
         self.assertions
-            .push(format!("(>= {} {})", q, smt_int(q_lo)));
+            .push(format!("(>= {} {})", q, smt_i128(q_lo)));
         self.assertions
-            .push(format!("(<= {} {})", q, smt_int(q_hi)));
+            .push(format!("(<= {} {})", q, smt_i128(q_hi)));
         self.sym_euclid_cache.insert(key, (q.clone(), r.clone()));
         Ok((q, r))
     }
 
-    pub fn infer_bounds(&self, expr: &SymExpr) -> Option<(i64, i64)> {
+    pub fn infer_bounds(&self, expr: &SymExpr) -> Option<(i128, i128)> {
         match expr {
-            SymExpr::Const(v) => Some((*v, *v)),
-            SymExpr::Var(n) => self.var_bounds.get(n).copied(),
+            SymExpr::Const(v) => {
+                let cv = i128::from(*v);
+                Some((cv, cv))
+            }
+            SymExpr::Var(n) => {
+                if n.starts_with("__f2i_") {
+                    return Some((0, i128::from(i32::MAX)));
+                }
+                if let Some(bv) = self.var_bounds.get(n).copied() {
+                    return Some(bv);
+                }
+                if let Some(se) = self.scalar_exprs.get(n) {
+                    return self.infer_bounds(se);
+                }
+                None
+            }
             SymExpr::NarrowCast { expr: inner, .. } => self.infer_bounds(inner),
             SymExpr::Add(l, r) => {
                 let bl = self.infer_bounds(l)?;
                 let br = self.infer_bounds(r)?;
-                Some((bl.0.saturating_add(br.0), bl.1.saturating_add(br.1)))
+                Some((bl.0.checked_add(br.0)?, bl.1.checked_add(br.1)?))
             }
             SymExpr::Sub(l, r) => {
                 let bl = self.infer_bounds(l)?;
                 let br = self.infer_bounds(r)?;
-                Some((bl.0.saturating_sub(br.1), bl.1.saturating_sub(br.0)))
+                Some((bl.0.checked_sub(br.1)?, bl.1.checked_sub(br.0)?))
             }
             SymExpr::Mul(l, r) => {
                 let bl = self.infer_bounds(l)?;
                 let br = self.infer_bounds(r)?;
-                let c0 = bl.0.saturating_mul(br.0);
-                let c1 = bl.0.saturating_mul(br.1);
-                let c2 = bl.1.saturating_mul(br.0);
-                let c3 = bl.1.saturating_mul(br.1);
+                let c0 = bl.0.checked_mul(br.0)?;
+                let c1 = bl.0.checked_mul(br.1)?;
+                let c2 = bl.1.checked_mul(br.0)?;
+                let c3 = bl.1.checked_mul(br.1)?;
                 let lo = c0.min(c1).min(c2).min(c3);
                 let hi = c0.max(c1).max(c2).max(c3);
                 Some((lo, hi))
             }
             SymExpr::FloorDiv(n, d) if *d > 0 => {
                 let bn = self.infer_bounds(n)?;
-                Some((bn.0.div_euclid(*d), bn.1.div_euclid(*d)))
+                let dv = i128::from(*d);
+                Some((bn.0.div_euclid(dv), bn.1.div_euclid(dv)))
             }
             SymExpr::CeilDiv(n, d) if *d > 0 => {
                 let bn = self.infer_bounds(n)?;
-                Some(((bn.0 + *d - 1).div_euclid(*d), (bn.1 + *d - 1).div_euclid(*d)))
+                let dv = i128::from(*d);
+                Some((
+                    bn.0.checked_add(dv - 1)?.div_euclid(dv),
+                    bn.1.checked_add(dv - 1)?.div_euclid(dv),
+                ))
             }
-            SymExpr::Mod(_, d) if *d > 0 => Some((0, *d - 1)),
+            SymExpr::Mod(_, d) if *d > 0 => Some((0, i128::from(*d) - 1)),
             SymExpr::SymDiv(n, d) => {
                 let bn = self.infer_bounds(n)?;
                 let bd = self.infer_bounds(d)?;
@@ -437,8 +473,9 @@ impl<'a> SmtContext<'a> {
             }
             SymExpr::AlignUp(e, a) if *a > 0 => {
                 let bn = self.infer_bounds(e)?;
-                let lo_a = ((bn.0 + *a - 1).div_euclid(*a)) * (*a);
-                let hi_a = ((bn.1 + *a - 1).div_euclid(*a)) * (*a);
+                let av = i128::from(*a);
+                let lo_a = bn.0.checked_add(av - 1)?.div_euclid(av).checked_mul(av)?;
+                let hi_a = bn.1.checked_add(av - 1)?.div_euclid(av).checked_mul(av)?;
                 Some((lo_a, hi_a))
             }
             SymExpr::Ite {
@@ -455,7 +492,7 @@ impl<'a> SmtContext<'a> {
                 let max_e = parse_contract_expr(&dom.max_exclusive_dim).ok()?;
                 let bmin = self.infer_bounds(&min_e)?;
                 let bmax = self.infer_bounds(&max_e)?;
-                Some((bmin.0, bmax.1 - 1))
+                Some((bmin.0, bmax.1.checked_sub(1)?))
             }
             _ => None,
         }
@@ -473,13 +510,12 @@ impl<'a> SmtContext<'a> {
         } else {
             parse_contract_expr(&self.contract.block_dim_expr)?
         };
-        let max_bdim = match self.infer_bounds(&bdim_e) {
-            Some((_, hi)) => hi,
-            None => 1048576,
-        };
+        let bdim_bounds = self.infer_bounds(&bdim_e);
         let bdim_s = self.lower_sym(&bdim_e)?;
         let bid = self.declare_var("block_idx");
-        self.set_var_bounds("block_idx", 0, max_bdim);
+        if let Some((_, hi)) = bdim_bounds {
+            self.set_var_bounds_i128("block_idx", 0, (hi - 1).max(0));
+        }
         let tid = self.declare_var("tid");
         self.set_var_bounds("tid", 0, (self.contract.threads_per_block - 1).max(0));
         let sub_id = self.declare_var("sub_block_idx");
@@ -512,12 +548,11 @@ impl<'a> SmtContext<'a> {
                     Some(gs) => parse_contract_expr(gs)?,
                     None => SymExpr::Const(1),
                 };
-                let max_g = match self.infer_bounds(&ge) {
-                    Some((_, hi)) => hi.max(1),
-                    None => 1048576,
-                };
+                let g_bounds = self.infer_bounds(&ge);
                 let cv = self.declare_var(cvar);
-                self.set_var_bounds(cvar, 0, max_g);
+                if let Some((_, hi)) = g_bounds {
+                    self.set_var_bounds_i128(cvar, 0, (hi - 1).max(0));
+                }
                 let gs = self.lower_sym(&ge)?;
                 self.assertions.push(format!("(>= {} 1)", gs));
                 self.assertions.push(format!("(>= {} 0)", cv));
@@ -527,12 +562,11 @@ impl<'a> SmtContext<'a> {
 
         for &lp_idx in active_loops {
             if let Some(lp) = kernel.loops.get(lp_idx) {
-                let max_t = match self.infer_bounds(&lp.trip_count) {
-                    Some((_, hi)) => hi.max(1),
-                    None => 1048576,
-                };
+                let t_bounds = self.infer_bounds(&lp.trip_count);
                 let iv = self.declare_var(&lp.iv_name);
-                self.set_var_bounds(&lp.iv_name, 0, max_t);
+                if let Some((_, hi)) = t_bounds {
+                    self.set_var_bounds_i128(&lp.iv_name, 0, (hi - 1).max(0));
+                }
                 let trip_s = self.lower_sym(&lp.trip_count)?;
                 self.assertions.push(format!("(>= {} 0)", iv));
                 self.assertions.push(format!("(< {} {})", iv, trip_s));
@@ -584,46 +618,68 @@ impl<'a> SmtContext<'a> {
         })?;
 
         let p = self.fresh_var("mccormick_prod");
-        let p_xlo_ylo = x_lo.saturating_mul(y_lo);
-        let p_xhi_yhi = x_hi.saturating_mul(y_hi);
-        let p_xhi_ylo = x_hi.saturating_mul(y_lo);
-        let p_xlo_yhi = x_lo.saturating_mul(y_hi);
+        let p_xlo_ylo = x_lo.checked_mul(y_lo).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+        let p_xhi_yhi = x_hi.checked_mul(y_hi).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+        let p_xhi_ylo = x_hi.checked_mul(y_lo).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+        let p_xlo_yhi = x_lo.checked_mul(y_hi).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+
+        let p_lo = p_xlo_ylo
+            .min(p_xhi_yhi)
+            .min(p_xhi_ylo)
+            .min(p_xlo_yhi);
+        let p_hi = p_xlo_ylo
+            .max(p_xhi_yhi)
+            .max(p_xhi_ylo)
+            .max(p_xlo_yhi);
+        self.set_var_bounds_i128(&p, p_lo, p_hi);
+        self.assertions
+            .push(format!("(>= {} {})", p, smt_i128(p_lo)));
+        self.assertions
+            .push(format!("(<= {} {})", p, smt_i128(p_hi)));
 
         self.assertions.push(format!(
             "(>= {} (- (+ (* {} {}) (* {} {})) {}))",
             p,
-            smt_int(x_lo),
+            smt_i128(x_lo),
             c_rhs,
-            smt_int(y_lo),
+            smt_i128(y_lo),
             c_lhs,
-            smt_int(p_xlo_ylo)
+            smt_i128(p_xlo_ylo)
         ));
         self.assertions.push(format!(
             "(>= {} (- (+ (* {} {}) (* {} {})) {}))",
             p,
-            smt_int(x_hi),
+            smt_i128(x_hi),
             c_rhs,
-            smt_int(y_hi),
+            smt_i128(y_hi),
             c_lhs,
-            smt_int(p_xhi_yhi)
+            smt_i128(p_xhi_yhi)
         ));
         self.assertions.push(format!(
             "(<= {} (- (+ (* {} {}) (* {} {})) {}))",
             p,
-            smt_int(x_hi),
+            smt_i128(x_hi),
             c_rhs,
-            smt_int(y_lo),
+            smt_i128(y_lo),
             c_lhs,
-            smt_int(p_xhi_ylo)
+            smt_i128(p_xhi_ylo)
         ));
         self.assertions.push(format!(
             "(<= {} (- (+ (* {} {}) (* {} {})) {}))",
             p,
-            smt_int(x_lo),
+            smt_i128(x_lo),
             c_rhs,
-            smt_int(y_hi),
+            smt_i128(y_hi),
             c_lhs,
-            smt_int(p_xlo_yhi)
+            smt_i128(p_xlo_yhi)
         ));
 
         self.bilinear_obligations
@@ -636,14 +692,27 @@ impl<'a> SmtContext<'a> {
         match expr {
             SymExpr::Const(v) => Ok(smt_int(*v)),
             SymExpr::Var(n) => {
-                let had_bounds = self.var_bounds.contains_key(n);
-                let v = self.declare_var(n);
-                if n.starts_with("__f2i_") && !had_bounds {
-                    self.set_var_bounds(n, 0, 2147483647);
-                    self.assertions.push(format!("(>= {} 0)", v));
-                    self.assertions.push(format!("(<= {} 2147483647)", v));
+                if n.starts_with("__f2i_") {
+                    let had_bounds = self.var_bounds.contains_key(n);
+                    let v = self.declare_var(n);
+                    if !had_bounds {
+                        let i32_max = i128::from(i32::MAX);
+                        self.set_var_bounds_i128(n, 0, i32_max);
+                        self.assertions.push(format!("(>= {} 0)", v));
+                        self.assertions.push(format!("(<= {} {})", v, smt_i128(i32_max)));
+                    }
+                    return Ok(v);
                 }
-                Ok(v)
+                if let Some(se) = self.scalar_exprs.get(n).cloned() {
+                    return self.lower_sym(&se);
+                }
+                if !self.allowed_symbols.contains(n) {
+                    return Err(format!(
+                        "Unbound symbolic identifier '{}' outside closed contract environment",
+                        n
+                    ));
+                }
+                Ok(self.declare_var(n))
             }
             SymExpr::Add(l, r) => {
                 let ls = self.lower_sym(l)?;
@@ -656,6 +725,25 @@ impl<'a> SmtContext<'a> {
                 Ok(format!("(- {} {})", ls, rs))
             }
             SymExpr::Mul(l, r) => {
+                let ul = match l.as_ref() {
+                    SymExpr::Var(vn) => self.scalar_exprs.get(vn).cloned().map(Box::new),
+                    _ => None,
+                };
+                let ur = match r.as_ref() {
+                    SymExpr::Var(vn) => self.scalar_exprs.get(vn).cloned().map(Box::new),
+                    _ => None,
+                };
+                if ul.is_some() || ur.is_some() {
+                    let nl = match ul {
+                        Some(v) => v,
+                        None => l.clone(),
+                    };
+                    let nr = match ur {
+                        Some(v) => v,
+                        None => r.clone(),
+                    };
+                    return self.lower_sym(&SymExpr::Mul(nl, nr));
+                }
                 if let SymExpr::Const(c) = **l {
                     let rs = self.lower_sym(r)?;
                     return Ok(format!("(* {} {})", smt_int(c), rs));
@@ -754,7 +842,7 @@ impl<'a> SmtContext<'a> {
                 }
                 let v_ite = self.fresh_var("ite");
                 if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds(&v_ite, lo, hi);
+                    self.set_var_bounds_i128(&v_ite, lo, hi);
                 }
                 self.assertions.push(format!("(= {} {})", v_ite, ite_term));
                 self.term_alias.insert(ite_term, v_ite.clone());

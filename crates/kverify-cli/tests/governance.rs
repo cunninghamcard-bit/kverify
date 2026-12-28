@@ -94,6 +94,8 @@ fn enforce_zero_silent_fallbacks() {
     collect_files_with_ext(&root.join("crates"), "rs", &mut rs_files);
     let forbidden_rs_1 = format!("{}_{}", "unwrap_or", "default");
     let forbidden_rs_2 = format!("{}({})", "serde", "default");
+    let forbidden_rs_3 = format!(".{}_{}(", "unwrap", "or");
+    let forbidden_rs_4 = format!("{}", 1_i64 << 20);
 
     for rf in &rs_files {
         let text = fs::read_to_string(rf).expect("read rs");
@@ -105,6 +107,16 @@ fn enforce_zero_silent_fallbacks() {
         assert!(
             !text.contains(&forbidden_rs_2),
             "Silent serde default forbidden in {}",
+            rf.display()
+        );
+        assert!(
+            !text.contains(&forbidden_rs_3),
+            "Implicit unwrap fallback forbidden in {}",
+            rf.display()
+        );
+        assert!(
+            !text.contains(&forbidden_rs_4),
+            "Hardcoded 20-bit McCormick bound magic constant forbidden in {}",
             rf.display()
         );
     }

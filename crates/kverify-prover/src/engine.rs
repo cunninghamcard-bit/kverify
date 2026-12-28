@@ -66,17 +66,24 @@ pub fn verify_ir_file(
     all_unknowns.extend(mem_unknowns);
     all_unknowns.extend(sync_unknowns);
 
-    let (verdict, shapes) = if !all_findings.is_empty() {
+    let mut dedup_unknowns: Vec<String> = Vec::new();
+    for ur in &all_unknowns {
+        if !dedup_unknowns.contains(ur) {
+            dedup_unknowns.push(ur.clone());
+        }
+    }
+    for ur in &dedup_unknowns {
+        all_findings.push(Finding {
+            category: "solver".to_string(),
+            rule_id: "SOLVER_INCONCLUSIVE".to_string(),
+            message: ur.clone(),
+            witness: BTreeMap::new(),
+        });
+    }
+
+    let (verdict, shapes) = if all_findings.iter().any(|f| f.rule_id != "SOLVER_INCONCLUSIVE") {
         (Verdict::Refuted, Vec::new())
     } else if !all_unknowns.is_empty() {
-        for ur in all_unknowns {
-            all_findings.push(Finding {
-                category: "solver".to_string(),
-                rule_id: "SOLVER_INCONCLUSIVE".to_string(),
-                message: ur,
-                witness: BTreeMap::new(),
-            });
-        }
         (Verdict::Unknown, Vec::new())
     } else {
         z3.record_transcript = false;

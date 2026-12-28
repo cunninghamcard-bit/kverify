@@ -145,6 +145,9 @@ impl SymExpr {
     }
 
     pub fn sub(a: SymExpr, b: SymExpr) -> SymExpr {
+        if let Some(u) = a.first_unknown().or_else(|| b.first_unknown()) {
+            return SymExpr::UnknownVal(u.to_string());
+        }
         match (&a, &b) {
             (_, SymExpr::Const(0)) => a,
             (SymExpr::Const(x), SymExpr::Const(y)) => SymExpr::Const(x.saturating_sub(*y)),
@@ -154,12 +157,42 @@ impl SymExpr {
     }
 
     pub fn mul(a: SymExpr, b: SymExpr) -> SymExpr {
+        if let Some(u) = a.first_unknown().or_else(|| b.first_unknown()) {
+            return SymExpr::UnknownVal(u.to_string());
+        }
         match (&a, &b) {
             (SymExpr::Const(0), _) | (_, SymExpr::Const(0)) => SymExpr::Const(0),
             (SymExpr::Const(1), _) => b,
             (_, SymExpr::Const(1)) => a,
             (SymExpr::Const(x), SymExpr::Const(y)) => SymExpr::Const(x.saturating_mul(*y)),
             _ => SymExpr::Mul(Box::new(a), Box::new(b)),
+        }
+    }
+
+    pub fn first_unknown(&self) -> Option<&str> {
+        match self {
+            SymExpr::UnknownVal(s) => Some(s.as_str()),
+            SymExpr::Const(_) | SymExpr::Var(_) => None,
+            SymExpr::Add(l, r)
+            | SymExpr::Sub(l, r)
+            | SymExpr::Mul(l, r)
+            | SymExpr::SymDiv(l, r)
+            | SymExpr::SymMod(l, r)
+            | SymExpr::BitAnd(l, r)
+            | SymExpr::BitXor(l, r) => l.first_unknown().or_else(|| r.first_unknown()),
+            SymExpr::FloorDiv(n, _) | SymExpr::CeilDiv(n, _) | SymExpr::Mod(n, _) | SymExpr::AlignUp(n, _) => {
+                n.first_unknown()
+            }
+            SymExpr::NarrowCast { expr, .. } => expr.first_unknown(),
+            SymExpr::UninterpretedLoad { index, .. } => index.first_unknown(),
+            SymExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => cond
+                .first_unknown()
+                .or_else(|| then_val.first_unknown())
+                .or_else(|| else_val.first_unknown()),
         }
     }
 
@@ -216,6 +249,90 @@ impl BoolExpr {
                 rhs,
             },
             other => BoolExpr::Not(Box::new(other)),
+        }
+    }
+
+    pub fn first_unknown(&self) -> Option<&str> {
+        match self {
+            BoolExpr::UnknownPred(s) => Some(s.as_str()),
+            BoolExpr::Lit(_) | BoolExpr::Var(_) => None,
+            BoolExpr::Cmp { lhs, rhs, .. } => lhs.first_unknown().or_else(|| rhs.first_unknown()),
+            BoolExpr::And(l, r) | BoolExpr::Or(l, r) | BoolExpr::Xor(l, r) => {
+                l.first_unknown().or_else(|| r.first_unknown())
+            }
+            BoolExpr::Not(a) => a.first_unknown(),
+        }
+    }
+}
+
+pub fn collect_unknowns_sym(expr: &SymExpr, out: &mut Vec<String>) {
+    match expr {
+        SymExpr::UnknownVal(s) => {
+            let msg = format!("Unsupported symbolic value in active slice: {}", s);
+            if !out.contains(&msg) {
+                out.push(msg);
+            }
+        }
+        SymExpr::Const(_) | SymExpr::Var(_) => {}
+        SymExpr::Add(l, r)
+        | SymExpr::Sub(l, r)
+        | SymExpr::Mul(l, r)
+        | SymExpr::SymDiv(l, r)
+        | SymExpr::SymMod(l, r)
+        | SymExpr::BitAnd(l, r)
+        | SymExpr::BitXor(l, r) => {
+            collect_unknowns_sym(l, out);
+            collect_unknowns_sym(r, out);
+        }
+        SymExpr::FloorDiv(n, _)
+        | SymExpr::CeilDiv(n, _)
+        | SymExpr::Mod(n, _)
+        | SymExpr::AlignUp(n, _) => {
+            collect_unknowns_sym(n, out);
+        }
+        SymExpr::NarrowCast { expr: inner, .. } => collect_unknowns_sym(inner, out),
+        SymExpr::UninterpretedLoad { index, .. } => collect_unknowns_sym(index, out),
+        SymExpr::Ite {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            collect_unknowns_bool(cond, out);
+            collect_unknowns_sym(then_val, out);
+            collect_unknowns_sym(else_val, out);
+        }
+    }
+}
+
+pub fn collect_unknowns_bool(bexpr: &BoolExpr, out: &mut Vec<String>) {
+    match bexpr {
+        BoolExpr::UnknownPred(s) => {
+            let msg = format!("Unsupported predicate expression in active slice: {}", s);
+            if !out.contains(&msg) {
+                out.push(msg);
+            }
+        }
+        BoolExpr::Lit(_) | BoolExpr::Var(_) => {}
+        BoolExpr::Cmp { lhs, rhs, .. } => {
+            collect_unknowns_sym(lhs, out);
+            collect_unknowns_sym(rhs, out);
+        }
+        BoolExpr::And(l, r) | BoolExpr::Or(l, r) | BoolExpr::Xor(l, r) => {
+            collect_unknowns_bool(l, out);
+            collect_unknowns_bool(r, out);
+        }
+        BoolExpr::Not(a) => collect_unknowns_bool(a, out),
+    }
+}
+
+pub fn collect_unknowns_val(val: &ValueExpr, out: &mut Vec<String>) {
+    match val {
+        ValueExpr::Input { byte_offset, .. } => collect_unknowns_sym(byte_offset, out),
+        ValueExpr::Var(_) | ValueExpr::Const(_) => {}
+        ValueExpr::Unary { arg, .. } => collect_unknowns_val(arg, out),
+        ValueExpr::Binary { lhs, rhs, .. } => {
+            collect_unknowns_val(lhs, out);
+            collect_unknowns_val(rhs, out);
         }
     }
 }

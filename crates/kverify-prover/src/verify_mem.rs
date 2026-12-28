@@ -2,10 +2,54 @@ use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiIntType, KernelContract};
 use kverify_core::report::Finding;
 use kverify_ir::cfg::MemKind;
-use kverify_ir::expr::{parse_contract_expr, subst_bool, subst_sym, SymExpr};
+use kverify_ir::expr::{parse_contract_expr, subst_bool, subst_sym, BoolExpr, SymExpr};
 use kverify_middle::model::AnalyzedKernel;
 
 use crate::smt::{smt_i128, smt_int, SatOutcome, SmtContext, Z3Process};
+
+fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) -> SymExpr {
+    let tid_var = SymExpr::Var(format!("tid{}", inst_idx));
+    let dma_var = SymExpr::Var(format!("__dma_row_{}", inst_idx));
+    let base = subst_sym(&subst_sym(expr, "tid", &tid_var), "__dma_row", &dma_var);
+    if has_nd_grid {
+        let cx = SymExpr::Var(format!("ctaid_x_{}", inst_idx));
+        let cy = SymExpr::Var(format!("ctaid_y_{}", inst_idx));
+        let cz = SymExpr::Var(format!("ctaid_z_{}", inst_idx));
+        subst_sym(
+            &subst_sym(
+                &subst_sym(&subst_sym(&base, "block_idx", &SymExpr::Const(0)), "ctaid_x", &cx),
+                "ctaid_y",
+                &cy,
+            ),
+            "ctaid_z",
+            &cz,
+        )
+    } else {
+        subst_sym(&base, "block_idx", &SymExpr::Var(format!("b{}", inst_idx)))
+    }
+}
+
+fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: bool) -> BoolExpr {
+    let tid_var = SymExpr::Var(format!("tid{}", inst_idx));
+    let dma_var = SymExpr::Var(format!("__dma_row_{}", inst_idx));
+    let base = subst_bool(&subst_bool(bexpr, "tid", &tid_var), "__dma_row", &dma_var);
+    if has_nd_grid {
+        let cx = SymExpr::Var(format!("ctaid_x_{}", inst_idx));
+        let cy = SymExpr::Var(format!("ctaid_y_{}", inst_idx));
+        let cz = SymExpr::Var(format!("ctaid_z_{}", inst_idx));
+        subst_bool(
+            &subst_bool(
+                &subst_bool(&subst_bool(&base, "block_idx", &SymExpr::Const(0)), "ctaid_x", &cx),
+                "ctaid_y",
+                &cy,
+            ),
+            "ctaid_z",
+            &cz,
+        )
+    } else {
+        subst_bool(&base, "block_idx", &SymExpr::Var(format!("b{}", inst_idx)))
+    }
+}
 
 fn active_witness_slice(active_loops: &[usize], has_nd_grid: bool) -> Vec<&'static str> {
     let mut v = vec!["block_idx", "tid", "sub_block_idx"];
@@ -222,6 +266,7 @@ pub fn verify_memory_safety(
     let mut seen_sram_viol: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut seen_gm_oob: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_gm_race: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for mop in &kernel.mem_ops {
         if let Some(pool) = arch.sram_pools.get(&mop.space) {
@@ -372,33 +417,80 @@ pub fn verify_memory_safety(
                     Some(kverify_ir::expr::ValueExpr::Const(_))
                 ) && mop.physical_lo == mop.logical_lo
                     && mop.physical_hi == mop.logical_hi;
-                if mop.kind == MemKind::Write && !has_nd_grid && !is_idempotent_const_init {
+                if mop.kind == MemKind::Write
+                    && !is_idempotent_const_init
+                    && !seen_gm_race.contains(&mop.buffer)
+                {
                     let run_race: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
-                        let bdim_e = parse_contract_expr(&contract.block_dim_expr)?;
-                        let max_b = match ctx.infer_bounds(&bdim_e) {
-                            Some((_, hi)) => hi,
-                            None => 1048576,
-                        };
-                        let bdim_s = ctx.lower_sym(&bdim_e)?;
-                        let b1 = ctx.declare_var("b1");
-                        let b2 = ctx.declare_var("b2");
-                        ctx.set_var_bounds("b1", 0, max_b);
-                        ctx.set_var_bounds("b2", 0, max_b);
+                        let mut race_wvars: Vec<String> = Vec::new();
+                        if has_nd_grid {
+                            let axes = [
+                                ("ctaid_x", Some(contract.grid_x_expr())),
+                                ("ctaid_y", contract.grid_y_expr()),
+                                ("ctaid_z", contract.grid_z_expr()),
+                            ];
+                            let mut neq_terms: Vec<String> = Vec::new();
+                            for (base_var, gopt) in axes {
+                                let ge = match gopt {
+                                    Some(gs) => parse_contract_expr(gs)?,
+                                    None => SymExpr::Const(1),
+                                };
+                                let g_bounds = ctx.infer_bounds(&ge);
+                                let gs = ctx.lower_sym(&ge)?;
+                                let c1_name = format!("{}_1", base_var);
+                                let c2_name = format!("{}_2", base_var);
+                                let c1 = ctx.declare_var(&c1_name);
+                                let c2 = ctx.declare_var(&c2_name);
+                                if let Some((_, hi)) = g_bounds {
+                                    ctx.set_var_bounds_i128(&c1_name, 0, (hi - 1).max(0));
+                                    ctx.set_var_bounds_i128(&c2_name, 0, (hi - 1).max(0));
+                                }
+                                ctx.assertions.push(format!("(>= {} 1)", gs));
+                                ctx.assertions.push(format!("(>= {} 0)", c1));
+                                ctx.assertions.push(format!("(< {} {})", c1, gs));
+                                ctx.assertions.push(format!("(>= {} 0)", c2));
+                                ctx.assertions.push(format!("(< {} {})", c2, gs));
+                                neq_terms.push(format!("(not (= {} {}))", c1, c2));
+                                race_wvars.push(c1_name);
+                                race_wvars.push(c2_name);
+                            }
+                            ctx.assertions
+                                .push(format!("(or {})", neq_terms.join(" ")));
+                        } else {
+                            let bdim_e = parse_contract_expr(&contract.block_dim_expr)?;
+                            let b_bounds = ctx.infer_bounds(&bdim_e);
+                            let bdim_s = ctx.lower_sym(&bdim_e)?;
+                            let b1 = ctx.declare_var("b1");
+                            let b2 = ctx.declare_var("b2");
+                            if let Some((_, hi)) = b_bounds {
+                                ctx.set_var_bounds_i128("b1", 0, (hi - 1).max(0));
+                                ctx.set_var_bounds_i128("b2", 0, (hi - 1).max(0));
+                            }
+                            ctx.assertions.push(format!("(>= {} 2)", bdim_s));
+                            ctx.assertions.push(format!("(>= {} 0)", b1));
+                            ctx.assertions.push(format!("(< {} {})", b1, bdim_s));
+                            ctx.assertions.push(format!("(>= {} 0)", b2));
+                            ctx.assertions.push(format!("(< {} {})", b2, bdim_s));
+                            ctx.assertions.push(format!("(not (= {} {}))", b1, b2));
+                            race_wvars.push("b1".to_string());
+                            race_wvars.push("b2".to_string());
+                        }
+
                         let tid1 = ctx.declare_var("tid1");
                         let tid2 = ctx.declare_var("tid2");
                         let max_tid = (contract.threads_per_block - 1).max(0);
                         ctx.set_var_bounds("tid1", 0, max_tid);
                         ctx.set_var_bounds("tid2", 0, max_tid);
                         let sub_id = ctx.declare_var("sub_block_idx");
-                        ctx.set_var_bounds("sub_block_idx", 0, (arch.sub_cores_per_core - 1).max(0));
+                        ctx.set_var_bounds(
+                            "sub_block_idx",
+                            0,
+                            (arch.sub_cores_per_core - 1).max(0),
+                        );
+                        race_wvars.push("tid1".to_string());
+                        race_wvars.push("tid2".to_string());
 
-                        ctx.assertions.push(format!("(>= {} 2)", bdim_s));
-                        ctx.assertions.push(format!("(>= {} 0)", b1));
-                        ctx.assertions.push(format!("(< {} {})", b1, bdim_s));
-                        ctx.assertions.push(format!("(>= {} 0)", b2));
-                        ctx.assertions.push(format!("(< {} {})", b2, bdim_s));
-                        ctx.assertions.push(format!("(not (= {} {}))", b1, b2));
                         ctx.assertions.push(format!("(>= {} 0)", tid1));
                         ctx.assertions.push(format!(
                             "(< {} {})",
@@ -418,109 +510,31 @@ pub fn verify_memory_safety(
                             smt_int(arch.sub_cores_per_core.max(1))
                         ));
 
-                        let mut g1 = subst_bool(
-                            &subst_bool(
-                                &subst_bool(&mop.guard, "block_idx", &SymExpr::Var("b1".to_string())),
-                                "tid",
-                                &SymExpr::Var("tid1".to_string()),
-                            ),
-                            "__dma_row",
-                            &SymExpr::Var("__dma_row_1".to_string()),
-                        );
-                        let mut g2 = subst_bool(
-                            &subst_bool(
-                                &subst_bool(&mop.guard, "block_idx", &SymExpr::Var("b2".to_string())),
-                                "tid",
-                                &SymExpr::Var("tid2".to_string()),
-                            ),
-                            "__dma_row",
-                            &SymExpr::Var("__dma_row_2".to_string()),
-                        );
-                        let mut lo1 = subst_sym(
-                            &subst_sym(
-                                &subst_sym(
-                                    &mop.physical_lo,
-                                    "block_idx",
-                                    &SymExpr::Var("b1".to_string()),
-                                ),
-                                "tid",
-                                &SymExpr::Var("tid1".to_string()),
-                            ),
-                            "__dma_row",
-                            &SymExpr::Var("__dma_row_1".to_string()),
-                        );
-                        let mut hi1 = subst_sym(
-                            &subst_sym(
-                                &subst_sym(
-                                    &mop.physical_hi,
-                                    "block_idx",
-                                    &SymExpr::Var("b1".to_string()),
-                                ),
-                                "tid",
-                                &SymExpr::Var("tid1".to_string()),
-                            ),
-                            "__dma_row",
-                            &SymExpr::Var("__dma_row_1".to_string()),
-                        );
-                        let mut lo2 = subst_sym(
-                            &subst_sym(
-                                &subst_sym(
-                                    &mop.physical_lo,
-                                    "block_idx",
-                                    &SymExpr::Var("b2".to_string()),
-                                ),
-                                "tid",
-                                &SymExpr::Var("tid2".to_string()),
-                            ),
-                            "__dma_row",
-                            &SymExpr::Var("__dma_row_2".to_string()),
-                        );
-                        let mut hi2 = subst_sym(
-                            &subst_sym(
-                                &subst_sym(
-                                    &mop.physical_hi,
-                                    "block_idx",
-                                    &SymExpr::Var("b2".to_string()),
-                                ),
-                                "tid",
-                                &SymExpr::Var("tid2".to_string()),
-                            ),
-                            "__dma_row",
-                            &SymExpr::Var("__dma_row_2".to_string()),
-                        );
+                        let mut g1 = subst_block_instance_bool(&mop.guard, 1, has_nd_grid);
+                        let mut g2 = subst_block_instance_bool(&mop.guard, 2, has_nd_grid);
+                        let mut lo1 = subst_block_instance_sym(&mop.physical_lo, 1, has_nd_grid);
+                        let mut hi1 = subst_block_instance_sym(&mop.physical_hi, 1, has_nd_grid);
+                        let mut lo2 = subst_block_instance_sym(&mop.physical_lo, 2, has_nd_grid);
+                        let mut hi2 = subst_block_instance_sym(&mop.physical_hi, 2, has_nd_grid);
 
-                        let mut race_wvars: Vec<String> = vec![
-                            "b1".to_string(),
-                            "b2".to_string(),
-                            "tid1".to_string(),
-                            "tid2".to_string(),
-                        ];
                         for &lp_idx in &mop.active_loops {
                             if let Some(lp) = kernel.loops.get(lp_idx) {
-                                let tc1 = subst_sym(
-                                    &lp.trip_count,
-                                    "block_idx",
-                                    &SymExpr::Var("b1".to_string()),
-                                );
-                                let tc2 = subst_sym(
-                                    &lp.trip_count,
-                                    "block_idx",
-                                    &SymExpr::Var("b2".to_string()),
-                                );
-                                let max_t1 = match ctx.infer_bounds(&tc1) {
-                                    Some((_, hi)) => hi.max(1),
-                                    None => 1048576,
-                                };
-                                let max_t2 = match ctx.infer_bounds(&tc2) {
-                                    Some((_, hi)) => hi.max(1),
-                                    None => 1048576,
-                                };
+                                let tc1 =
+                                    subst_block_instance_sym(&lp.trip_count, 1, has_nd_grid);
+                                let tc2 =
+                                    subst_block_instance_sym(&lp.trip_count, 2, has_nd_grid);
+                                let b_t1 = ctx.infer_bounds(&tc1);
+                                let b_t2 = ctx.infer_bounds(&tc2);
                                 let iv1_name = format!("{}_b1", lp.iv_name);
                                 let iv2_name = format!("{}_b2", lp.iv_name);
                                 let iv1 = ctx.declare_var(&iv1_name);
                                 let iv2 = ctx.declare_var(&iv2_name);
-                                ctx.set_var_bounds(&iv1_name, 0, max_t1);
-                                ctx.set_var_bounds(&iv2_name, 0, max_t2);
+                                if let Some((_, hi)) = b_t1 {
+                                    ctx.set_var_bounds_i128(&iv1_name, 0, (hi - 1).max(0));
+                                }
+                                if let Some((_, hi)) = b_t2 {
+                                    ctx.set_var_bounds_i128(&iv2_name, 0, (hi - 1).max(0));
+                                }
                                 let ts1 = ctx.lower_sym(&tc1)?;
                                 let ts2 = ctx.lower_sym(&tc2)?;
                                 ctx.assertions.push(format!("(>= {} 0)", iv1));
@@ -549,11 +563,7 @@ pub fn verify_memory_safety(
                         let ov2 = format!("(< {} {})", lo2_s, hi1_s);
                         let w_refs: Vec<&str> = race_wvars.iter().map(|s| s.as_str()).collect();
 
-                        match ctx.check_sat(
-                            z3,
-                            &[g1_s, g2_s, ov1, ov2],
-                            &w_refs,
-                        )? {
+                        match ctx.check_sat(z3, &[g1_s, g2_s, ov1, ov2], &w_refs)? {
                             SatOutcome::Unsat => {}
                             SatOutcome::Unknown(r) => {
                                 unknowns.push(format!(
@@ -562,6 +572,7 @@ pub fn verify_memory_safety(
                                 ));
                             }
                             SatOutcome::Sat(witness) => {
+                                seen_gm_race.insert(mop.buffer.clone());
                                 findings.push(Finding {
                                     category: "memory".to_string(),
                                     rule_id: "INTER_BLOCK_PHYSICAL_WRITE_RACE".to_string(),

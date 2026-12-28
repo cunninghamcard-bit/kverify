@@ -219,7 +219,7 @@ pub struct StructuredLoopHint {
     pub iv_var: String,
     pub lower_bound: SymExpr,
     pub upper_bound: SymExpr,
-    pub step: i64,
+    pub step: SymExpr,
     pub parent_header: Option<BlockId>,
 }
 

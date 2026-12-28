@@ -1,0 +1,35 @@
+{
+  "kernel_name": "nvcc13_strided_int64_safe",
+  "block_dim_expr": "G",
+  "launch_grid": {
+    "x": {
+      "expr": "G",
+      "abi_type": "u32"
+    }
+  },
+  "threads_per_block": 128,
+  "dims": {
+    "G": {
+      "min": 1,
+      "max": 64,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {},
+  "tensors": {
+    "param_0": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "G * 128",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "param_1": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "G * 128",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

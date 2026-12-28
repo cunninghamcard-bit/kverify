@@ -1,0 +1,39 @@
+{
+  "kernel_name": "cuda_2d_grid_write_kernel",
+  "block_dim_expr": "GX * GY",
+  "launch_grid": {
+    "x": {
+      "expr": "GX",
+      "abi_type": "u32"
+    },
+    "y": {
+      "expr": "GY",
+      "abi_type": "u16"
+    }
+  },
+  "threads_per_block": 64,
+  "dims": {
+    "GX": {
+      "min": 1,
+      "max": 128,
+      "divisible_by": 1
+    },
+    "GY": {
+      "min": 2,
+      "max": 64,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "param_1": "GX"
+  },
+  "tensors": {
+    "param_0": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "GX * GY * 64",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

@@ -582,8 +582,9 @@ pub fn verify_synchronization(
                         {
                             let tid_a_s = ctx.declare_var("tid_a");
                             let tid_b_s = ctx.declare_var("tid_b");
-                            let (qa, _) = ctx.decompose_euclid(&tid_a_s, "tid_a", 32)?;
-                            let (qb, _) = ctx.decompose_euclid(&tid_b_s, "tid_b", 32)?;
+                            let warp_w = arch.warp_threads.max(1);
+                            let (qa, _) = ctx.decompose_euclid(&tid_a_s, "tid_a", warp_w)?;
+                            let (qb, _) = ctx.decompose_euclid(&tid_b_s, "tid_b", warp_w)?;
                             intra_conds.push(format!("(not (= {} {}))", qa, qb));
                         }
                         match ctx.check_sat(

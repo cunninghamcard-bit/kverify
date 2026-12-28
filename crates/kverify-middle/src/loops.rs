@@ -14,7 +14,7 @@ pub struct NaturalLoop {
     pub iv_name: String,
     pub hint_lower: Option<SymExpr>,
     pub hint_upper: Option<SymExpr>,
-    pub hint_step: Option<i64>,
+    pub hint_step: Option<SymExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +124,7 @@ pub fn analyze_loops(prog: &CfgProgram, dom: &DominatorTree) -> LoopForest {
             iv_name,
             hint_lower: matching_hint.map(|h| h.lower_bound.clone()),
             hint_upper: matching_hint.map(|h| h.upper_bound.clone()),
-            hint_step: matching_hint.map(|h| h.step),
+            hint_step: matching_hint.map(|h| h.step.clone()),
         });
     }
 

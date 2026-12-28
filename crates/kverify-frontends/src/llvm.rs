@@ -496,7 +496,10 @@ pub fn parse_llvm_to_cfg(
                             } else {
                                 entry_inits.push(CfgInst::AssignSym {
                                     dst: val_s.clone(),
-                                    expr: SymExpr::Var(clean.to_string()),
+                                    expr: SymExpr::UnknownVal(format!(
+                                        "Unbound LLVM scalar parameter '{}'",
+                                        val_s
+                                    )),
                                     uses: Vec::new(),
                                 });
                             }
@@ -868,10 +871,18 @@ pub fn parse_llvm_to_cfg(
                             let src_ty = left_toks[left_toks.len() - 2];
                             let src_tok = left_toks[left_toks.len() - 1];
                             let check_ty = if is_trunc { dst_ty } else { src_ty };
-                            let bits = check_ty
-                                .trim_start_matches('i')
-                                .parse::<u32>()
-                                .map_or(32, |v| v);
+                            let bits = match check_ty.trim_start_matches('i').parse::<u32>() {
+                                Ok(v) if (1..=64).contains(&v) => v,
+                                _ => {
+                                    bb_insts.push(CfgInst::UnsupportedEffect {
+                                        reason: format!(
+                                            "Unrecognized LLVM integer cast type '{}' in '{}'",
+                                            check_ty, ln
+                                        ),
+                                    });
+                                    continue;
+                                }
+                            };
                             let mut uses = Vec::new();
                             let se = parse_llvm_sym_tok(src_tok, contract, &mut uses);
                             let tag = if is_trunc {
@@ -1411,6 +1422,15 @@ pub fn parse_llvm_to_cfg(
                     let rep_arg = if has_two { &args[3] } else { &args[2] };
                     let rep_expr = parse_llvm_sym_tok(&rep_arg.1, contract, &mut uses);
                     let byte_len = if rep_arg.0.contains("i8") {
+                        if arch.vector_repeat_bytes < 1 {
+                            bb_insts.push(CfgInst::UnsupportedEffect {
+                                reason: format!(
+                                    "Architecture '{}' does not define positive vector_repeat_bytes for '{}'",
+                                    arch.arch_id, fn_name
+                                ),
+                            });
+                            continue;
+                        }
                         bb_insts.push(CfgInst::CastCheck {
                             site: format!("llvm:{}:repeat_times", fn_name),
                             expr: rep_expr.clone(),
@@ -1419,10 +1439,16 @@ pub fn parse_llvm_to_cfg(
                             inst_guard: BoolExpr::Lit(true),
                             uses: uses.clone(),
                         });
-                        SymExpr::mul(rep_expr, SymExpr::Const(256))
+                        SymExpr::mul(rep_expr, SymExpr::Const(arch.vector_repeat_bytes))
                     } else {
                         rep_expr
                     };
+                    let src0_align = arch
+                        .sram_alignment(&src0_p.space)
+                        .map_or(arch.dma_min_granularity_bytes, |a| a);
+                    let dst_align = arch
+                        .sram_alignment(&dst_p.space)
+                        .map_or(arch.dma_min_granularity_bytes, |a| a);
                     units_used.insert("PIPE_V".to_string());
                     op_counter += 1;
                     bb_insts.push(CfgInst::MemAccess {
@@ -1435,7 +1461,7 @@ pub fn parse_llvm_to_cfg(
                         logical_hi: SymExpr::add(src0_p.byte_offset.clone(), byte_len.clone()),
                         physical_lo: src0_p.byte_offset.clone(),
                         physical_hi: SymExpr::add(src0_p.byte_offset.clone(), byte_len.clone()),
-                        alignment_req: 32,
+                        alignment_req: src0_align,
                         inst_guard: BoolExpr::Lit(true),
                         dcci_covered: dcci_active,
                         proxy_fenced: false,
@@ -1451,6 +1477,9 @@ pub fn parse_llvm_to_cfg(
                         if let Some(src1_p) = resolve_llvm_ptr_arg(
                             &args[2].0, &args[2].1, &ptr_env, contract, &mut uses,
                         ) {
+                            let src1_align = arch
+                                .sram_alignment(&src1_p.space)
+                                .map_or(arch.dma_min_granularity_bytes, |a| a);
                             op_counter += 1;
                             bb_insts.push(CfgInst::MemAccess {
                                 op_id: op_counter,
@@ -1468,7 +1497,7 @@ pub fn parse_llvm_to_cfg(
                                     src1_p.byte_offset.clone(),
                                     byte_len.clone(),
                                 ),
-                                alignment_req: 32,
+                                alignment_req: src1_align,
                                 inst_guard: BoolExpr::Lit(true),
                                 dcci_covered: dcci_active,
                                 proxy_fenced: false,
@@ -1489,7 +1518,7 @@ pub fn parse_llvm_to_cfg(
                         }
                     }
                     let out_bytes = if fn_name == "llvm.cce.vcmax" {
-                        SymExpr::Const(32)
+                        SymExpr::Const(dst_align)
                     } else {
                         byte_len
                     };
@@ -1504,7 +1533,7 @@ pub fn parse_llvm_to_cfg(
                         logical_hi: SymExpr::add(dst_p.byte_offset.clone(), out_bytes.clone()),
                         physical_lo: dst_p.byte_offset.clone(),
                         physical_hi: SymExpr::add(dst_p.byte_offset, out_bytes),
-                        alignment_req: 32,
+                        alignment_req: dst_align,
                         inst_guard: BoolExpr::Lit(true),
                         dcci_covered: dcci_active,
                         proxy_fenced: false,

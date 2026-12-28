@@ -422,7 +422,7 @@ impl<'a> MlirCfgBuilder<'a> {
                 } else {
                     is_contract_bound = false;
                     s_idx += 1;
-                    SymExpr::Var(arg_clean.to_string())
+                    SymExpr::UnknownVal(format!("Unbound MLIR scalar parameter '{}'", ssa))
                 };
                 if is_contract_bound {
                     if let Some(bits) = parse_narrow_mlir_int_bits(ty) {
@@ -725,11 +725,18 @@ impl<'a> MlirCfgBuilder<'a> {
     }
 
     fn emit_hivm_compute(&mut self, op_name: &str, in_regs: &[String], out_reg: &str) {
-        let out_space = self
-            .mem_env
-            .get(out_reg)
-            .map(|m| m.space.as_str())
-            .unwrap_or("ub");
+        let out_space = match self.mem_env.get(out_reg) {
+            Some(m) => m.space.clone(),
+            None => {
+                self.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved output memref '{}' in '{}'",
+                        out_reg, op_name
+                    ),
+                });
+                return;
+            }
+        };
         let unit = if op_name.contains("mmad") || op_name.contains("matmul") {
             "PIPE_M"
         } else if op_name.contains("fixpipe") {
@@ -1349,11 +1356,28 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             if let Some(dst) = op.results.first() {
                 let (st_elems, eb, space) = match find_last_memref_type_info(&op.sig_raw) {
                     Some(info) => info,
-                    None => (Some(1024), 2, "ub".to_string()),
+                    None => {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!("Untyped memref.alloc '{}'", op.sig_raw),
+                        });
+                        return Ok(());
+                    }
                 };
-                let nbytes = st_elems.map_or(1024, |v| v) * eb;
                 let mut uses = Vec::new();
-                let off_e = if !op.operands.is_empty() {
+                let byte_len_e = match st_elems {
+                    Some(cnt) => SymExpr::Const(cnt * eb),
+                    None => {
+                        if let Some(dyn_dim) = op.operands.first() {
+                            SymExpr::mul(b.sym_tok(dyn_dim, &mut uses), SymExpr::Const(eb))
+                        } else {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: format!("Unbounded dynamic memref.alloc '{}'", op.sig_raw),
+                            });
+                            return Ok(());
+                        }
+                    }
+                };
+                let off_e = if st_elems.is_some() && !op.operands.is_empty() {
                     b.sym_tok(&op.operands[0], &mut uses)
                 } else if let Some(off_c) = extract_attr_int(&meta, "offset") {
                     SymExpr::Const(off_c)
@@ -1365,8 +1389,8 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     MemRefDesc {
                         space: space.clone(),
                         buffer: dst.trim_start_matches('%').to_string(),
-                        byte_offset: off_e.clone(),
-                        byte_len: SymExpr::Const(nbytes),
+                        byte_offset: off_e,
+                        byte_len: byte_len_e,
                         elem_bytes: eb,
                         row_count: None,
                         row_stride_elems: None,
@@ -1378,15 +1402,12 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
                 let base_v = match b.mem_env.get(src).cloned() {
                     Some(m) => m,
-                    None => MemRefDesc {
-                        space: "gm".to_string(),
-                        buffer: "unknown".to_string(),
-                        byte_offset: SymExpr::Const(0),
-                        byte_len: SymExpr::Const(32),
-                        elem_bytes: 2,
-                        row_count: None,
-                        row_stride_elems: None,
-                    },
+                    None => {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!("Unresolved source memref '{}' in '{}'", src, op.name),
+                        });
+                        return Ok(());
+                    }
                 };
                 let mut uses = Vec::new();
                 let elem_off = if op.operands.len() >= 2 {
@@ -1396,12 +1417,14 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 };
                 let (st_elems, eb, _) = match find_last_memref_type_info(&op.sig_raw) {
                     Some(info) => info,
-                    None => (Some(16), base_v.elem_bytes, base_v.space.clone()),
+                    None => (None, base_v.elem_bytes, base_v.space.clone()),
                 };
-                let elem_cnt = if op.operands.len() >= 3 {
-                    b.sym_tok(&op.operands[2], &mut uses)
+                let byte_len_e = if op.operands.len() >= 3 {
+                    SymExpr::mul(b.sym_tok(&op.operands[2], &mut uses), SymExpr::Const(eb))
+                } else if let Some(cnt) = st_elems {
+                    SymExpr::Const(cnt * eb)
                 } else {
-                    SymExpr::Const(st_elems.map_or(16, |v| v))
+                    base_v.byte_len.clone()
                 };
                 b.mem_env.insert(
                     dst.clone(),
@@ -1412,7 +1435,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                             base_v.byte_offset,
                             SymExpr::mul(elem_off, SymExpr::Const(eb)),
                         ),
-                        byte_len: SymExpr::mul(elem_cnt, SymExpr::Const(eb)),
+                        byte_len: byte_len_e,
                         elem_bytes: eb,
                         row_count: None,
                         row_stride_elems: None,
@@ -1524,15 +1547,12 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     let lb_e = b.sym_tok(&op.operands[0], &mut uses);
                     let ub_e = b.sym_tok(&op.operands[1], &mut uses);
                     let st_e = b.sym_tok(&op.operands[2], &mut uses);
-                    let st_val = match st_e {
-                        SymExpr::Const(v) if v > 0 => v,
-                        _ => {
-                            b.emit(CfgInst::UnsupportedEffect {
-                                reason: "Non-constant scf.for step".to_string(),
-                            });
-                            return Ok(());
-                        }
-                    };
+                    if matches!(st_e, SymExpr::Const(v) if v <= 0) {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: "Non-positive scf.for step".to_string(),
+                        });
+                        return Ok(());
+                    }
                     let depth = b.active_loop_stack.len();
                     let iv_name = if depth == 0 {
                         "step".to_string()
@@ -1546,10 +1566,14 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
 
                     b.blocks[b.cur_bb].term = Terminator::Jump(hdr_bb);
                     let span = SymExpr::sub(ub_e.clone(), lb_e.clone());
-                    let trip = if st_val == 1 {
-                        span
-                    } else {
-                        SymExpr::CeilDiv(Box::new(span), st_val)
+                    let trip = match &st_e {
+                        SymExpr::Const(1) => span,
+                        SymExpr::Const(st_val) => SymExpr::CeilDiv(Box::new(span), *st_val),
+                        other => {
+                            let adj =
+                                SymExpr::sub(SymExpr::add(span, other.clone()), SymExpr::Const(1));
+                            SymExpr::SymDiv(Box::new(adj), Box::new(other.clone()))
+                        }
                     };
                     b.blocks[hdr_bb].term = Terminator::Branch {
                         cond_reg: None,
@@ -1578,10 +1602,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                             dst: iv_ssa.clone(),
                             expr: SymExpr::add(
                                 lb_e.clone(),
-                                SymExpr::mul(
-                                    SymExpr::Var(iv_name.clone()),
-                                    SymExpr::Const(st_val),
-                                ),
+                                SymExpr::mul(SymExpr::Var(iv_name.clone()), st_e.clone()),
                             ),
                             uses,
                         });
@@ -1607,7 +1628,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         iv_var: iv_name,
                         lower_bound: lb_e,
                         upper_bound: ub_e,
-                        step: st_val,
+                        step: st_e,
                         parent_header: parent_hdr,
                     });
                     b.cur_bb = exit_bb;
@@ -1693,7 +1714,7 @@ enum ScopeFrame {
         iv_name: String,
         lb: SymExpr,
         ub: SymExpr,
-        step: i64,
+        step: SymExpr,
         parent_hdr: Option<BlockId>,
         iter_arg_phis: Vec<String>,
         yield_regs: Vec<String>,
@@ -2417,15 +2438,12 @@ pub fn parse_mlir_to_cfg(
                 let lb_e = b.sym_tok(lb_tok, &mut uses);
                 let ub_e = b.sym_tok(ub_tok, &mut uses);
                 let st_e = b.sym_tok(st_tok, &mut uses);
-                let st_val = match st_e {
-                    SymExpr::Const(v) if v > 0 => v,
-                    _ => {
-                        b.emit(CfgInst::UnsupportedEffect {
-                            reason: format!("Non-constant scf.for step in '{}'", ln),
-                        });
-                        continue;
-                    }
-                };
+                if matches!(st_e, SymExpr::Const(v) if v <= 0) {
+                    b.emit(CfgInst::UnsupportedEffect {
+                        reason: format!("Non-positive scf.for step in '{}'", ln),
+                    });
+                    continue;
+                }
 
                 let mut iter_pairs: Vec<(String, String)> = Vec::new();
                 if let Some(ia_pos) = after_for.find("iter_args(") {
@@ -2493,10 +2511,14 @@ pub fn parse_mlir_to_cfg(
                 b.blocks[hdr_bb].phis = hdr_phis;
                 b.blocks[pre_bb].term = Terminator::Jump(hdr_bb);
                 let span = SymExpr::sub(ub_e.clone(), lb_e.clone());
-                let trip = if st_val == 1 {
-                    span
-                } else {
-                    SymExpr::CeilDiv(Box::new(span), st_val)
+                let trip = match &st_e {
+                    SymExpr::Const(1) => span,
+                    SymExpr::Const(st_val) => SymExpr::CeilDiv(Box::new(span), *st_val),
+                    other => {
+                        let adj =
+                            SymExpr::sub(SymExpr::add(span, other.clone()), SymExpr::Const(1));
+                        SymExpr::SymDiv(Box::new(adj), Box::new(other.clone()))
+                    }
                 };
                 b.blocks[hdr_bb].term = Terminator::Branch {
                     cond_reg: None,
@@ -2527,7 +2549,7 @@ pub fn parse_mlir_to_cfg(
                     dst: iv_ssa,
                     expr: SymExpr::add(
                         lb_e.clone(),
-                        SymExpr::mul(SymExpr::Var(iv_name.clone()), SymExpr::Const(st_val)),
+                        SymExpr::mul(SymExpr::Var(iv_name.clone()), st_e.clone()),
                     ),
                     uses,
                 });
@@ -2539,7 +2561,7 @@ pub fn parse_mlir_to_cfg(
                     iv_name,
                     lb: lb_e,
                     ub: ub_e,
-                    step: st_val,
+                    step: st_e,
                     parent_hdr,
                     iter_arg_phis: resolved_iter_phis,
                     yield_regs: Vec::new(),
@@ -2630,10 +2652,15 @@ pub fn parse_mlir_to_cfg(
 
                 if let Some(after_pc) = rhs.strip_prefix("hivm.hir.pointer_cast") {
                     let (st_elems, eb, space) = match find_last_memref_type_info(rhs) {
-                        Some(info) => info,
-                        None => (Some(1024), 2, "ub".to_string()),
+                        Some((Some(cnt), eb, sp)) => (cnt, eb, sp),
+                        _ => {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: format!("Untyped or unbounded pointer_cast in '{}'", ln),
+                            });
+                            continue;
+                        }
                     };
-                    let nbytes = st_elems.map_or(1024, |v| v) * eb;
+                    let nbytes = st_elems * eb;
                     let mut uses = Vec::new();
                     let off_e = if let (Some(op), Some(cp)) = (after_pc.find('('), after_pc.find(')'))
                     {
@@ -2735,10 +2762,18 @@ pub fn parse_mlir_to_cfg(
                             let from_ty = ty_part[..to_pos].trim();
                             let to_ty = ty_part[to_pos + 4..].trim();
                             let check_ty = if is_trunc { to_ty } else { from_ty };
-                            let bits = check_ty
-                                .trim_start_matches('i')
-                                .parse::<u32>()
-                                .map_or(32, |v| v);
+                            let bits = match check_ty.trim_start_matches('i').parse::<u32>() {
+                                Ok(v) if (1..=64).contains(&v) => v,
+                                _ => {
+                                    b.emit(CfgInst::UnsupportedEffect {
+                                        reason: format!(
+                                            "Unrecognized integer cast bitwidth '{}' in '{}'",
+                                            check_ty, ln
+                                        ),
+                                    });
+                                    continue;
+                                }
+                            };
                             let mut uses = Vec::new();
                             let se = b.sym_tok(src_t, &mut uses);
                             b.emit(CfgInst::CastCheck {
@@ -3001,10 +3036,15 @@ pub fn parse_mlir_to_cfg(
 
                 if rhs.starts_with("memref.alloc") {
                     let (st_elems, eb, space) = match find_last_memref_type_info(rhs) {
-                        Some(info) => info,
-                        None => (Some(1024), 2, "ub".to_string()),
+                        Some((Some(cnt), eb, sp)) => (cnt, eb, sp),
+                        _ => {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: format!("Untyped or unbounded memref.alloc in '{}'", ln),
+                            });
+                            continue;
+                        }
                     };
-                    let nbytes = st_elems.map_or(1024, |v| v) * eb;
+                    let nbytes = st_elems * eb;
                     let mut uses = Vec::new();
                     let off_e = if let Some(off_pos) = rhs.find("offset") {
                         let after_o = &rhs[off_pos..];
@@ -3063,15 +3103,15 @@ pub fn parse_mlir_to_cfg(
                     let src_ssa = sp.next().map_or("", |v| v);
                     let base_v = match b.mem_env.get(src_ssa).cloned() {
                         Some(m) => m,
-                        None => MemRefDesc {
-                            space: "gm".to_string(),
-                            buffer: "unknown".to_string(),
-                            byte_offset: SymExpr::Const(0),
-                            byte_len: SymExpr::Const(32),
-                            elem_bytes: 2,
-                            row_count: None,
-                            row_stride_elems: None,
-                        },
+                        None => {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: format!(
+                                    "Unresolved source memref '{}' in reinterpret_cast",
+                                    src_ssa
+                                ),
+                            });
+                            continue;
+                        }
                     };
                     let mut uses = Vec::new();
                     let elem_off = if let Some(olist) = extract_bracket_list(rhs, "offset") {
@@ -3082,7 +3122,7 @@ pub fn parse_mlir_to_cfg(
                     };
                     let (st_elems, eb, _) = match find_last_memref_type_info(rhs) {
                         Some(info) => info,
-                        None => (Some(16), base_v.elem_bytes, base_v.space.clone()),
+                        None => (None, base_v.elem_bytes, base_v.space.clone()),
                     };
                     let size_exprs: Vec<SymExpr> = match extract_bracket_list(rhs, "sizes") {
                         Some(slist) => slist
@@ -3119,8 +3159,10 @@ pub fn parse_mlir_to_cfg(
                             prod = SymExpr::mul(prod, s_it.clone());
                         }
                         (SymExpr::mul(prod, SymExpr::Const(eb)), None, None)
+                    } else if let Some(cnt) = st_elems {
+                        (SymExpr::Const(cnt * eb), None, None)
                     } else {
-                        (SymExpr::Const(st_elems.map_or(16, |v| v) * eb), None, None)
+                        (base_v.byte_len.clone(), None, None)
                     };
 
                     b.mem_env.insert(
@@ -3166,17 +3208,17 @@ pub fn parse_mlir_to_cfg(
                     };
                     let base_v = match b.mem_env.get(src_ssa).cloned() {
                         Some(m) => m,
-                        None => MemRefDesc {
-                            space: "gm".to_string(),
-                            buffer: "unknown".to_string(),
-                            byte_offset: SymExpr::Const(0),
-                            byte_len: SymExpr::Const(32),
-                            elem_bytes: 2,
-                            row_count: None,
-                            row_stride_elems: None,
-                        },
+                        None => {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: format!(
+                                    "Unresolved source memref '{}' in subview",
+                                    src_ssa
+                                ),
+                            });
+                            continue;
+                        }
                     };
-                    let (_, eb, _) = match find_last_memref_type_info(rhs) {
+                    let (st_elems, eb, _) = match find_last_memref_type_info(rhs) {
                         Some(info) => info,
                         None => (None, base_v.elem_bytes, base_v.space.clone()),
                     };
@@ -3192,18 +3234,18 @@ pub fn parse_mlir_to_cfg(
                     };
 
                     if base_v.space == "gm" && size_exprs.len() == 2 {
-                        let o0 = off_exprs
-                            .first()
-                            .cloned()
-                            .unwrap_or(SymExpr::Const(0));
-                        let o1 = off_exprs
-                            .get(1)
-                            .cloned()
-                            .unwrap_or(SymExpr::Const(0));
-                        let r_stride = base_v
-                            .row_stride_elems
-                            .clone()
-                            .unwrap_or_else(|| size_exprs[1].clone());
+                        let o0 = match off_exprs.first() {
+                            Some(e) => e.clone(),
+                            None => SymExpr::Const(0),
+                        };
+                        let o1 = match off_exprs.get(1) {
+                            Some(e) => e.clone(),
+                            None => SymExpr::Const(0),
+                        };
+                        let r_stride = match &base_v.row_stride_elems {
+                            Some(rs) => rs.clone(),
+                            None => size_exprs[1].clone(),
+                        };
                         let add_elems = SymExpr::add(SymExpr::mul(o0, r_stride.clone()), o1);
                         b.mem_env.insert(
                             lhs,
@@ -3233,19 +3275,21 @@ pub fn parse_mlir_to_cfg(
                                 off_exprs[1].clone(),
                             )
                         } else {
-                            off_exprs
-                                .first()
-                                .cloned()
-                                .unwrap_or(SymExpr::Const(0))
+                            match off_exprs.first() {
+                                Some(e) => e.clone(),
+                                None => SymExpr::Const(0),
+                            }
                         };
-                        let elem_cnt = if !size_exprs.is_empty() {
+                        let byte_len_e = if !size_exprs.is_empty() {
                             let mut prod = size_exprs[0].clone();
                             for s_it in &size_exprs[1..] {
                                 prod = SymExpr::mul(prod, s_it.clone());
                             }
-                            prod
+                            SymExpr::mul(prod, SymExpr::Const(eb))
+                        } else if let Some(cnt) = st_elems {
+                            SymExpr::Const(cnt * eb)
                         } else {
-                            SymExpr::Const(16)
+                            base_v.byte_len.clone()
                         };
                         b.mem_env.insert(
                             lhs,
@@ -3256,7 +3300,7 @@ pub fn parse_mlir_to_cfg(
                                     base_v.byte_offset,
                                     SymExpr::mul(elem_off, SymExpr::Const(eb)),
                                 ),
-                                byte_len: SymExpr::mul(elem_cnt, SymExpr::Const(eb)),
+                                byte_len: byte_len_e,
                                 elem_bytes: eb,
                                 row_count: None,
                                 row_stride_elems: None,
