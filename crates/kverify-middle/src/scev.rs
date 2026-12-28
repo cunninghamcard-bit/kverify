@@ -1413,46 +1413,62 @@ fn infer_trip_count_for_loop(
                 None
             };
 
-            if let Some(BoolExpr::Cmp { op, lhs, rhs }) = stay_cond {
-                if let (Some((c_l, r_l)), Some((c_r, r_r))) = (
-                    extract_linear_iv_coeff_and_rest(&lhs, &lp.iv_name),
-                    extract_linear_iv_coeff_and_rest(&rhs, &lp.iv_name),
-                ) {
-                    let raw_diff = c_l - c_r;
-                    if raw_diff != 0 {
-                        let (stride, bound_minus_offset, norm_op) = if raw_diff > 0 {
-                            (raw_diff, SymExpr::sub(r_r, r_l), op)
-                        } else {
-                            (-raw_diff, SymExpr::sub(r_l, r_r), op.flip())
-                        };
-                        let is_latch = lp.latches.contains(&bb);
-                        match norm_op {
-                            CmpOp::Lt | CmpOp::Ne => {
-                                let adj = if is_latch {
-                                    SymExpr::add(bound_minus_offset, SymExpr::Const(stride))
-                                } else {
-                                    bound_minus_offset
-                                };
-                                let trip = if stride == 1 {
-                                    adj
-                                } else if norm_op == CmpOp::Ne {
-                                    SymExpr::FloorDiv(Box::new(adj), stride)
-                                } else {
-                                    SymExpr::CeilDiv(Box::new(adj), stride)
-                                };
-                                return (SymExpr::Const(0), trip, stride);
+            let mut stay_conjs = Vec::new();
+            if let Some(ref sc) = stay_cond {
+                fn collect_and_leaves<'b>(e: &'b BoolExpr, out: &mut Vec<&'b BoolExpr>) {
+                    match e {
+                        BoolExpr::And(l, r) => {
+                            collect_and_leaves(l, out);
+                            collect_and_leaves(r, out);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                collect_and_leaves(sc, &mut stay_conjs);
+            }
+
+            for conj in stay_conjs {
+                if let BoolExpr::Cmp { op, lhs, rhs } = conj {
+                    if let (Some((c_l, r_l)), Some((c_r, r_r))) = (
+                        extract_linear_iv_coeff_and_rest(lhs, &lp.iv_name),
+                        extract_linear_iv_coeff_and_rest(rhs, &lp.iv_name),
+                    ) {
+                        let raw_diff = c_l - c_r;
+                        if raw_diff != 0 {
+                            let (stride, bound_minus_offset, norm_op) = if raw_diff > 0 {
+                                (raw_diff, SymExpr::sub(r_r, r_l), *op)
+                            } else {
+                                (-raw_diff, SymExpr::sub(r_l, r_r), op.flip())
+                            };
+                            let is_latch = lp.latches.contains(&bb);
+                            match norm_op {
+                                CmpOp::Lt | CmpOp::Ne => {
+                                    let adj = if is_latch {
+                                        SymExpr::add(bound_minus_offset, SymExpr::Const(stride))
+                                    } else {
+                                        bound_minus_offset
+                                    };
+                                    let trip = if stride == 1 {
+                                        adj
+                                    } else if norm_op == CmpOp::Ne {
+                                        SymExpr::FloorDiv(Box::new(adj), stride)
+                                    } else {
+                                        SymExpr::CeilDiv(Box::new(adj), stride)
+                                    };
+                                    return (SymExpr::Const(0), trip, stride);
+                                }
+                                CmpOp::Le => {
+                                    let inc = if is_latch { stride + 1 } else { 1 };
+                                    let adj = SymExpr::add(bound_minus_offset, SymExpr::Const(inc));
+                                    let trip = if stride == 1 {
+                                        adj
+                                    } else {
+                                        SymExpr::CeilDiv(Box::new(adj), stride)
+                                    };
+                                    return (SymExpr::Const(0), trip, stride);
+                                }
+                                _ => {}
                             }
-                            CmpOp::Le => {
-                                let inc = if is_latch { stride + 1 } else { 1 };
-                                let adj = SymExpr::add(bound_minus_offset, SymExpr::Const(inc));
-                                let trip = if stride == 1 {
-                                    adj
-                                } else {
-                                    SymExpr::CeilDiv(Box::new(adj), stride)
-                                };
-                                return (SymExpr::Const(0), trip, stride);
-                            }
-                            _ => {}
                         }
                     }
                 }

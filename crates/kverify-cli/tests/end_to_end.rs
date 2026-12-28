@@ -999,3 +999,138 @@ fn verify_blackwell_lifecycle_fastdivmod_and_io_completeness_contracts() {
     assert!(iogap_rules.contains("DEAD_CONTRACT_INPUT"));
     assert!(iogap_rules.contains("OUTPUT_COVERAGE_GAP"));
 }
+
+#[test]
+fn verify_hivm_strided_workspace_while_and_split_mix_contracts() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let tmp_dir = std::env::temp_dir().join("kverify_hivm_frontend_suite");
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let mlir_src = r#"func.func @_strided_mix_while_kernel(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>>, %arg4: memref<?xf32, #hivm.address_space<gm>>, %arg5: i32) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, hivm.func_core_type = #hivm.func_core_type<AIV>, hivm.part_of_mix, hivm.storage_aligned, mix_mode = "mix", parallel_mode = "simd"} {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c64 = arith.constant 64 : index
+  %c0_i64 = arith.constant 0 : i64
+  %c64_i64 = arith.constant 64 : i64
+  %c256_i64 = arith.constant 256 : i64
+  %c512_i64 = arith.constant 512 : i64
+  %c768_i64 = arith.constant 768 : i64
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c4_i32 = arith.constant 4 : i32
+  %c127_i32 = arith.constant 127 : i32
+  %c23_i32 = arith.constant 23 : i32
+  %cst_zero = arith.constant 0.000000e+00 : f32
+  hivm.hir.set_ffts_base_addr %arg0
+  hivm.hir.set_mask_norm
+  hivm.hir.set_ctrl true at ctrl[6]
+  hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_S>] flag = 0
+  %bid = hivm.hir.get_block_idx -> i64
+  %bid32 = arith.trunci %bid : i64 to i32
+  %flag_lt = arith.cmpi slt, %bid32, %arg5 : i32
+  %flag_idx = arith.index_castui %flag_lt : i1 to index
+  %off_base = arith.muli %bid, %c64_i64 : i64
+  %off_idx = arith.index_cast %off_base : i64 to index
+  %in_sub = memref.reinterpret_cast %arg3 to offset: [%off_idx], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  %base_buf, %meta_off, %meta_sz, %meta_st = memref.extract_strided_metadata %in_sub : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>> -> memref<f32, #hivm.address_space<gm>>, index, index, index
+  %rebuilt_in = memref.reinterpret_cast %base_buf to offset: [%meta_off], sizes: [64], strides: [1] : memref<f32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  %ws_buf = memref_ext.alloc_workspace() from %arg2 offset = [%c0] : from memref<?xi8, #hivm.address_space<gm>> to memref<256xi8, #hivm.address_space<gm>>
+  %ws_f32 = hivm.hir.bitcast %ws_buf : memref<256xi8, #hivm.address_space<gm>> -> memref<64xf32, #hivm.address_space<gm>>
+  %ub_a = hivm.hir.pointer_cast(%c0_i64) : memref<64xf32, #hivm.address_space<ub>>
+  %ub_b = hivm.hir.pointer_cast(%c256_i64) : memref<64xf32, #hivm.address_space<ub>>
+  %ub_sel = scf.if %flag_lt -> (memref<64xf32, #hivm.address_space<ub>>) {
+    scf.yield %ub_a : memref<64xf32, #hivm.address_space<ub>>
+  } else {
+    scf.yield %ub_b : memref<64xf32, #hivm.address_space<ub>>
+  }
+  hivm.hir.load ins(%rebuilt_in : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>) outs(%ub_sel : memref<64xf32, #hivm.address_space<ub>>)
+  hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_V>, <EVENT_ID0>]
+  hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_V>, <EVENT_ID0>]
+  %ub_max = hivm.hir.pointer_cast(%c512_i64) : memref<1xf32, #hivm.address_space<ub>>
+  %ub_idx = hivm.hir.pointer_cast(%c768_i64) : memref<1xi32, #hivm.address_space<ub>>
+  hivm.hir.vreduce <max_with_index_left> ins(%ub_sel : memref<64xf32, #hivm.address_space<ub>>) outs(%ub_max, %ub_idx : memref<1xf32, #hivm.address_space<ub>>, memref<1xi32, #hivm.address_space<ub>>) reduce_dims = [0]
+  hivm.hir.set_flag[<PIPE_V>, <PIPE_S>, <EVENT_ID0>]
+  hivm.hir.wait_flag[<PIPE_V>, <PIPE_S>, <EVENT_ID0>]
+  %vmax = memref.load %ub_max[%c0] : memref<1xf32, #hivm.address_space<ub>>
+  %is_pos = arith.cmpf ogt, %vmax, %cst_zero : f32
+  %exp_bits = arith.shli %c127_i32, %c23_i32 : i32
+  %scale_one = arith.bitcast %exp_bits : i32 to f32
+  %w_res = scf.while (%it = %c0_i32) : (i32) -> i32 {
+    %lt4 = arith.cmpi slt, %it, %c4_i32 : i32
+    %go = arith.andi %lt4, %is_pos : i1
+    scf.condition(%go) %it : i32
+  } do {
+  ^bb0(%body_it: i32):
+    %nxt = arith.addi %body_it, %c1_i32 : i32
+    scf.yield %nxt : i32
+  }
+  hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+  hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+  %out_sub = memref.reinterpret_cast %arg4 to offset: [%off_idx], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.store ins(%ub_sel : memref<64xf32, #hivm.address_space<ub>>) outs(%out_sub : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>)
+  hivm.hir.sync_block_set[<CUBE>, <PIPE_MTE3>, <PIPE_S>] flag = 1
+  return
+}
+"#;
+
+    let contract_src = r#"{
+  "kernel_name": "_strided_mix_while_kernel",
+  "block_dim_expr": "M",
+  "threads_per_block": 1,
+  "dims": {
+    "M": {
+      "min": 1,
+      "max": 1024,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "arg5": "M"
+  },
+  "tensors": {
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 64",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Y": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 64",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  },
+  "launch_grid": {
+    "x": {
+      "expr": "M",
+      "abi_type": "u16"
+    }
+  }
+}"#;
+
+    let mlir_path = tmp_dir.join("strided_mix_while.mlir");
+    let contract_path = tmp_dir.join("strided_mix_while.contract.json");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+    fs::write(&contract_path, contract_src).expect("write contract");
+
+    let rep = verify_ir_file(
+        &mlir_path,
+        &contract_path,
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("verify strided mix while hivm mlir");
+    assert_eq!(
+        rep.verdict,
+        Verdict::Proved,
+        "Expected Proved on strided mix while HIVM MLIR, got {:?}",
+        rep
+    );
+    assert!(rep.findings.is_empty());
+}
+

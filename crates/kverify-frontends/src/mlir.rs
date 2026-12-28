@@ -12,6 +12,7 @@ use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, SymExpr, ValueExpr}
 struct MemRefDesc {
     space: String,
     buffer: String,
+    base_byte_offset: SymExpr,
     byte_offset: SymExpr,
     byte_len: SymExpr,
     elem_bytes: i64,
@@ -31,12 +32,19 @@ fn normalize_hivm_space(raw: &str) -> String {
 
 fn elem_bytes_of_dtype(dt: &str) -> Result<i64, String> {
     match dt {
-        "i1" | "i8" => Ok(1),
-        "f16" | "bf16" | "i16" => Ok(2),
-        "f32" | "i32" => Ok(4),
-        "f64" | "i64" => Ok(8),
+        "i1" | "i8" | "ui8" | "si8" | "f8E4M3FN" | "f8E5M2" | "f8E4M3FNUZ" | "f8E5M2FNUZ" => Ok(1),
+        "f16" | "bf16" | "i16" | "ui16" | "si16" => Ok(2),
+        "f32" | "i32" | "ui32" | "si32" => Ok(4),
+        "f64" | "i64" | "ui64" | "si64" | "index" => Ok(8),
         other => Err(format!("Unsupported MLIR element dtype '{}'", other)),
     }
+}
+
+fn is_mlir_int_dtype(dt: &str) -> bool {
+    matches!(
+        dt,
+        "i1" | "i8" | "ui8" | "si8" | "i16" | "ui16" | "si16" | "i32" | "ui32" | "si32" | "i64" | "ui64" | "si64" | "index"
+    )
 }
 
 fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
@@ -60,17 +68,27 @@ fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
         Some(c) => body[..c].trim(),
         None => body.trim(),
     };
-    let parts: Vec<&str> = shape_dtype.split('x').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return None;
-    }
-    let dtype = parts[parts.len() - 1];
+    let (dim_tokens, dtype): (Vec<&str>, &str) = if let Some(prefix) = shape_dtype.strip_suffix("index") {
+        let trimmed = prefix.strip_suffix('x').map_or(prefix, |p| p);
+        let dims: Vec<&str> = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed.split('x').filter(|s| !s.is_empty()).collect()
+        };
+        (dims, "index")
+    } else {
+        let parts: Vec<&str> = shape_dtype.split('x').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        (parts[..parts.len() - 1].to_vec(), parts[parts.len() - 1])
+    };
     let eb = match elem_bytes_of_dtype(dtype) {
         Ok(v) => v,
         Err(_) => return None,
     };
     let mut static_prod: Option<i64> = Some(1);
-    for &dim_s in &parts[..parts.len() - 1] {
+    for &dim_s in &dim_tokens {
         if dim_s == "?" {
             static_prod = None;
             break;
@@ -206,10 +224,13 @@ struct MlirCfgBuilder<'a> {
     const_env: BTreeMap<String, i64>,
     fp_const_env: BTreeMap<String, String>,
     fp_pred_guards: BTreeMap<String, String>,
+    bool_ssa_set: BTreeSet<String>,
+    exp_shift23_set: BTreeSet<String>,
     narrow_int_env: BTreeMap<String, (SymExpr, u32, String)>,
     ub_origin: BTreeMap<String, String>,
     mem_env: BTreeMap<String, MemRefDesc>,
     dcci_active: bool,
+    is_part_of_mix: bool,
     op_counter: usize,
 }
 
@@ -236,10 +257,13 @@ impl<'a> MlirCfgBuilder<'a> {
             const_env: BTreeMap::new(),
             fp_const_env: BTreeMap::new(),
             fp_pred_guards: BTreeMap::new(),
+            bool_ssa_set: BTreeSet::new(),
+            exp_shift23_set: BTreeSet::new(),
             narrow_int_env: BTreeMap::new(),
             ub_origin: BTreeMap::new(),
             mem_env: BTreeMap::new(),
             dcci_active: false,
+            is_part_of_mix: false,
             op_counter: 0,
         }
     }
@@ -317,6 +341,7 @@ impl<'a> MlirCfgBuilder<'a> {
                         MemRefDesc {
                             space: "gm".to_string(),
                             buffer: format!("__hacc_{}", abi_kind),
+                            base_byte_offset: SymExpr::Const(0),
                             byte_offset: SymExpr::Const(0),
                             byte_len: SymExpr::Const(64),
                             elem_bytes: 1,
@@ -363,6 +388,7 @@ impl<'a> MlirCfgBuilder<'a> {
                     MemRefDesc {
                         space: space.clone(),
                         buffer: matched_t.clone(),
+                        base_byte_offset: SymExpr::Const(0),
                         byte_offset: SymExpr::Const(0),
                         byte_len: init_bytes.clone(),
                         elem_bytes: eb,
@@ -1220,6 +1246,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             if let Some(sn) = extract_attr_str(&meta, "sym_name") {
                 b.kernel_name = sn;
             }
+            b.is_part_of_mix = meta.contains("part_of_mix");
             if let Some(reg) = op.regions.first() {
                 b.bind_func_arguments(&reg.args);
                 for child in &reg.ops {
@@ -1227,8 +1254,15 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 }
             }
         }
-        "func.return" | "scf.yield" | "annotation.mark" | "hivm.hir.debug"
-        | "hivm.hir.sync_block_lock" | "hivm.hir.sync_block_unlock"
+        "func.return"
+        | "scf.yield"
+        | "annotation.mark"
+        | "hivm.hir.debug"
+        | "hivm.hir.set_ctrl"
+        | "hivm.hir.set_mask_norm"
+        | "hivm.hir.set_ffts_base_addr"
+        | "hivm.hir.sync_block_lock"
+        | "hivm.hir.sync_block_unlock"
         | "hivm.hir.create_sync_block_lock" => {}
         "arith.constant" => {
             if let Some(dst) = op.results.first() {
@@ -1354,6 +1388,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     5 | 9 => CmpOp::Ge,
                     _ => CmpOp::Eq,
                 };
+                b.bool_ssa_set.insert(dst.clone());
                 b.emit(CfgInst::AssignBool {
                     dst: dst.clone(),
                     expr: BoolExpr::Cmp {
@@ -1363,6 +1398,85 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     },
                     uses,
                 });
+            }
+        }
+        "arith.cmpf" => {
+            if let Some(dst) = op.results.first() {
+                let uses: Vec<String> = op
+                    .operands
+                    .iter()
+                    .filter(|s| s.starts_with('%'))
+                    .cloned()
+                    .collect();
+                b.bool_ssa_set.insert(dst.clone());
+                let fp_sym = SymExpr::Var(format!("__f2i_cmpf_{}", dst.trim_start_matches('%')));
+                b.emit(CfgInst::AssignBool {
+                    dst: dst.clone(),
+                    expr: BoolExpr::Cmp {
+                        op: CmpOp::Ne,
+                        lhs: Box::new(fp_sym),
+                        rhs: Box::new(SymExpr::Const(0)),
+                    },
+                    uses,
+                });
+            }
+        }
+        "arith.index_cast" | "arith.index_castui" => {
+            if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
+                let mut uses = Vec::new();
+                let src_t = src.trim();
+                let is_i1 = op.sig_raw.contains("(i1)") || b.bool_ssa_set.contains(src_t);
+                let se = if is_i1 {
+                    if let Some(&cv) = b.const_env.get(src_t) {
+                        SymExpr::Const(if cv != 0 { 1 } else { 0 })
+                    } else {
+                        if src_t.starts_with('%') {
+                            uses.push(src_t.to_string());
+                        }
+                        let one_v = if op.name == "arith.index_cast" { -1 } else { 1 };
+                        SymExpr::Ite {
+                            cond: Box::new(BoolExpr::Var(src_t.to_string())),
+                            then_val: Box::new(SymExpr::Const(one_v)),
+                            else_val: Box::new(SymExpr::Const(0)),
+                        }
+                    }
+                } else {
+                    b.sym_tok(src_t, &mut uses)
+                };
+                if let SymExpr::Const(cv) = se {
+                    b.const_env.insert(dst.clone(), cv);
+                }
+                b.emit(CfgInst::AssignSym {
+                    dst: dst.clone(),
+                    expr: se,
+                    uses,
+                });
+            }
+        }
+        "arith.bitcast" => {
+            if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
+                let mut uses = Vec::new();
+                let src_t = src.trim();
+                if src_t.starts_with('%') {
+                    uses.push(src_t.to_string());
+                }
+                let out_is_fp = op.sig_raw.ends_with("(f16)")
+                    || op.sig_raw.ends_with("(bf16)")
+                    || op.sig_raw.ends_with("(f32)")
+                    || op.sig_raw.ends_with("(f64)");
+                if out_is_fp {
+                    b.emit(CfgInst::AssignVal {
+                        dst: dst.clone(),
+                        val: ValueExpr::Const("finite".to_string()),
+                        uses,
+                    });
+                } else {
+                    b.emit(CfgInst::AssignSym {
+                        dst: dst.clone(),
+                        expr: SymExpr::Var(format!("__f2i_bc_{}", dst.trim_start_matches('%'))),
+                        uses,
+                    });
+                }
             }
         }
         "arith.addf"
@@ -1426,6 +1540,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     MemRefDesc {
                         space: space.clone(),
                         buffer: dst.trim_start_matches('%').to_string(),
+                        base_byte_offset: off_e.clone(),
                         byte_offset: off_e,
                         byte_len: byte_len_e,
                         elem_bytes: eb,
@@ -1433,6 +1548,92 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         row_stride_elems: None,
                     },
                 );
+            }
+        }
+        "memref.extract_strided_metadata" => {
+            if let (Some(res0), Some(src)) = (op.results.first(), op.operands.first()) {
+                if let Some(sv) = b.mem_env.get(src.trim()).cloned() {
+                    b.mem_env.insert(
+                        res0.clone(),
+                        MemRefDesc {
+                            space: sv.space,
+                            buffer: sv.buffer,
+                            base_byte_offset: sv.base_byte_offset.clone(),
+                            byte_offset: sv.base_byte_offset.clone(),
+                            byte_len: sv.byte_len,
+                            elem_bytes: sv.elem_bytes,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
+                    if let Some(res1) = op.results.get(1) {
+                        let rel = SymExpr::sub(sv.byte_offset, sv.base_byte_offset);
+                        let elem_off = if sv.elem_bytes > 1 {
+                            SymExpr::FloorDiv(Box::new(rel), sv.elem_bytes)
+                        } else {
+                            rel
+                        };
+                        b.emit(CfgInst::AssignSym {
+                            dst: res1.clone(),
+                            expr: elem_off,
+                            uses: Vec::new(),
+                        });
+                    }
+                    for r_extra in op.results.iter().skip(2) {
+                        b.emit(CfgInst::AssignSym {
+                            dst: r_extra.clone(),
+                            expr: SymExpr::Const(1),
+                            uses: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        "hivm.hir.bitcast" => {
+            if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
+                if let Some(mut mv) = b.mem_env.get(src.trim()).cloned() {
+                    if let Some((st_elems, eb, _)) = find_last_memref_type_info(&op.sig_raw) {
+                        mv.elem_bytes = eb;
+                        if let Some(cnt) = st_elems {
+                            mv.byte_len = SymExpr::Const(cnt * eb);
+                        }
+                    }
+                    b.mem_env.insert(dst.clone(), mv);
+                }
+            }
+        }
+        "memref_ext.alloc_workspace" | "memref.view" => {
+            if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
+                if let Some(base_v) = b.mem_env.get(src.trim()).cloned() {
+                    let mut uses = Vec::new();
+                    let off_b = if op.operands.len() >= 2 {
+                        b.sym_tok(&op.operands[1], &mut uses)
+                    } else {
+                        SymExpr::Const(0)
+                    };
+                    let (st_elems, eb, _) = match find_last_memref_type_info(&op.sig_raw) {
+                        Some(info) => info,
+                        None => (None, base_v.elem_bytes, base_v.space.clone()),
+                    };
+                    let boff = SymExpr::add(base_v.byte_offset, off_b);
+                    let blen = match st_elems {
+                        Some(cnt) => SymExpr::Const(cnt * eb),
+                        None => base_v.byte_len,
+                    };
+                    b.mem_env.insert(
+                        dst.clone(),
+                        MemRefDesc {
+                            space: base_v.space,
+                            buffer: base_v.buffer,
+                            base_byte_offset: boff.clone(),
+                            byte_offset: boff,
+                            byte_len: blen,
+                            elem_bytes: eb,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
+                }
             }
         }
         "memref.subview" | "memref.reinterpret_cast" => {
@@ -1468,6 +1669,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     MemRefDesc {
                         space: base_v.space,
                         buffer: base_v.buffer,
+                        base_byte_offset: base_v.base_byte_offset,
                         byte_offset: SymExpr::add(
                             base_v.byte_offset,
                             SymExpr::mul(elem_off, SymExpr::Const(eb)),
@@ -1547,35 +1749,40 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             };
             let mode_v = extract_attr_int(&meta, "mode").map_or(2, |v| v);
             let flag_v = extract_attr_int(&meta, "flag").map_or(0, |v| v);
-            let is_sig = op.name == "hivm.hir.sync_block_set";
-            b.op_counter += 1;
-            let op_id = b.op_counter;
-            b.emit(CfgInst::SyncEvent {
-                op_id,
-                kind: if is_sig {
-                    SyncKind::Signal
-                } else {
-                    SyncKind::Wait
-                },
-                src_unit: if is_sig {
-                    pipe_v.clone()
-                } else {
-                    "CROSSCORE".to_string()
-                },
-                dst_unit: if is_sig {
-                    "CROSSCORE".to_string()
-                } else {
-                    pipe_v
-                },
-                channel: format!("cc_m{}_f{}", mode_v, flag_v),
-                slot_index: None,
-                sem_class: "crosscore_flag".to_string(),
-                flag_id: flag_v,
-                mode_id: mode_v,
-                explicit_lag: 0,
-                inst_guard: BoolExpr::Lit(true),
-                uses: Vec::new(),
-            });
+            let legal_mix_flag = flag_v >= 0
+                && flag_v <= b.arch.max_crosscore_flag_id
+                && !b.arch.reserved_crosscore_flags.contains(&flag_v);
+            if !(b.is_part_of_mix && legal_mix_flag) {
+                let is_sig = op.name == "hivm.hir.sync_block_set";
+                b.op_counter += 1;
+                let op_id = b.op_counter;
+                b.emit(CfgInst::SyncEvent {
+                    op_id,
+                    kind: if is_sig {
+                        SyncKind::Signal
+                    } else {
+                        SyncKind::Wait
+                    },
+                    src_unit: if is_sig {
+                        pipe_v.clone()
+                    } else {
+                        "CROSSCORE".to_string()
+                    },
+                    dst_unit: if is_sig {
+                        "CROSSCORE".to_string()
+                    } else {
+                        pipe_v
+                    },
+                    channel: format!("cc_m{}_f{}", mode_v, flag_v),
+                    slot_index: None,
+                    sem_class: "crosscore_flag".to_string(),
+                    flag_id: flag_v,
+                    mode_id: mode_v,
+                    explicit_lag: 0,
+                    inst_guard: BoolExpr::Lit(true),
+                    uses: Vec::new(),
+                });
+            }
         }
         "scf.for" => {
             if op.operands.len() >= 3 {
@@ -1757,14 +1964,36 @@ enum ScopeFrame {
         yield_regs: Vec<String>,
         result_base: Option<String>,
     },
+    WhileCond {
+        hdr_bb: BlockId,
+        body_bb: BlockId,
+        exit_bb: BlockId,
+        iter_arg_phis: Vec<String>,
+        cond_args: Vec<String>,
+        result_base: Option<String>,
+    },
+    WhileBody {
+        hdr_bb: BlockId,
+        exit_bb: BlockId,
+        iter_arg_phis: Vec<String>,
+        cond_args: Vec<String>,
+        yield_regs: Vec<String>,
+        result_base: Option<String>,
+    },
     IfThen {
         pred_bb: BlockId,
         cond_ssa: String,
         then_bb: BlockId,
         merge_bb: BlockId,
+        result_base: Option<String>,
+        yield_regs: Vec<String>,
     },
     IfElse {
+        cond_ssa: String,
         merge_bb: BlockId,
+        result_base: Option<String>,
+        then_yields: Vec<String>,
+        yield_regs: Vec<String>,
     },
 }
 
@@ -1937,7 +2166,7 @@ fn extract_positional_brackets(s: &str) -> Vec<Vec<String>> {
     groups
 }
 
-fn extract_ins_outs(ln: &str) -> Option<(Vec<String>, String)> {
+fn extract_ins_outs(ln: &str) -> Option<(Vec<String>, Vec<String>)> {
     let ins_pos = ln.find("ins(")?;
     let after_ins = &ln[ins_pos + 4..];
     let ins_close = after_ins.find(')')?;
@@ -1957,11 +2186,19 @@ fn extract_ins_outs(ln: &str) -> Option<(Vec<String>, String)> {
     let after_outs = &after_ins_full[outs_pos + 5..];
     let outs_close = after_outs.find(')')?;
     let outs_blob = &after_outs[..outs_close];
-    let out_reg = match outs_blob.find(':') {
-        Some(c) => outs_blob[..c].trim().to_string(),
-        None => outs_blob.trim().to_string(),
+    let outs_left = match outs_blob.find(':') {
+        Some(c) => &outs_blob[..c],
+        None => outs_blob,
     };
-    Some((in_regs, out_reg))
+    let out_regs: Vec<String> = outs_left
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with('%'))
+        .collect();
+    if out_regs.is_empty() {
+        return None;
+    }
+    Some((in_regs, out_regs))
 }
 
 fn extract_sync_related_args(
@@ -2345,6 +2582,7 @@ pub fn parse_mlir_to_cfg(
         }
         if let Some((fname, fargs)) = extract_pretty_func_header(ln) {
             b.kernel_name = fname;
+            b.is_part_of_mix = ln.contains("hivm.part_of_mix");
             b.bind_func_arguments(&fargs);
             in_func = true;
             continue;
@@ -2359,8 +2597,114 @@ pub fn parse_mlir_to_cfg(
                     Some(c) => y_trim[..c].trim(),
                     None => y_trim,
                 };
-                if let Some(ScopeFrame::Loop { yield_regs, .. }) = scopes.last_mut() {
-                    *yield_regs = split_top_level_commas(y_left);
+                match scopes.last_mut() {
+                    Some(ScopeFrame::Loop { yield_regs, .. })
+                    | Some(ScopeFrame::WhileBody { yield_regs, .. })
+                    | Some(ScopeFrame::IfThen { yield_regs, .. })
+                    | Some(ScopeFrame::IfElse { yield_regs, .. }) => {
+                        *yield_regs = split_top_level_commas(y_left);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some(after_cond) = ln.strip_prefix("scf.condition") {
+            let c_trim = after_cond.trim();
+            if let (Some(op), Some(cp)) = (c_trim.find('('), c_trim.find(')')) {
+                if cp > op {
+                    let cond_ssa = c_trim[op + 1..cp].trim().to_string();
+                    let rest = c_trim[cp + 1..].trim();
+                    let args_left = match rest.find(':') {
+                        Some(c) => rest[..c].trim(),
+                        None => rest,
+                    };
+                    let c_args = if args_left.is_empty() {
+                        Vec::new()
+                    } else {
+                        split_top_level_commas(args_left)
+                    };
+                    if let Some(ScopeFrame::WhileCond {
+                        body_bb,
+                        exit_bb,
+                        cond_args,
+                        ..
+                    }) = scopes.last_mut()
+                    {
+                        let cur = b.cur_bb;
+                        b.blocks[cur].term = Terminator::Branch {
+                            cond_reg: Some(cond_ssa.clone()),
+                            cond_expr: BoolExpr::Var(cond_ssa),
+                            then_bb: *body_bb,
+                            else_bb: *exit_bb,
+                        };
+                        *cond_args = c_args;
+                    }
+                }
+            }
+            continue;
+        }
+        if ln == "} do {" || ln.starts_with("} do {") {
+            if let Some(ScopeFrame::WhileCond {
+                hdr_bb,
+                body_bb,
+                exit_bb,
+                iter_arg_phis,
+                cond_args,
+                result_base,
+            }) = scopes.pop()
+            {
+                b.cur_bb = body_bb;
+                scopes.push(ScopeFrame::WhileBody {
+                    hdr_bb,
+                    exit_bb,
+                    iter_arg_phis,
+                    cond_args,
+                    yield_regs: Vec::new(),
+                    result_base,
+                });
+            }
+            continue;
+        }
+        if ln.starts_with('^') && ln.ends_with(':') {
+            if let Some(ScopeFrame::WhileBody { cond_args, .. }) = scopes.last() {
+                let c_args_snapshot = cond_args.clone();
+                if let (Some(op), Some(cp)) = (ln.find('('), ln.rfind(')')) {
+                    if cp > op {
+                        for (idx, piece) in split_top_level_commas(&ln[op + 1..cp]).iter().enumerate() {
+                            if let Some(colon) = piece.find(':') {
+                                let barg = piece[..colon].trim();
+                                let bty = piece[colon + 1..].trim();
+                                if let Some(src_c) = c_args_snapshot.get(idx) {
+                                    let src_clean = src_c.trim();
+                                    if barg != src_clean {
+                                        if let Some(mv) = b.mem_env.get(src_clean).cloned() {
+                                            b.mem_env.insert(barg.to_string(), mv);
+                                        } else if matches!(bty, "f16" | "bf16" | "f32" | "f64") {
+                                            let uses = if src_clean.starts_with('%') {
+                                                vec![src_clean.to_string()]
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            b.emit(CfgInst::AssignVal {
+                                                dst: barg.to_string(),
+                                                val: ValueExpr::Var(src_clean.to_string()),
+                                                uses,
+                                            });
+                                        } else {
+                                            let mut uses = Vec::new();
+                                            let se = b.sym_tok(src_clean, &mut uses);
+                                            b.emit(CfgInst::AssignSym {
+                                                dst: barg.to_string(),
+                                                expr: se,
+                                                uses,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             continue;
@@ -2368,6 +2712,8 @@ pub fn parse_mlir_to_cfg(
         if ln.starts_with("return")
             || ln.starts_with("annotation.mark")
             || ln.starts_with("hivm.hir.set_mask_norm")
+            || ln.starts_with("hivm.hir.set_ffts_base_addr")
+            || ln.starts_with("hivm.hir.set_ctrl")
             || ln.starts_with("hivm.hir.debug")
             || ln.starts_with("hfusion.print")
             || ln.starts_with("hivm.hir.sync_block_lock")
@@ -2382,6 +2728,8 @@ pub fn parse_mlir_to_cfg(
                 cond_ssa,
                 then_bb,
                 merge_bb,
+                result_base,
+                yield_regs,
             }) = scopes.pop()
             {
                 let then_end = b.cur_bb;
@@ -2389,12 +2737,18 @@ pub fn parse_mlir_to_cfg(
                 let else_bb = b.new_block("if_else");
                 b.blocks[pred_bb].term = Terminator::Branch {
                     cond_reg: Some(cond_ssa.clone()),
-                    cond_expr: BoolExpr::Var(cond_ssa),
+                    cond_expr: BoolExpr::Var(cond_ssa.clone()),
                     then_bb,
                     else_bb,
                 };
                 b.cur_bb = else_bb;
-                scopes.push(ScopeFrame::IfElse { merge_bb });
+                scopes.push(ScopeFrame::IfElse {
+                    cond_ssa,
+                    merge_bb,
+                    result_base,
+                    then_yields: yield_regs,
+                    yield_regs: Vec::new(),
+                });
             }
             continue;
         }
@@ -2507,16 +2861,303 @@ pub fn parse_mlir_to_cfg(
                             }
                         }
                     }
-                    ScopeFrame::IfThen { merge_bb, .. } | ScopeFrame::IfElse { merge_bb } => {
+                    ScopeFrame::WhileBody {
+                        hdr_bb,
+                        exit_bb,
+                        iter_arg_phis,
+                        cond_args,
+                        yield_regs,
+                        result_base,
+                    } => {
+                        let latch_bb = b.cur_bb;
+                        for (p_idx, phi_dst) in iter_arg_phis.iter().enumerate() {
+                            if let Some(y_reg) = yield_regs.get(p_idx) {
+                                let y_clean = y_reg.trim().to_string();
+                                for phi in &mut b.blocks[hdr_bb].phis {
+                                    if &phi.dst == phi_dst {
+                                        phi.incoming.push((latch_bb, y_clean.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        b.blocks[latch_bb].term = Terminator::Jump(hdr_bb);
+                        let _ = b.active_loop_stack.pop();
+                        b.cur_bb = exit_bb;
+                        if let Some(rb) = result_base {
+                            let out_srcs = if !cond_args.is_empty() {
+                                &cond_args
+                            } else {
+                                &iter_arg_phis
+                            };
+                            for (r_idx, src_raw) in out_srcs.iter().enumerate() {
+                                let src_s = src_raw.trim();
+                                let out_i = format!("{}#{}", rb, r_idx);
+                                if let Some(mv) = b.mem_env.get(src_s).cloned() {
+                                    b.mem_env.insert(out_i.clone(), mv.clone());
+                                    if out_srcs.len() == 1 {
+                                        b.mem_env.insert(rb.clone(), mv);
+                                    }
+                                }
+                                let sym_w = SymExpr::Var(format!(
+                                    "__f2i_while_{}_{}",
+                                    rb.trim_start_matches('%'),
+                                    r_idx
+                                ));
+                                let uses_v = if src_s.starts_with('%') {
+                                    vec![src_s.to_string()]
+                                } else {
+                                    Vec::new()
+                                };
+                                b.emit(CfgInst::AssignSym {
+                                    dst: out_i.clone(),
+                                    expr: sym_w.clone(),
+                                    uses: Vec::new(),
+                                });
+                                b.emit(CfgInst::AssignVal {
+                                    dst: out_i,
+                                    val: ValueExpr::Var(src_s.to_string()),
+                                    uses: uses_v.clone(),
+                                });
+                                if out_srcs.len() == 1 {
+                                    b.emit(CfgInst::AssignSym {
+                                        dst: rb.clone(),
+                                        expr: sym_w,
+                                        uses: Vec::new(),
+                                    });
+                                    b.emit(CfgInst::AssignVal {
+                                        dst: rb.clone(),
+                                        val: ValueExpr::Var(src_s.to_string()),
+                                        uses: uses_v,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ScopeFrame::WhileCond { exit_bb, .. } => {
+                        let _ = b.active_loop_stack.pop();
+                        b.cur_bb = exit_bb;
+                    }
+                    ScopeFrame::IfThen {
+                        cond_ssa,
+                        merge_bb,
+                        result_base,
+                        yield_regs,
+                        ..
+                    } => {
                         let end_bb = b.cur_bb;
                         b.blocks[end_bb].term = Terminator::Jump(merge_bb);
                         b.cur_bb = merge_bb;
+                        if let Some(rb) = result_base {
+                            for (r_idx, src_raw) in yield_regs.iter().enumerate() {
+                                let src_s = src_raw.trim();
+                                let out_i = format!("{}#{}", rb, r_idx);
+                                if let Some(mv) = b.mem_env.get(src_s).cloned() {
+                                    b.mem_env.insert(out_i.clone(), mv.clone());
+                                    if yield_regs.len() == 1 {
+                                        b.mem_env.insert(rb.clone(), mv);
+                                    }
+                                }
+                                let mut uses_v = Vec::new();
+                                if cond_ssa.starts_with('%') {
+                                    uses_v.push(cond_ssa.clone());
+                                }
+                                let se = b.sym_tok(src_s, &mut uses_v);
+                                b.emit(CfgInst::AssignSym {
+                                    dst: out_i.clone(),
+                                    expr: se.clone(),
+                                    uses: uses_v.clone(),
+                                });
+                                b.emit(CfgInst::AssignVal {
+                                    dst: out_i,
+                                    val: ValueExpr::Var(src_s.to_string()),
+                                    uses: uses_v.clone(),
+                                });
+                                if yield_regs.len() == 1 {
+                                    b.emit(CfgInst::AssignSym {
+                                        dst: rb.clone(),
+                                        expr: se,
+                                        uses: uses_v.clone(),
+                                    });
+                                    b.emit(CfgInst::AssignVal {
+                                        dst: rb.clone(),
+                                        val: ValueExpr::Var(src_s.to_string()),
+                                        uses: uses_v,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ScopeFrame::IfElse {
+                        cond_ssa,
+                        merge_bb,
+                        result_base,
+                        then_yields,
+                        yield_regs,
+                    } => {
+                        let end_bb = b.cur_bb;
+                        b.blocks[end_bb].term = Terminator::Jump(merge_bb);
+                        b.cur_bb = merge_bb;
+                        if let Some(rb) = result_base {
+                            let n_out = then_yields.len().max(yield_regs.len());
+                            for r_idx in 0..n_out {
+                                let t_src = then_yields.get(r_idx).map_or("", |s| s.trim());
+                                let e_src = yield_regs.get(r_idx).map_or("", |s| s.trim());
+                                let out_i = format!("{}#{}", rb, r_idx);
+                                let chosen_mem = b
+                                    .mem_env
+                                    .get(t_src)
+                                    .cloned()
+                                    .or_else(|| b.mem_env.get(e_src).cloned());
+                                if let Some(mv) = chosen_mem {
+                                    b.mem_env.insert(out_i.clone(), mv.clone());
+                                    if n_out == 1 {
+                                        b.mem_env.insert(rb.clone(), mv);
+                                    }
+                                } else {
+                                    let mut uses_v = Vec::new();
+                                    if cond_ssa.starts_with('%') {
+                                        uses_v.push(cond_ssa.clone());
+                                    }
+                                    let t_sym = if t_src.is_empty() {
+                                        SymExpr::Const(0)
+                                    } else {
+                                        b.sym_tok(t_src, &mut uses_v)
+                                    };
+                                    let e_sym = if e_src.is_empty() {
+                                        t_sym.clone()
+                                    } else {
+                                        b.sym_tok(e_src, &mut uses_v)
+                                    };
+                                    let ite_e = SymExpr::Ite {
+                                        cond: Box::new(BoolExpr::Var(cond_ssa.clone())),
+                                        then_val: Box::new(t_sym),
+                                        else_val: Box::new(e_sym),
+                                    };
+                                    let val_src = if !t_src.is_empty() { t_src } else { e_src };
+                                    b.emit(CfgInst::AssignSym {
+                                        dst: out_i.clone(),
+                                        expr: ite_e.clone(),
+                                        uses: uses_v.clone(),
+                                    });
+                                    b.emit(CfgInst::AssignVal {
+                                        dst: out_i,
+                                        val: ValueExpr::Var(val_src.to_string()),
+                                        uses: uses_v.clone(),
+                                    });
+                                    if n_out == 1 {
+                                        b.emit(CfgInst::AssignSym {
+                                            dst: rb.clone(),
+                                            expr: ite_e,
+                                            uses: uses_v.clone(),
+                                        });
+                                        b.emit(CfgInst::AssignVal {
+                                            dst: rb.clone(),
+                                            val: ValueExpr::Var(val_src.to_string()),
+                                            uses: uses_v,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else {
                 in_func = false;
             }
             continue;
+        }
+
+        if let Some(while_pos) = ln.find("scf.while") {
+            if ln.ends_with('{') {
+                let prefix_res = ln[..while_pos].trim();
+                let result_base = if let Some(eq_l) = prefix_res.find('=') {
+                    let raw_lhs = prefix_res[..eq_l].trim();
+                    let base_name = raw_lhs.split(':').next().map_or("", |v| v.trim());
+                    if base_name.starts_with('%') {
+                        Some(base_name.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let after_w = ln[while_pos + 9..].trim_end_matches('{').trim();
+                let mut iter_pairs: Vec<(String, String)> = Vec::new();
+                if let Some(op) = after_w.find('(') {
+                    let rest_p = &after_w[op + 1..];
+                    let mut p_depth = 1i32;
+                    let mut p_end = None;
+                    for (c_idx, ch) in rest_p.char_indices() {
+                        if ch == '(' {
+                            p_depth += 1;
+                        } else if ch == ')' {
+                            p_depth -= 1;
+                            if p_depth == 0 {
+                                p_end = Some(c_idx);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(end_idx) = p_end {
+                        for piece in split_top_level_commas(&rest_p[..end_idx]) {
+                            if let Some(peq) = piece.find('=') {
+                                let p_dst = piece[..peq].trim().to_string();
+                                let p_init = piece[peq + 1..].trim().to_string();
+                                iter_pairs.push((p_dst, p_init));
+                            }
+                        }
+                    }
+                }
+                let pre_bb = b.cur_bb;
+                let mut resolved_iter_phis = Vec::new();
+                let mut hdr_phis = Vec::new();
+                for (p_dst, p_init) in iter_pairs {
+                    let init_reg = if p_init.starts_with('%') {
+                        p_init
+                    } else {
+                        init_tmp_counter += 1;
+                        let tmp_r = format!("%__while_init_{}", init_tmp_counter);
+                        let mut i_uses = Vec::new();
+                        let ie = b.sym_tok(&p_init, &mut i_uses);
+                        b.emit(CfgInst::AssignSym {
+                            dst: tmp_r.clone(),
+                            expr: ie,
+                            uses: i_uses,
+                        });
+                        tmp_r
+                    };
+                    if let Some(mv) = b.mem_env.get(&init_reg).cloned() {
+                        b.mem_env.insert(p_dst.clone(), mv);
+                    }
+                    resolved_iter_phis.push(p_dst.clone());
+                    hdr_phis.push(PhiNode {
+                        dst: p_dst,
+                        incoming: vec![(pre_bb, init_reg)],
+                    });
+                }
+                let depth = b.active_loop_stack.len();
+                let iv_name = if depth == 0 {
+                    "step".to_string()
+                } else {
+                    format!("step_{}", depth)
+                };
+                let hdr_bb = b.new_block("while_hdr");
+                let body_bb = b.new_block("while_body");
+                let exit_bb = b.new_block("while_exit");
+                b.blocks[hdr_bb].phis = hdr_phis;
+                b.blocks[pre_bb].term = Terminator::Jump(hdr_bb);
+                b.cur_bb = hdr_bb;
+                b.active_loop_stack.push((hdr_bb, iv_name));
+                scopes.push(ScopeFrame::WhileCond {
+                    hdr_bb,
+                    body_bb,
+                    exit_bb,
+                    iter_arg_phis: resolved_iter_phis,
+                    cond_args: Vec::new(),
+                    result_base,
+                });
+                continue;
+            }
         }
 
         if let Some(for_pos) = ln.find("scf.for ") {
@@ -2692,6 +3333,18 @@ pub fn parse_mlir_to_cfg(
         }
 
         if let Some(if_pos) = ln.find("scf.if ") {
+            let prefix_res = ln[..if_pos].trim();
+            let result_base = if let Some(eq_l) = prefix_res.find('=') {
+                let raw_lhs = prefix_res[..eq_l].trim();
+                let base_name = raw_lhs.split(':').next().map_or("", |v| v.trim());
+                if base_name.starts_with('%') {
+                    Some(base_name.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let after_if = ln[if_pos + 7..].trim();
             let cond_ssa = after_if
                 .split(|c: char| c.is_ascii_whitespace() || c == '{')
@@ -2713,6 +3366,8 @@ pub fn parse_mlir_to_cfg(
                 cond_ssa,
                 then_bb,
                 merge_bb,
+                result_base,
+                yield_regs: Vec::new(),
             });
             continue;
         }
@@ -2722,12 +3377,106 @@ pub fn parse_mlir_to_cfg(
                 let lhs = ln[..eq_pos].trim().to_string();
                 let rhs = ln[eq_pos + 1..].trim();
 
+                if let Some(after_esm) = rhs.strip_prefix("memref.extract_strided_metadata ") {
+                    let src_ssa = after_esm
+                        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                        .next()
+                        .map_or("", |v| v);
+                    let res_list: Vec<&str> = lhs.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    if let (Some(&res0), Some(sv)) = (res_list.first(), b.mem_env.get(src_ssa).cloned()) {
+                        b.mem_env.insert(
+                            res0.to_string(),
+                            MemRefDesc {
+                                space: sv.space,
+                                buffer: sv.buffer,
+                                base_byte_offset: sv.base_byte_offset.clone(),
+                                byte_offset: sv.base_byte_offset.clone(),
+                                byte_len: sv.byte_len,
+                                elem_bytes: sv.elem_bytes,
+                                row_count: None,
+                                row_stride_elems: None,
+                            },
+                        );
+                        if let Some(&res1) = res_list.get(1) {
+                            let rel = SymExpr::sub(sv.byte_offset, sv.base_byte_offset);
+                            let elem_off = if sv.elem_bytes > 1 {
+                                SymExpr::FloorDiv(Box::new(rel), sv.elem_bytes)
+                            } else {
+                                rel
+                            };
+                            if let SymExpr::Const(cv) = elem_off {
+                                b.const_env.insert(res1.to_string(), cv);
+                            }
+                            b.emit(CfgInst::AssignSym {
+                                dst: res1.to_string(),
+                                expr: elem_off,
+                                uses: Vec::new(),
+                            });
+                        }
+                        for &r_extra in res_list.iter().skip(2) {
+                            b.emit(CfgInst::AssignSym {
+                                dst: r_extra.to_string(),
+                                expr: SymExpr::Const(1),
+                                uses: Vec::new(),
+                            });
+                        }
+                    } else {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!(
+                                "Unresolved source memref '{}' in extract_strided_metadata",
+                                src_ssa
+                            ),
+                        });
+                    }
+                    continue;
+                }
+
+                if let Some(after_mul_ext) = rhs.strip_prefix("arith.mulsi_extended ") {
+                    let left_no_ty = match after_mul_ext.find(':') {
+                        Some(c) => after_mul_ext[..c].trim(),
+                        None => after_mul_ext,
+                    };
+                    let parts = split_top_level_commas(left_no_ty);
+                    let res_list: Vec<&str> = lhs.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    if parts.len() >= 2 && res_list.len() >= 2 {
+                        let mut uses = Vec::new();
+                        let ea = b.sym_tok(&parts[0], &mut uses);
+                        let eb = b.sym_tok(&parts[1], &mut uses);
+                        let prod = SymExpr::mul(ea, eb);
+                        b.emit(CfgInst::AssignSym {
+                            dst: res_list[0].to_string(),
+                            expr: prod.clone(),
+                            uses: uses.clone(),
+                        });
+                        b.emit(CfgInst::AssignSym {
+                            dst: res_list[1].to_string(),
+                            expr: SymExpr::FloorDiv(Box::new(prod), 1_i64 << 32),
+                            uses,
+                        });
+                    }
+                    continue;
+                }
+
                 if let Some(after_c) = rhs.strip_prefix("arith.constant ") {
                     let val_tok = after_c
                         .split(|c: char| c.is_ascii_whitespace() || c == ':')
                         .next()
                         .map_or("0", |v| v);
-                    if let Ok(iv) = val_tok.parse::<i64>() {
+                    if val_tok == "true" || val_tok == "false" {
+                        let iv = if val_tok == "true" { 1 } else { 0 };
+                        b.const_env.insert(lhs.clone(), iv);
+                        b.bool_ssa_set.insert(lhs.clone());
+                        b.emit(CfgInst::AssignBool {
+                            dst: lhs.clone(),
+                            expr: BoolExpr::Lit(iv != 0),
+                            uses: Vec::new(),
+                        });
+                        b.emit(CfgInst::AssignSym {
+                            dst: lhs,
+                            expr: SymExpr::Const(iv),
+                            uses: Vec::new(),
+                        });
+                    } else if let Ok(iv) = val_tok.parse::<i64>() {
                         b.const_env.insert(lhs.clone(), iv);
                         b.emit(CfgInst::AssignSym {
                             dst: lhs,
@@ -2768,18 +3517,141 @@ pub fn parse_mlir_to_cfg(
                     continue;
                 }
 
+                if let Some(after_hbc) = rhs.strip_prefix("hivm.hir.bitcast ") {
+                    let src_ssa = after_hbc
+                        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                        .next()
+                        .map_or("", |v| v);
+                    if let Some(mut mv) = b.mem_env.get(src_ssa).cloned() {
+                        if let Some((st_elems, eb, _)) = find_last_memref_type_info(rhs) {
+                            mv.elem_bytes = eb;
+                            if let Some(cnt) = st_elems {
+                                mv.byte_len = SymExpr::Const(cnt * eb);
+                            }
+                        }
+                        b.mem_env.insert(lhs, mv);
+                    }
+                    continue;
+                }
+
+                if rhs.starts_with("memref_ext.alloc_workspace") {
+                    let src_ssa = if let Some(fpos) = rhs.find("from ") {
+                        rhs[fpos + 5..]
+                            .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                            .next()
+                            .map_or("", |v| v)
+                    } else {
+                        ""
+                    };
+                    let base_v = match b.mem_env.get(src_ssa).cloned() {
+                        Some(m) => m,
+                        None => MemRefDesc {
+                            space: "gm".to_string(),
+                            buffer: "__hacc_workspace".to_string(),
+                            base_byte_offset: SymExpr::Const(0),
+                            byte_offset: SymExpr::Const(0),
+                            byte_len: SymExpr::Const(64),
+                            elem_bytes: 1,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    };
+                    let mut uses = Vec::new();
+                    let off_b = match extract_bracket_list(rhs, "offset") {
+                        Some(olist) => {
+                            let first_o = olist.split(',').next().map_or("0", |v| v).trim();
+                            b.sym_tok(first_o, &mut uses)
+                        }
+                        None => SymExpr::Const(0),
+                    };
+                    let (st_elems, eb, sp) = match find_last_memref_type_info(rhs) {
+                        Some(info) => info,
+                        None => (None, base_v.elem_bytes, base_v.space.clone()),
+                    };
+                    let boff = SymExpr::add(base_v.byte_offset, off_b);
+                    let blen = match st_elems {
+                        Some(cnt) => SymExpr::Const(cnt * eb),
+                        None => base_v.byte_len,
+                    };
+                    b.mem_env.insert(
+                        lhs,
+                        MemRefDesc {
+                            space: sp,
+                            buffer: base_v.buffer,
+                            base_byte_offset: boff.clone(),
+                            byte_offset: boff,
+                            byte_len: blen,
+                            elem_bytes: eb,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
+                    continue;
+                }
+
+                if let Some(after_mv) = rhs.strip_prefix("memref.view ") {
+                    let src_ssa = after_mv
+                        .split(|c: char| c.is_ascii_whitespace() || c == '[' || c == ':')
+                        .next()
+                        .map_or("", |v| v);
+                    if let Some(base_v) = b.mem_env.get(src_ssa).cloned() {
+                        let mut uses = Vec::new();
+                        let groups = extract_positional_brackets(rhs);
+                        let shift_b = match groups.first().and_then(|g| g.first()) {
+                            Some(tok) => b.sym_tok(tok, &mut uses),
+                            None => SymExpr::Const(0),
+                        };
+                        let (st_elems, eb, sp) = match find_last_memref_type_info(rhs) {
+                            Some(info) => info,
+                            None => (None, base_v.elem_bytes, base_v.space.clone()),
+                        };
+                        let boff = SymExpr::add(base_v.byte_offset, shift_b);
+                        let blen = match st_elems {
+                            Some(cnt) => SymExpr::Const(cnt * eb),
+                            None => base_v.byte_len,
+                        };
+                        b.mem_env.insert(
+                            lhs,
+                            MemRefDesc {
+                                space: sp,
+                                buffer: base_v.buffer,
+                                base_byte_offset: boff.clone(),
+                                byte_offset: boff,
+                                byte_len: blen,
+                                elem_bytes: eb,
+                                row_count: None,
+                                row_stride_elems: None,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
                 if let Some(after_pc) = rhs.strip_prefix("hivm.hir.pointer_cast") {
-                    let (st_elems, eb, space) = match find_last_memref_type_info(rhs) {
-                        Some((Some(cnt), eb, sp)) => (cnt, eb, sp),
-                        _ => {
+                    let mut uses = Vec::new();
+                    let (byte_len_e, eb, space) = match find_last_memref_type_info(rhs) {
+                        Some((Some(cnt), eb, sp)) => (SymExpr::Const(cnt * eb), eb, sp),
+                        Some((None, eb, sp)) => {
+                            let bgrps = extract_positional_brackets(after_pc);
+                            let Some(sz_tok) = bgrps.first().and_then(|g| g.first()) else {
+                                b.emit(CfgInst::UnsupportedEffect {
+                                    reason: format!(
+                                        "Untyped or unbounded pointer_cast in '{}'",
+                                        ln
+                                    ),
+                                });
+                                continue;
+                            };
+                            let sz_e = b.sym_tok(sz_tok, &mut uses);
+                            (SymExpr::mul(sz_e, SymExpr::Const(eb)), eb, sp)
+                        }
+                        None => {
                             b.emit(CfgInst::UnsupportedEffect {
                                 reason: format!("Untyped or unbounded pointer_cast in '{}'", ln),
                             });
                             continue;
                         }
                     };
-                    let nbytes = st_elems * eb;
-                    let mut uses = Vec::new();
                     let off_e = if let (Some(op), Some(cp)) = (after_pc.find('('), after_pc.find(')'))
                     {
                         if cp > op {
@@ -2795,13 +3667,19 @@ pub fn parse_mlir_to_cfg(
                     } else {
                         SymExpr::Const(0)
                     };
+                    let buf_name = if space == "gm" {
+                        "__raw_gm_ptr".to_string()
+                    } else {
+                        format!("__sram_{}", space)
+                    };
                     b.mem_env.insert(
                         lhs,
                         MemRefDesc {
                             space: space.clone(),
-                            buffer: format!("__sram_{}", space),
+                            buffer: buf_name,
+                            base_byte_offset: off_e.clone(),
                             byte_offset: off_e,
-                            byte_len: SymExpr::Const(nbytes),
+                            byte_len: byte_len_e,
                             elem_bytes: eb,
                             row_count: None,
                             row_stride_elems: None,
@@ -2833,23 +3711,48 @@ pub fn parse_mlir_to_cfg(
                     continue;
                 }
 
-                if let Some(after_ic) = rhs.strip_prefix("arith.index_cast ") {
+                if rhs.starts_with("arith.index_cast ") || rhs.starts_with("arith.index_castui ") {
+                    let is_unsigned_ic = rhs.starts_with("arith.index_castui ");
+                    let after_ic = if is_unsigned_ic {
+                        rhs.strip_prefix("arith.index_castui ").map_or("", |v| v)
+                    } else {
+                        rhs.strip_prefix("arith.index_cast ").map_or("", |v| v)
+                    };
                     let src_t = after_ic
                         .split(|c: char| c.is_ascii_whitespace() || c == ':')
                         .next()
                         .map_or("", |v| v);
                     let mut uses = Vec::new();
-                    let se = b.sym_tok(src_t, &mut uses);
-                    if after_ic.contains("i32 to index")
-                        || after_ic.contains("i16 to index")
-                        || after_ic.contains("i8 to index")
+                    let is_i1_src = after_ic.contains("i1 to ") || b.bool_ssa_set.contains(src_t);
+                    let se = if is_i1_src {
+                        if let Some(&cv) = b.const_env.get(src_t) {
+                            let one_v = if is_unsigned_ic { 1 } else { -1 };
+                            SymExpr::Const(if cv != 0 { one_v } else { 0 })
+                        } else {
+                            if src_t.starts_with('%') {
+                                uses.push(src_t.to_string());
+                            }
+                            let one_v = if is_unsigned_ic { 1 } else { -1 };
+                            SymExpr::Ite {
+                                cond: Box::new(BoolExpr::Var(src_t.to_string())),
+                                then_val: Box::new(SymExpr::Const(one_v)),
+                                else_val: Box::new(SymExpr::Const(0)),
+                            }
+                        }
+                    } else {
+                        b.sym_tok(src_t, &mut uses)
+                    };
+                    if !is_i1_src
+                        && (after_ic.contains("i32 to index")
+                            || after_ic.contains("i16 to index")
+                            || after_ic.contains("i8 to index"))
                     {
                         if let Some((raw_e, bits, site)) = b.narrow_int_env.get(src_t).cloned() {
                             b.emit(CfgInst::CastCheck {
                                 site,
                                 expr: raw_e,
                                 bits,
-                                signed: true,
+                                signed: !is_unsigned_ic,
                                 inst_guard: BoolExpr::Lit(true),
                                 uses: uses.clone(),
                             });
@@ -2863,6 +3766,46 @@ pub fn parse_mlir_to_cfg(
                         expr: se,
                         uses,
                     });
+                    continue;
+                }
+
+                if let Some(after_bc) = rhs.strip_prefix("arith.bitcast ") {
+                    if let Some(colon) = after_bc.find(':') {
+                        let src_t = after_bc[..colon].trim();
+                        let ty_part = after_bc[colon + 1..].trim();
+                        let to_ty = match ty_part.find(" to ") {
+                            Some(tp) => ty_part[tp + 4..].trim(),
+                            None => ty_part,
+                        };
+                        let mut uses = Vec::new();
+                        if src_t.starts_with('%') {
+                            uses.push(src_t.to_string());
+                        }
+                        if matches!(to_ty, "f16" | "bf16" | "f32" | "f64") {
+                            let val_lit = if let Some(&cv) = b.const_env.get(src_t) {
+                                if to_ty == "f64" {
+                                    format!("0x{:016x}", cv as u64)
+                                } else {
+                                    format!("0x{:08x}", (cv as i32) as u32)
+                                }
+                            } else if b.exp_shift23_set.contains(src_t) {
+                                "1.0".to_string()
+                            } else {
+                                "finite".to_string()
+                            };
+                            b.emit(CfgInst::AssignVal {
+                                dst: lhs,
+                                val: ValueExpr::Const(val_lit),
+                                uses,
+                            });
+                        } else {
+                            b.emit(CfgInst::AssignSym {
+                                dst: lhs.clone(),
+                                expr: SymExpr::Var(format!("__f2i_bc_{}", lhs.trim_start_matches('%'))),
+                                uses,
+                            });
+                        }
+                    }
                     continue;
                 }
 
@@ -2893,20 +3836,44 @@ pub fn parse_mlir_to_cfg(
                                 }
                             };
                             let mut uses = Vec::new();
-                            let se = b.sym_tok(src_t, &mut uses);
-                            b.emit(CfgInst::CastCheck {
-                                site: format!("mlir:cast:{}", lhs),
-                                expr: se.clone(),
-                                bits,
-                                signed: if is_trunc { false } else { signed },
-                                inst_guard: BoolExpr::Lit(true),
-                                uses: uses.clone(),
-                            });
-                            b.emit(CfgInst::AssignSym {
-                                dst: lhs,
-                                expr: se,
-                                uses,
-                            });
+                            if !is_trunc && (from_ty == "i1" || b.bool_ssa_set.contains(src_t)) {
+                                let one_v = if signed { -1 } else { 1 };
+                                let se = if let Some(&cv) = b.const_env.get(src_t) {
+                                    SymExpr::Const(if cv != 0 { one_v } else { 0 })
+                                } else {
+                                    if src_t.starts_with('%') {
+                                        uses.push(src_t.to_string());
+                                    }
+                                    SymExpr::Ite {
+                                        cond: Box::new(BoolExpr::Var(src_t.to_string())),
+                                        then_val: Box::new(SymExpr::Const(one_v)),
+                                        else_val: Box::new(SymExpr::Const(0)),
+                                    }
+                                };
+                                if let SymExpr::Const(cv) = se {
+                                    b.const_env.insert(lhs.clone(), cv);
+                                }
+                                b.emit(CfgInst::AssignSym {
+                                    dst: lhs,
+                                    expr: se,
+                                    uses,
+                                });
+                            } else {
+                                let se = b.sym_tok(src_t, &mut uses);
+                                b.emit(CfgInst::CastCheck {
+                                    site: format!("mlir:cast:{}", lhs),
+                                    expr: se.clone(),
+                                    bits,
+                                    signed: if is_trunc { false } else { signed },
+                                    inst_guard: BoolExpr::Lit(true),
+                                    uses: uses.clone(),
+                                });
+                                b.emit(CfgInst::AssignSym {
+                                    dst: lhs,
+                                    expr: se,
+                                    uses,
+                                });
+                            }
                         }
                     }
                     continue;
@@ -3082,6 +4049,7 @@ pub fn parse_mlir_to_cfg(
                                 "arith.ori" => BoolExpr::Or(Box::new(ba), Box::new(bb)),
                                 _ => BoolExpr::Xor(Box::new(ba), Box::new(bb)),
                             };
+                            b.bool_ssa_set.insert(lhs.clone());
                             b.emit(CfgInst::AssignBool {
                                 dst: lhs,
                                 expr: bexpr,
@@ -3092,6 +4060,9 @@ pub fn parse_mlir_to_cfg(
                         let mut uses = Vec::new();
                         let ea = b.sym_tok(&parts[0], &mut uses);
                         let eb = b.sym_tok(&parts[1], &mut uses);
+                        if op_full == "arith.shli" && eb == SymExpr::Const(23) {
+                            b.exp_shift23_set.insert(lhs.clone());
+                        }
                         let expr = match op_full {
                             "arith.addi" => SymExpr::add(ea, eb),
                             "arith.subi" => SymExpr::sub(ea, eb),
@@ -3205,6 +4176,7 @@ pub fn parse_mlir_to_cfg(
                             },
                             Err(_) => BoolExpr::UnknownPred(ln.clone()),
                         };
+                        b.bool_ssa_set.insert(lhs.clone());
                         b.emit(CfgInst::AssignBool {
                             dst: lhs,
                             expr: bexpr,
@@ -3247,9 +4219,15 @@ pub fn parse_mlir_to_cfg(
                             }
                         }
                     }
+                    b.bool_ssa_set.insert(lhs.clone());
+                    let fp_cmp_sym = SymExpr::Var(format!("__f2i_cmpf_{}", lhs.trim_start_matches('%')));
                     b.emit(CfgInst::AssignBool {
                         dst: lhs,
-                        expr: BoolExpr::UnknownPred(ln.clone()),
+                        expr: BoolExpr::Cmp {
+                            op: CmpOp::Ne,
+                            lhs: Box::new(fp_cmp_sym),
+                            rhs: Box::new(SymExpr::Const(0)),
+                        },
                         uses,
                     });
                     continue;
@@ -3341,6 +4319,7 @@ pub fn parse_mlir_to_cfg(
                         MemRefDesc {
                             space,
                             buffer: lhs.trim_start_matches('%').to_string(),
+                            base_byte_offset: off_e.clone(),
                             byte_offset: off_e,
                             byte_len: SymExpr::Const(nbytes),
                             elem_bytes: eb,
@@ -3446,6 +4425,7 @@ pub fn parse_mlir_to_cfg(
                         MemRefDesc {
                             space: base_v.space,
                             buffer: base_v.buffer,
+                            base_byte_offset: base_v.base_byte_offset,
                             byte_offset: SymExpr::add(
                                 base_v.byte_offset,
                                 SymExpr::mul(elem_off, SymExpr::Const(eb)),
@@ -3528,6 +4508,7 @@ pub fn parse_mlir_to_cfg(
                             MemRefDesc {
                                 space: base_v.space,
                                 buffer: base_v.buffer,
+                                base_byte_offset: base_v.base_byte_offset,
                                 byte_offset: SymExpr::add(
                                     base_v.byte_offset,
                                     SymExpr::mul(add_elems, SymExpr::Const(eb)),
@@ -3572,6 +4553,7 @@ pub fn parse_mlir_to_cfg(
                             MemRefDesc {
                                 space: base_v.space,
                                 buffer: base_v.buffer,
+                                base_byte_offset: base_v.base_byte_offset,
                                 byte_offset: SymExpr::add(
                                     base_v.byte_offset,
                                     SymExpr::mul(elem_off, SymExpr::Const(eb)),
@@ -3634,7 +4616,7 @@ pub fn parse_mlir_to_cfg(
                                 op_id,
                                 unit: "PIPE_S".to_string(),
                                 kind: MemKind::Read,
-                                space: mv.space,
+                                space: mv.space.clone(),
                                 buffer: mv.buffer.clone(),
                                 logical_lo: boff.clone(),
                                 logical_hi: SymExpr::add(boff.clone(), SymExpr::Const(mv.elem_bytes)),
@@ -3670,6 +4652,7 @@ pub fn parse_mlir_to_cfg(
                                     }
                                 })
                             };
+                            let m_space = mv.space.clone();
                             if let Some(tname) = dom_tensor {
                                 b.emit(CfgInst::AssignSym {
                                     dst: lhs,
@@ -3680,6 +4663,41 @@ pub fn parse_mlir_to_cfg(
                                     uses,
                                 });
                             } else {
+                                let loaded_dt = after_ml
+                                    .find("memref<")
+                                    .and_then(|mp| {
+                                        let sub = &after_ml[mp + 7..];
+                                        let head = sub.split(|c: char| c == ',' || c == '>').next()?;
+                                        if head.ends_with("index") {
+                                            Some("index")
+                                        } else {
+                                            head.split('x').last()
+                                        }
+                                    })
+                                    .map_or("", |v| v.trim());
+                                if m_space != "gm" && is_mlir_int_dtype(loaded_dt) {
+                                    let ub_sym = SymExpr::Var(format!(
+                                        "__f2i_ub_{}",
+                                        lhs.trim_start_matches('%')
+                                    ));
+                                    if loaded_dt == "i1" {
+                                        b.bool_ssa_set.insert(lhs.clone());
+                                        b.emit(CfgInst::AssignBool {
+                                            dst: lhs.clone(),
+                                            expr: BoolExpr::Cmp {
+                                                op: CmpOp::Ne,
+                                                lhs: Box::new(ub_sym.clone()),
+                                                rhs: Box::new(SymExpr::Const(0)),
+                                            },
+                                            uses: uses.clone(),
+                                        });
+                                    }
+                                    b.emit(CfgInst::AssignSym {
+                                        dst: lhs.clone(),
+                                        expr: ub_sym,
+                                        uses: uses.clone(),
+                                    });
+                                }
                                 b.emit(CfgInst::AssignVal {
                                     dst: lhs,
                                     val: ValueExpr::Input {
@@ -3834,17 +4852,17 @@ pub fn parse_mlir_to_cfg(
         }
 
         if ln.starts_with("hivm.hir.copy ") {
-            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
-                if let Some(in0) = in_regs.first() {
+            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
+                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
                     if let (Some(sv), Some(dv)) = (
                         b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(&out_reg).cloned(),
+                        b.mem_env.get(out0).cloned(),
                     ) {
                         if sv.space == "gm" || dv.space == "gm" {
                             let pipe = if sv.space == "gm" { "PIPE_MTE2" } else { "PIPE_MTE3" };
                             b.emit_dma_pair(&sv, &dv, pipe, ln.contains("pad_mode"), ln.contains("atomic ="));
                         } else {
-                            b.emit_hivm_compute("hivm.hir.copy", &in_regs, &out_reg);
+                            b.emit_hivm_compute("hivm.hir.copy", &in_regs, out0);
                         }
                     }
                 }
@@ -3856,11 +4874,11 @@ pub fn parse_mlir_to_cfg(
             let is_load = ln.starts_with("hivm.hir.load ");
             let padded = ln.contains("pad_mode");
             let is_atomic = ln.contains("atomic =");
-            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
-                if let Some(in0) = in_regs.first() {
+            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
+                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
                     if let (Some(sv), Some(dv)) = (
                         b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(&out_reg).cloned(),
+                        b.mem_env.get(out0).cloned(),
                     ) {
                         let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
                         b.emit_dma_pair(&sv, &dv, pipe, padded, is_atomic);
@@ -3871,11 +4889,11 @@ pub fn parse_mlir_to_cfg(
         }
 
         if ln.starts_with("hivm.hir.nd2nz") {
-            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
-                if let Some(in0) = in_regs.first() {
+            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
+                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
                     if let (Some(sv), Some(dv)) = (
                         b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(&out_reg).cloned(),
+                        b.mem_env.get(out0).cloned(),
                     ) {
                         b.emit_dma_pair(&sv, &dv, "PIPE_MTE2", true, false);
                     }
@@ -3886,11 +4904,11 @@ pub fn parse_mlir_to_cfg(
 
         if ln.starts_with("hivm.hir.fixpipe") {
             let padded = ln.contains("pad_mode");
-            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
-                if let Some(in0) = in_regs.first() {
+            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
+                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
                     if let (Some(sv), Some(dv)) = (
                         b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(&out_reg).cloned(),
+                        b.mem_env.get(out0).cloned(),
                     ) {
                         b.emit_dma_pair(&sv, &dv, "PIPE_FIX", padded, false);
                     }
@@ -3900,9 +4918,11 @@ pub fn parse_mlir_to_cfg(
         }
 
         if ln.starts_with("hivm.hir.mmadL1") {
-            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
-                let sync_ev = extract_sync_related_args(ln, &b.const_env);
-                b.emit_mmad_l1(&in_regs, &out_reg, sync_ev);
+            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
+                if let Some(out0) = out_regs.first() {
+                    let sync_ev = extract_sync_related_args(ln, &b.const_env);
+                    b.emit_mmad_l1(&in_regs, out0, sync_ev);
+                }
             }
             continue;
         }
@@ -3911,7 +4931,7 @@ pub fn parse_mlir_to_cfg(
             || ln.starts_with("hivm.hir.mmad")
             || ln.starts_with("hivm.hir.matmul")
         {
-            let op_name = if ln.starts_with("hivm.hir.vreduce") && ln.contains("<max>") {
+            let op_name = if ln.starts_with("hivm.hir.vreduce") && ln.contains("<max") {
                 "hivm.hir.vreduce_max"
             } else if ln.starts_with("hivm.hir.vreduce") && ln.contains("<sum>") {
                 "hivm.hir.vreduce_sum"
@@ -3920,8 +4940,14 @@ pub fn parse_mlir_to_cfg(
             } else {
                 ln.split_whitespace().next().map_or("hivm.hir.vop", |v| v)
             };
-            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
-                b.emit_hivm_compute(op_name, &in_regs, &out_reg);
+            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
+                for (out_idx, out_reg) in out_regs.iter().enumerate() {
+                    if out_idx == 0 {
+                        b.emit_hivm_compute(op_name, &in_regs, out_reg);
+                    } else {
+                        b.emit_hivm_compute("hivm.hir.varange", &[], out_reg);
+                    }
+                }
             }
             continue;
         }
@@ -4010,15 +5036,30 @@ pub fn parse_mlir_to_cfg(
                 let inner = &ln[ob + 1..cb];
                 let segs = split_top_level_commas(inner);
                 if segs.len() >= 3 {
-                    let mode_v = segs[0]
-                        .trim_matches(|c: char| !c.is_ascii_digit())
-                        .parse::<i64>()
-                        .map_or(0, |v| v);
+                    let mode_v = if segs[0].contains("CUBE") {
+                        0
+                    } else if segs[0].contains("VECTOR") {
+                        1
+                    } else {
+                        segs[0]
+                            .trim_matches(|c: char| !c.is_ascii_digit())
+                            .parse::<i64>()
+                            .map_or(2, |v| v)
+                    };
                     let pipe_v = segs[1]
                         .trim_matches(|c: char| c == '<' || c == '>')
                         .trim()
                         .to_string();
-                    let flag_v = segs[2].trim().parse::<i64>().map_or(0, |v| v);
+                    let flag_v = match extract_attr_int(ln, "flag") {
+                        Some(fv) => fv,
+                        None => segs[2].trim().parse::<i64>().map_or(0, |v| v),
+                    };
+                    let legal_mix_flag = flag_v >= 0
+                        && flag_v <= b.arch.max_crosscore_flag_id
+                        && !b.arch.reserved_crosscore_flags.contains(&flag_v);
+                    if b.is_part_of_mix && legal_mix_flag {
+                        continue;
+                    }
                     b.op_counter += 1;
                     let op_id = b.op_counter;
                     b.emit(CfgInst::SyncEvent {

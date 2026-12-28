@@ -198,10 +198,16 @@ fn build_op_can_fire_bool(
     let mut acc = BoolExpr::Lit(true);
     for &lp_idx in active_loops {
         if let Some(lp) = kernel.loops.get(lp_idx) {
-            acc = BoolExpr::and(
-                acc,
-                BoolExpr::cmp(CmpOp::Ge, lp.trip_count.clone(), SymExpr::Const(1)),
-            );
+            let mut lp_vars = BTreeSet::new();
+            collect_sym_vars(&lp.trip_count, &mut lp_vars);
+            if lp.trip_count.first_unknown().is_none()
+                && lp_vars.iter().all(|v| ctx.allowed_symbols.contains(v))
+            {
+                acc = BoolExpr::and(
+                    acc,
+                    BoolExpr::cmp(CmpOp::Ge, lp.trip_count.clone(), SymExpr::Const(1)),
+                );
+            }
         }
     }
     let mut dim_conjs = Vec::new();
@@ -1219,14 +1225,37 @@ pub fn verify_memory_safety(
 
             for &lp_idx in &active_loops {
                 if let Some(lp) = kernel.loops.get(lp_idx) {
-                    let tc1 = subst_block_instance_sym(&lp.trip_count, 1, has_nd_grid);
-                    let tc2 = subst_block_instance_sym(&lp.trip_count, 2, has_nd_grid);
-                    let b_t1 = ctx.infer_bounds(&tc1);
-                    let b_t2 = ctx.infer_bounds(&tc2);
                     let iv1_name = format!("{}_b1", lp.iv_name);
                     let iv2_name = format!("{}_b2", lp.iv_name);
                     ctx.declare_var(&iv1_name);
                     ctx.declare_var(&iv2_name);
+                }
+            }
+
+            for &lp_idx in &active_loops {
+                if let Some(lp) = kernel.loops.get(lp_idx) {
+                    let mut tc1 = subst_block_instance_sym(&lp.trip_count, 1, has_nd_grid);
+                    let mut tc2 = subst_block_instance_sym(&lp.trip_count, 2, has_nd_grid);
+                    for &other_idx in &active_loops {
+                        if other_idx != lp_idx {
+                            if let Some(olp) = kernel.loops.get(other_idx) {
+                                tc1 = subst_sym(
+                                    &tc1,
+                                    &olp.iv_name,
+                                    &SymExpr::Var(format!("{}_b1", olp.iv_name)),
+                                );
+                                tc2 = subst_sym(
+                                    &tc2,
+                                    &olp.iv_name,
+                                    &SymExpr::Var(format!("{}_b2", olp.iv_name)),
+                                );
+                            }
+                        }
+                    }
+                    let b_t1 = ctx.infer_bounds(&tc1);
+                    let b_t2 = ctx.infer_bounds(&tc2);
+                    let iv1_name = format!("{}_b1", lp.iv_name);
+                    let iv2_name = format!("{}_b2", lp.iv_name);
                     if let Some((_, hi)) = b_t1 {
                         ctx.set_var_bounds_i128(&iv1_name, 0, (hi - 1).max(0));
                     }
