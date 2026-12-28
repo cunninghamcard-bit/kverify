@@ -11,16 +11,19 @@ units = ["WARP_GROUP_0", "WARP_GROUP_1", "TMA_ENGINE", "TCGEN05_ENGINE", "CP_ASY
 reserved_crosscore_flags = []
 max_crosscore_flag_id = 0
 max_repeat_times = 0
+max_cluster_ctas = 16
 
 [sram.smem]
 physical_bytes = 233472
 user_allocatable_bytes = 232448
 alignment_bytes = 16
+dynamic_lifecycle = false
 
 [sram.tmem]
 physical_bytes = 262144
 user_allocatable_bytes = 262144
 alignment_bytes = 16
+dynamic_lifecycle = true
 
 [semaphores.mbarrier]
 max_capacity = 1048575
@@ -29,6 +32,10 @@ max_id = 63
 [semaphores.named_barrier]
 max_capacity = 1
 max_id = 15
+
+[semaphores.cluster_barrier]
+max_capacity = 1
+max_id = 0
 
 [[coherence_rules]]
 space = "smem"

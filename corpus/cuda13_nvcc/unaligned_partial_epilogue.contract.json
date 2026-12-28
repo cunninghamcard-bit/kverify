@@ -1,0 +1,53 @@
+{
+  "kernel_name": "unaligned_partial_epilogue_kernel",
+  "threads_per_block": 32,
+  "block_dim_expr": "1",
+  "launch_grid": null,
+  "dims": {
+    "Q": {
+      "min": 0,
+      "max": 32,
+      "divisible_by": 1
+    },
+    "K": {
+      "min": 32,
+      "max": 64,
+      "divisible_by": 32
+    }
+  },
+  "scalar_bindings": {
+    "param_3": "Q"
+  },
+  "tensors": {
+    "param_0": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "256",
+      "logical_slice_bytes_per_block_expr": null,
+      "updated_slice_bytes_expr": null,
+      "must_read": true,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "param_1": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "K",
+      "logical_slice_bytes_per_block_expr": null,
+      "updated_slice_bytes_expr": null,
+      "must_read": true,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "param_2": {
+      "access": "write_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "K",
+      "logical_slice_bytes_per_block_expr": null,
+      "updated_slice_bytes_expr": "K * 4",
+      "must_read": null,
+      "index_domain": null,
+      "value_domain": null
+    }
+  }
+}

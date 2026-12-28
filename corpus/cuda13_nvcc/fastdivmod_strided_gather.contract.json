@@ -1,0 +1,44 @@
+{
+  "kernel_name": "fastdivmod_strided_gather_kernel",
+  "threads_per_block": 32,
+  "block_dim_expr": "(M * D + 31) / 32",
+  "launch_grid": null,
+  "dims": {
+    "M": {
+      "min": 1,
+      "max": 128,
+      "divisible_by": 1
+    },
+    "D": {
+      "min": 1,
+      "max": 64,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "param_0+16": "M * D",
+    "param_0+20": "D"
+  },
+  "tensors": {
+    "param_0+0": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * D",
+      "logical_slice_bytes_per_block_expr": null,
+      "updated_slice_bytes_expr": null,
+      "must_read": true,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "param_0+8": {
+      "access": "write_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * D",
+      "logical_slice_bytes_per_block_expr": null,
+      "updated_slice_bytes_expr": null,
+      "must_read": null,
+      "index_domain": null,
+      "value_domain": null
+    }
+  }
+}

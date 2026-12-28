@@ -11,7 +11,8 @@ use kverify_ir::expr::{
 
 use crate::loops::{analyze_loops, LoopForest, NaturalLoop};
 use crate::model::{
-    AnalyzedKernel, LoopDimension, LoweredCastObligation, LoweredMemOp, LoweredSyncOp, PhaseTag,
+    AnalyzedKernel, LoopDimension, LoweredCastObligation, LoweredLifecycleOp, LoweredMemOp,
+    LoweredSyncOp, PhaseTag,
 };
 use crate::slice::slice_cone_of_influence;
 
@@ -176,6 +177,25 @@ fn normalize_sym(
                         }
                         None
                     }
+                    (SymExpr::Mul(q_box, d1_box), SymExpr::SymMod(x2, d2_box)) => {
+                        if let SymExpr::SymDiv(x1, dq_box) = q_box.strip_narrow() {
+                            if dq_box.strip_narrow() == d1_box.strip_narrow()
+                                && dq_box.strip_narrow() == d2_box.strip_narrow()
+                                && x1.strip_narrow() == x2.strip_narrow()
+                            {
+                                return Some(x1.strip_narrow().clone());
+                            }
+                        }
+                        if let SymExpr::SymDiv(x1, dq_box) = d1_box.strip_narrow() {
+                            if dq_box.strip_narrow() == q_box.strip_narrow()
+                                && dq_box.strip_narrow() == d2_box.strip_narrow()
+                                && x1.strip_narrow() == x2.strip_narrow()
+                            {
+                                return Some(x1.strip_narrow().clone());
+                            }
+                        }
+                        None
+                    }
                     (SymExpr::Mul(q_box, c1_box), SymExpr::Mul(r_box, c2_box)) => {
                         if let (
                             SymExpr::FloorDiv(x1, k1),
@@ -271,10 +291,29 @@ fn normalize_sym(
             }
             factor_or_add(nl, nr)
         }
-        SymExpr::Sub(l, r) => SymExpr::sub(
-            normalize_sym(l, ssa_sym, ssa_bool, depth + 1),
-            normalize_sym(r, ssa_sym, ssa_bool, depth + 1),
-        ),
+        SymExpr::Sub(l, r) => {
+            let nl = normalize_sym(l, ssa_sym, ssa_bool, depth + 1);
+            let nr = normalize_sym(r, ssa_sym, ssa_bool, depth + 1);
+            if let SymExpr::Mul(a_box, b_box) = nr.strip_narrow() {
+                match (a_box.strip_narrow(), b_box.strip_narrow()) {
+                    (SymExpr::FloorDiv(x_div, d), SymExpr::Const(c))
+                    | (SymExpr::Const(c), SymExpr::FloorDiv(x_div, d))
+                        if *d > 0 && *c == *d && x_div.strip_narrow() == nl.strip_narrow() =>
+                    {
+                        return SymExpr::Mod(Box::new(nl), *d);
+                    }
+                    (SymExpr::SymDiv(x_div, d_div), d_mul)
+                    | (d_mul, SymExpr::SymDiv(x_div, d_div))
+                        if d_div.strip_narrow() == d_mul
+                            && x_div.strip_narrow() == nl.strip_narrow() =>
+                    {
+                        return SymExpr::SymMod(Box::new(nl), Box::new(d_mul.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            SymExpr::sub(nl, nr)
+        }
         SymExpr::Mul(l, r) => {
             let nl = normalize_sym(l, ssa_sym, ssa_bool, depth + 1);
             let nr = normalize_sym(r, ssa_sym, ssa_bool, depth + 1);
@@ -548,6 +587,27 @@ fn normalize_sym(
                     if nt == ne && other.first_unknown().is_none() {
                         nt
                     } else {
+                        if let BoolExpr::Cmp { op, lhs, rhs } = &other {
+                            if rhs.strip_narrow() == &SymExpr::Const(1) {
+                                if *op == CmpOp::Eq {
+                                    if let SymExpr::SymDiv(num_d, den_d) = ne.strip_narrow() {
+                                        if num_d.strip_narrow() == nt.strip_narrow()
+                                            && den_d.strip_narrow() == lhs.strip_narrow()
+                                        {
+                                            return ne;
+                                        }
+                                    }
+                                } else if *op == CmpOp::Ne {
+                                    if let SymExpr::SymDiv(num_d, den_d) = nt.strip_narrow() {
+                                        if num_d.strip_narrow() == ne.strip_narrow()
+                                            && den_d.strip_narrow() == lhs.strip_narrow()
+                                        {
+                                            return nt;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         SymExpr::Ite {
                             cond: Box::new(other),
                             then_val: Box::new(nt),
@@ -1643,6 +1703,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
 
     let mut mem_ops: Vec<LoweredMemOp> = Vec::new();
     let mut sync_ops: Vec<LoweredSyncOp> = Vec::new();
+    let mut lifecycle_ops: Vec<LoweredLifecycleOp> = Vec::new();
     let mut cast_obligations: Vec<LoweredCastObligation> = Vec::new();
     let mut uses_global_barrier = false;
     let mut prologue_signals = 0i64;
@@ -1834,6 +1895,56 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         guard: BoolExpr::and(bb_guard.clone(), ig),
                     });
                 }
+                CfgInst::LifecycleEvent {
+                    op_id,
+                    kind,
+                    unit,
+                    space,
+                    target,
+                    slot_index,
+                    byte_len,
+                    mode_id,
+                    inst_guard,
+                    ..
+                } => {
+                    let ig = normalize_bool(inst_guard, &ssa_sym, &ssa_bool, 0);
+                    let full_g = close_inactive_loop_ivs_bool(
+                        BoolExpr::and(bb_guard.clone(), ig),
+                        &active_loops,
+                        &loop_forest,
+                        &final_trips,
+                    );
+                    let n_slot = slot_index.as_ref().map(|si| {
+                        close_inactive_loop_ivs_sym(
+                            normalize_sym(si, &ssa_sym, &ssa_bool, 0),
+                            &active_loops,
+                            &loop_forest,
+                            &final_trips,
+                        )
+                    });
+                    let n_len = byte_len.as_ref().map(|bl| {
+                        close_inactive_loop_ivs_sym(
+                            normalize_sym(bl, &ssa_sym, &ssa_bool, 0),
+                            &active_loops,
+                            &loop_forest,
+                            &final_trips,
+                        )
+                    });
+                    lifecycle_ops.push(LoweredLifecycleOp {
+                        op_id: *op_id,
+                        block_id: bb,
+                        phase,
+                        active_loops: active_loops.clone(),
+                        kind: *kind,
+                        unit: unit.clone(),
+                        space: space.clone(),
+                        target: target.clone(),
+                        slot_index: n_slot,
+                        byte_len: n_len,
+                        mode_id: *mode_id,
+                        guard: full_g,
+                    });
+                }
                 CfgInst::GlobalBarrier => {
                     collect_unknowns_bool(&bb_guard, &mut unsupported_reasons);
                     uses_global_barrier = true;
@@ -1919,6 +2030,18 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
             live_loops.insert(lp_i);
         }
     }
+    for lop in &lifecycle_ops {
+        if let Some(ref si) = lop.slot_index {
+            collect_unknowns_sym(si, &mut unsupported_reasons);
+        }
+        if let Some(ref bl) = lop.byte_len {
+            collect_unknowns_sym(bl, &mut unsupported_reasons);
+        }
+        collect_unknowns_bool(&lop.guard, &mut unsupported_reasons);
+        for &lp_i in &lop.active_loops {
+            live_loops.insert(lp_i);
+        }
+    }
     if !loops.is_empty() && (!sync_ops.is_empty() || keep_value_exprs) {
         live_loops.insert(0);
     }
@@ -1946,6 +2069,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
         epilogue_drain_depth: epilogue_waits,
         mem_ops,
         sync_ops,
+        lifecycle_ops,
         cast_obligations,
         uses_global_barrier,
         unsupported_reasons,

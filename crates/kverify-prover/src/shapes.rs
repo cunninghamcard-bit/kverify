@@ -73,6 +73,44 @@ pub fn synthesize_critical_shapes(
     };
 
     if let Ok(mut ctx_min) = SmtContext::new(contract) {
+        for d_name in &contract.dim_order {
+            if let Some(d_bound) = contract.dims.get(d_name) {
+                if d_bound.min_val == 0 {
+                    if let Ok(mut ctx_zero) = SmtContext::new(contract) {
+                        let v = ctx_zero.declare_var(d_name);
+                        try_add_shape(
+                            &format!("zero_extent_boundary_{}", d_name),
+                            &format!(
+                                "Degenerate zero-extent boundary {} = 0 exercising zero-trip bypasses",
+                                d_name
+                            ),
+                            &ctx_zero,
+                            &[format!("(= {} 0)", v)],
+                            z3,
+                            &mut seen,
+                            &mut shapes,
+                        );
+                    }
+                }
+                if d_bound.min_val <= 1 && d_bound.max_val >= 2 && d_bound.divisible_by == 1 {
+                    if let Ok(mut ctx_unit) = SmtContext::new(contract) {
+                        let v = ctx_unit.declare_var(d_name);
+                        try_add_shape(
+                            &format!("unit_boundary_{}", d_name),
+                            &format!(
+                                "Unit-extent singular boundary {} = 1 exercising single-split/single-row paths",
+                                d_name
+                            ),
+                            &ctx_unit,
+                            &[format!("(= {} 1)", v)],
+                            z3,
+                            &mut seen,
+                            &mut shapes,
+                        );
+                    }
+                }
+            }
+        }
         let preds = match &total_tiles_expr {
             Some(te) => match ctx_min.lower_sym(te) {
                 Ok(ts) => {

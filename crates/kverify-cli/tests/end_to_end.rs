@@ -918,3 +918,84 @@ fn verify_ieee754_special_value_and_sign_domain_contracts() {
     assert_eq!(guarded_sink.verdict, Verdict::Proved);
     assert!(guarded_sink.findings.is_empty());
 }
+
+
+#[test]
+fn verify_blackwell_lifecycle_fastdivmod_and_io_completeness_contracts() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf();
+    let archs = root.join("archs");
+    let cuda_dir = root.join("corpus").join("cuda13_nvcc");
+
+    let rep_tmem = kverify_prover::engine::verify_ir_file(
+        &cuda_dir.join("blackwell_tmem_lifecycle.ptx"),
+        &cuda_dir.join("blackwell_tmem_lifecycle.contract.json"),
+        "cuda_sm100a",
+        Some(&archs),
+        None,
+    )
+    .expect("blackwell lifecycle check");
+    assert_eq!(rep_tmem.verdict, kverify_core::contract::Verdict::Refuted);
+    let tmem_rules: std::collections::BTreeSet<&str> = rep_tmem
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    assert!(tmem_rules.contains("LAUNCH_ABI_ZERO_DIMENSION"));
+    assert!(tmem_rules.contains("POOL_LIFETIME_VIOLATION"));
+    assert!(tmem_rules.contains("BARRIER_MULTI_LANE_INIT"));
+    assert!(tmem_rules.contains("CLUSTER_BARRIER_MISNEST"));
+
+    let shapes_tmem = kverify_prover::engine::synthesize_only_file(
+        &cuda_dir.join("blackwell_tmem_lifecycle.ptx"),
+        &cuda_dir.join("blackwell_tmem_lifecycle.contract.json"),
+        "cuda_sm100a",
+        Some(&archs),
+    )
+    .expect("blackwell shape synthesis");
+    assert!(shapes_tmem
+        .2
+        .iter()
+        .any(|s| s.bucket.starts_with("zero_extent_boundary_")));
+
+    let rep_fdiv = kverify_prover::engine::verify_ir_file(
+        &cuda_dir.join("fastdivmod_strided_gather.ptx"),
+        &cuda_dir.join("fastdivmod_strided_gather.contract.json"),
+        "cuda_sm90a",
+        Some(&archs),
+        None,
+    )
+    .expect("fastdivmod strided gather check");
+    assert_eq!(
+        rep_fdiv.verdict,
+        kverify_core::contract::Verdict::Proved,
+        "Unexpected findings on fastdivmod_strided_gather: {:?}",
+        rep_fdiv.findings
+    );
+    assert!(rep_fdiv
+        .critical_shapes
+        .iter()
+        .any(|s| s.bucket.starts_with("unit_boundary_")));
+
+    let rep_iogap = kverify_prover::engine::verify_ir_file(
+        &cuda_dir.join("unaligned_partial_epilogue.ptx"),
+        &cuda_dir.join("unaligned_partial_epilogue.contract.json"),
+        "cuda_sm90a",
+        Some(&archs),
+        None,
+    )
+    .expect("unaligned partial epilogue check");
+    assert_eq!(rep_iogap.verdict, kverify_core::contract::Verdict::Refuted);
+    let iogap_rules: std::collections::BTreeSet<&str> = rep_iogap
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    assert!(iogap_rules.contains("GM_ALIGNMENT_VIOLATION"));
+    assert!(iogap_rules.contains("DEAD_CONTRACT_INPUT"));
+    assert!(iogap_rules.contains("OUTPUT_COVERAGE_GAP"));
+}

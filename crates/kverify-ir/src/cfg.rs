@@ -57,6 +57,26 @@ impl SyncKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleKind {
+    PoolAlloc,
+    PoolRelinquishPermit,
+    PoolDealloc,
+    PoolAsyncRead,
+    PoolAsyncWrite,
+    PoolWaitRead,
+    PoolWaitWrite,
+    BarrierInit,
+    BarrierExpectTx,
+    BarrierArrive,
+    BarrierInvalidate,
+    ClusterArrive,
+    ClusterWait,
+    ClusterSharedAccess,
+    TmaTensorRead,
+    TmaTensorWrite,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CfgInst {
     AssignSym {
@@ -124,6 +144,18 @@ pub enum CfgInst {
         inst_guard: BoolExpr,
         uses: Vec<String>,
     },
+    LifecycleEvent {
+        op_id: usize,
+        kind: LifecycleKind,
+        unit: String,
+        space: String,
+        target: String,
+        slot_index: Option<SymExpr>,
+        byte_len: Option<SymExpr>,
+        mode_id: i64,
+        inst_guard: BoolExpr,
+        uses: Vec<String>,
+    },
     GlobalBarrier,
     UnsupportedEffect {
         reason: String,
@@ -150,7 +182,8 @@ impl CfgInst {
             | CfgInst::AssignVal { uses, .. }
             | CfgInst::OpaqueCompute { uses, .. }
             | CfgInst::CastCheck { uses, .. }
-            | CfgInst::SyncEvent { uses, .. } => uses.clone(),
+            | CfgInst::SyncEvent { uses, .. }
+            | CfgInst::LifecycleEvent { uses, .. } => uses.clone(),
             CfgInst::MemAccess {
                 uses, val_uses, ..
             } => {
@@ -176,6 +209,7 @@ impl CfgInst {
             CfgInst::CastCheck { .. }
                 | CfgInst::MemAccess { .. }
                 | CfgInst::SyncEvent { .. }
+                | CfgInst::LifecycleEvent { .. }
                 | CfgInst::GlobalBarrier
                 | CfgInst::UnsupportedEffect { .. }
         )

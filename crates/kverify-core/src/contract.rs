@@ -120,6 +120,7 @@ pub struct LaunchGridSpec {
     pub ntid_x: Option<i64>,
     pub ntid_y: Option<i64>,
     pub ntid_z: Option<i64>,
+    pub cluster_ctas: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +152,8 @@ pub struct TensorBinding {
     pub elem_bytes: i64,
     pub total_elements_expr: String,
     pub logical_slice_bytes_per_block_expr: Option<String>,
+    pub updated_slice_bytes_expr: Option<String>,
+    pub must_read: Option<bool>,
     pub index_domain: Option<IndexValueDomain>,
     pub value_domain: Option<FloatValueDomain>,
 }
@@ -197,6 +200,13 @@ impl KernelContract {
 
     pub fn scalar_expr(&self, key: &str) -> Option<&str> {
         self.scalar_bindings.get(key).map(|b| b.expr.as_str())
+    }
+
+    pub fn cluster_ctas(&self) -> i64 {
+        self.launch_grid
+            .as_ref()
+            .and_then(|g| g.cluster_ctas)
+            .map_or(1, |c| c.max(1))
     }
 }
 
@@ -291,7 +301,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
             let lg_obj = lg_val.as_obj()?;
             obj_check_keys(
                 lg_obj,
-                &["x", "y", "z", "ntid_x", "ntid_y", "ntid_z"],
+                &["x", "y", "z", "ntid_x", "ntid_y", "ntid_z", "cluster_ctas"],
                 &lg_ctx,
             )?;
             let x = parse_launch_axis(obj_req(lg_obj, "x", &lg_ctx)?, &format!("{}.x", lg_ctx))?;
@@ -312,6 +322,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
             let ntid_x = parse_opt_pos_int(lg_obj, "ntid_x", &lg_ctx)?;
             let ntid_y = parse_opt_pos_int(lg_obj, "ntid_y", &lg_ctx)?;
             let ntid_z = parse_opt_pos_int(lg_obj, "ntid_z", &lg_ctx)?;
+            let cluster_ctas = parse_opt_pos_int(lg_obj, "cluster_ctas", &lg_ctx)?;
             if ntid_x.is_some() || ntid_y.is_some() || ntid_z.is_some() {
                 let nx = ntid_x.map_or(1, |v| v);
                 let ny = ntid_y.map_or(1, |v| v);
@@ -344,6 +355,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 ntid_x,
                 ntid_y,
                 ntid_z,
+                cluster_ctas,
             })
         }
     };
@@ -358,7 +370,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
         let min_val = obj_req(d_obj, "min", &d_ctx)?.as_int()?;
         let max_val = obj_req(d_obj, "max", &d_ctx)?.as_int()?;
         let divisible_by = obj_req(d_obj, "divisible_by", &d_ctx)?.as_int()?;
-        if min_val < 1 || max_val < min_val || divisible_by < 1 {
+        if min_val < 0 || max_val < min_val || divisible_by < 1 {
             return Err(format!("Invalid dimension bound in {}", d_ctx));
         }
         dim_order.push(d_name.clone());
@@ -450,6 +462,8 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 "elem_bytes",
                 "total_elements_expr",
                 "logical_slice_bytes_per_block_expr",
+                "updated_slice_bytes_expr",
+                "must_read",
                 "index_domain",
                 "value_domain",
             ],
@@ -472,6 +486,23 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 None | Some(JsonVal::Null) => None,
                 Some(v) => Some(v.as_str()?.to_string()),
             };
+
+        let updated_slice_bytes_expr = match obj_get(t_obj, "updated_slice_bytes_expr") {
+            None | Some(JsonVal::Null) => None,
+            Some(v) => {
+                let s = v.as_str()?.to_string();
+                if s.trim().is_empty() {
+                    return Err(format!("Empty updated_slice_bytes_expr in {}", t_ctx));
+                }
+                Some(s)
+            }
+        };
+
+        let must_read = match obj_get(t_obj, "must_read") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Bool(b)) => Some(*b),
+            Some(_) => return Err(format!("must_read must be a boolean in {}", t_ctx)),
+        };
 
         let index_domain = match obj_get(t_obj, "index_domain") {
             None | Some(JsonVal::Null) => None,
@@ -505,6 +536,8 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 elem_bytes,
                 total_elements_expr,
                 logical_slice_bytes_per_block_expr,
+                updated_slice_bytes_expr,
+                must_read,
                 index_domain,
                 value_domain,
             },

@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::KernelContract;
 use kverify_core::report::Finding;
-use kverify_ir::cfg::{MemKind, SyncKind};
+use kverify_ir::cfg::{LifecycleKind, MemKind, SyncKind};
 use kverify_ir::expr::{parse_contract_expr, subst_bool, subst_sym, SymExpr};
-use kverify_middle::model::{AnalyzedKernel, LoweredSyncOp, PhaseTag};
+use kverify_middle::model::{AnalyzedKernel, LoweredLifecycleOp, LoweredSyncOp, PhaseTag};
 
 use crate::smt::{smt_int, SatOutcome, SmtContext, Z3Process};
 
@@ -82,6 +82,457 @@ pub fn verify_synchronization(
 
     let mut signals_by_chan: BTreeMap<String, Vec<&LoweredSyncOp>> = BTreeMap::new();
     let mut waits_by_chan: BTreeMap<String, Vec<&LoweredSyncOp>> = BTreeMap::new();
+
+    for pool in arch.sram_pools.values() {
+        if !pool.dynamic_lifecycle {
+            continue;
+        }
+        let mut allocs: Vec<&LoweredLifecycleOp> = Vec::new();
+        let mut deallocs: Vec<&LoweredLifecycleOp> = Vec::new();
+        let mut async_reads: Vec<&LoweredLifecycleOp> = Vec::new();
+        let mut async_writes: Vec<&LoweredLifecycleOp> = Vec::new();
+        let mut wait_reads: Vec<&LoweredLifecycleOp> = Vec::new();
+        let mut wait_writes: Vec<&LoweredLifecycleOp> = Vec::new();
+        for lop in &kernel.lifecycle_ops {
+            if lop.space != pool.name {
+                continue;
+            }
+            match lop.kind {
+                LifecycleKind::PoolAlloc => allocs.push(lop),
+                LifecycleKind::PoolDealloc => deallocs.push(lop),
+                LifecycleKind::PoolAsyncRead => async_reads.push(lop),
+                LifecycleKind::PoolAsyncWrite => async_writes.push(lop),
+                LifecycleKind::PoolWaitRead => wait_reads.push(lop),
+                LifecycleKind::PoolWaitWrite => wait_writes.push(lop),
+                _ => {}
+            }
+        }
+        let has_pool_mop = kernel.mem_ops.iter().any(|m| m.space == pool.name);
+        let has_pool_use = has_pool_mop || !async_reads.is_empty() || !async_writes.is_empty();
+        if has_pool_use && allocs.is_empty() {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                message: format!(
+                    "Dynamic on-chip pool '{}' accessed without prior allocation",
+                    pool.name
+                ),
+                witness: BTreeMap::new(),
+            });
+            continue;
+        }
+        if allocs.is_empty() {
+            continue;
+        }
+        let min_alloc_id = allocs.iter().map(|a| a.op_id).min().map_or(0, |v| v);
+        let pre_alloc_use = async_reads
+            .iter()
+            .chain(async_writes.iter())
+            .any(|u| u.op_id < min_alloc_id && u.active_loops.is_empty());
+        if pre_alloc_use {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                message: format!(
+                    "Dynamic on-chip pool '{}' accessed before allocation completes",
+                    pool.name
+                ),
+                witness: BTreeMap::new(),
+            });
+        }
+        if deallocs.is_empty() {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                message: format!(
+                    "Allocated dynamic on-chip pool '{}' lacks deallocation before CTA exit",
+                    pool.name
+                ),
+                witness: BTreeMap::new(),
+            });
+            continue;
+        }
+        if allocs.len() == 1 && deallocs.len() >= 2 {
+            let mut reported_multi_dealloc = false;
+            for idx_a in 0..deallocs.len() {
+                if reported_multi_dealloc {
+                    break;
+                }
+                for idx_b in (idx_a + 1)..deallocs.len() {
+                    let d1 = deallocs[idx_a];
+                    let d2 = deallocs[idx_b];
+                    let res_md: Result<bool, String> = (|| {
+                        let mut ctx = SmtContext::new(contract)?;
+                        let union_loops = merge_loop_indices(&d1.active_loops, &d2.active_loops);
+                        ctx.bind_exec_domain(arch, kernel, &union_loops)?;
+                        let tid_a = ctx.declare_var("tid_a");
+                        let tid_b = ctx.declare_var("tid_b");
+                        let max_tid = (contract.threads_per_block - 1).max(0);
+                        ctx.set_var_bounds("tid_a", 0, max_tid);
+                        ctx.set_var_bounds("tid_b", 0, max_tid);
+                        ctx.assertions.push(format!("(>= {} 0)", tid_a));
+                        ctx.assertions.push(format!(
+                            "(< {} {})",
+                            tid_a,
+                            smt_int(contract.threads_per_block)
+                        ));
+                        ctx.assertions.push(format!("(>= {} 0)", tid_b));
+                        ctx.assertions.push(format!(
+                            "(< {} {})",
+                            tid_b,
+                            smt_int(contract.threads_per_block)
+                        ));
+                        let g1 = ctx.lower_bool(&subst_bool(
+                            &d1.guard,
+                            "tid",
+                            &SymExpr::Var("tid_a".to_string()),
+                        ))?;
+                        let g2 = ctx.lower_bool(&subst_bool(
+                            &d2.guard,
+                            "tid",
+                            &SymExpr::Var("tid_b".to_string()),
+                        ))?;
+                        let warp_w = arch.warp_threads.max(1);
+                        let (qa, _) = ctx.decompose_euclid(&tid_a, "dealloc_ta", warp_w)?;
+                        let (qb, _) = ctx.decompose_euclid(&tid_b, "dealloc_tb", warp_w)?;
+                        let cond = if d1.block_id == d2.block_id {
+                            "true".to_string()
+                        } else {
+                            format!("(not (= {} {}))", qa, qb)
+                        };
+                        match ctx.check_sat(z3, &[g1, g2, cond], &["tid_a", "tid_b"])? {
+                            SatOutcome::Sat(witness) => {
+                                findings.push(Finding {
+                                    category: "sync".to_string(),
+                                    rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                                    message: format!(
+                                        "Dynamic on-chip pool '{}' deallocated multiple times",
+                                        pool.name
+                                    ),
+                                    witness,
+                                });
+                                Ok(true)
+                            }
+                            _ => Ok(false),
+                        }
+                    })();
+                    if let Ok(true) = res_md {
+                        reported_multi_dealloc = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let max_dealloc_id = deallocs.iter().map(|d| d.op_id).max().map_or(0, |v| v);
+        let unwaited_read = async_reads.iter().any(|r| {
+            !wait_reads.iter().any(|w| {
+                (w.op_id > r.op_id && w.op_id < max_dealloc_id)
+                    || (!r.active_loops.is_empty() && w.active_loops == r.active_loops)
+            })
+        });
+        if unwaited_read {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                message: format!(
+                    "Asynchronous read on dynamic pool '{}' lacks completion wait before deallocation",
+                    pool.name
+                ),
+                witness: BTreeMap::new(),
+            });
+        }
+
+        let unwaited_st = async_writes
+            .iter()
+            .filter(|w| w.target == "tcgen05_st")
+            .any(|st_op| {
+                !wait_writes.iter().any(|ww| {
+                    (ww.op_id > st_op.op_id && ww.op_id < max_dealloc_id)
+                        || (!st_op.active_loops.is_empty()
+                            && ww.active_loops == st_op.active_loops)
+                })
+            });
+        if unwaited_st {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                message: format!(
+                    "Asynchronous store on dynamic pool '{}' lacks completion wait before deallocation",
+                    pool.name
+                ),
+                witness: BTreeMap::new(),
+            });
+        }
+
+        let engine_writes: Vec<&LoweredLifecycleOp> = async_writes
+            .iter()
+            .copied()
+            .filter(|w| w.target == "tcgen05_engine")
+            .collect();
+        if !engine_writes.is_empty() {
+            let commits: Vec<&LoweredSyncOp> = kernel
+                .sync_ops
+                .iter()
+                .filter(|s| s.src_unit == "TCGEN05_ENGINE" && s.kind == SyncKind::Signal)
+                .collect();
+            if commits.is_empty() {
+                findings.push(Finding {
+                    category: "sync".to_string(),
+                    rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                    message: format!(
+                        "Asynchronous tensor engine write on '{}' lacks commit before deallocation",
+                        pool.name
+                    ),
+                    witness: BTreeMap::new(),
+                });
+            } else {
+                for ew in &engine_writes {
+                    let after_commits: Vec<&LoweredSyncOp> = commits
+                        .iter()
+                        .copied()
+                        .filter(|c| c.op_id > ew.op_id || !c.active_loops.is_empty())
+                        .collect();
+                    let all_deeper = !after_commits.is_empty()
+                        && after_commits
+                            .iter()
+                            .all(|c| c.active_loops.len() > ew.active_loops.len());
+                    if all_deeper {
+                        let res_skip: Result<bool, String> = (|| {
+                            let mut ctx = SmtContext::new(contract)?;
+                            ctx.bind_exec_domain(arch, kernel, &ew.active_loops)?;
+                            let ew_g = ctx.lower_bool(&ew.guard)?;
+                            let mut skip_all = Vec::new();
+                            for c in &after_commits {
+                                let mut zero_trips = Vec::new();
+                                for &lp_i in &c.active_loops {
+                                    if !ew.active_loops.contains(&lp_i) {
+                                        if let Some(lp) = kernel.loops.get(lp_i) {
+                                            let ts = ctx.lower_sym(&lp.trip_count)?;
+                                            zero_trips.push(format!("(<= {} 0)", ts));
+                                        }
+                                    }
+                                }
+                                if !zero_trips.is_empty() {
+                                    if zero_trips.len() == 1 {
+                                        skip_all.push(zero_trips.remove(0));
+                                    } else {
+                                        skip_all.push(format!("(or {})", zero_trips.join(" ")));
+                                    }
+                                }
+                            }
+                            if skip_all.len() != after_commits.len() {
+                                return Ok(false);
+                            }
+                            let mut conds = vec![ew_g];
+                            conds.extend(skip_all);
+                            if let SatOutcome::Sat(witness) =
+                                ctx.check_sat(z3, &conds, &["block_idx", "tid"])?
+                            {
+                                findings.push(Finding {
+                                    category: "sync".to_string(),
+                                    rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                                    message: format!(
+                                        "Asynchronous tensor copy/MMA on '{}' remains uncommitted before deallocation on zero-trip inner loop",
+                                        pool.name
+                                    ),
+                                    witness,
+                                });
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })();
+                        if let Ok(true) = res_skip {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if contract.threads_per_block > 1 {
+        let bar_inits: Vec<&LoweredLifecycleOp> = kernel
+            .lifecycle_ops
+            .iter()
+            .filter(|l| l.kind == LifecycleKind::BarrierInit)
+            .collect();
+        let mut seen_bar_init_targets: BTreeSet<String> = BTreeSet::new();
+        for bi in &bar_inits {
+            if seen_bar_init_targets.contains(&bi.target) {
+                continue;
+            }
+            let res_bi: Result<(), String> = (|| {
+                let mut ctx = SmtContext::new(contract)?;
+                ctx.bind_exec_domain(arch, kernel, &bi.active_loops)?;
+                let tid_a = ctx.declare_var("tid_a");
+                let tid_b = ctx.declare_var("tid_b");
+                let max_tid = (contract.threads_per_block - 1).max(0);
+                ctx.set_var_bounds("tid_a", 0, max_tid);
+                ctx.set_var_bounds("tid_b", 0, max_tid);
+                ctx.assertions.push(format!("(>= {} 0)", tid_a));
+                ctx.assertions.push(format!(
+                    "(< {} {})",
+                    tid_a,
+                    smt_int(contract.threads_per_block)
+                ));
+                ctx.assertions.push(format!("(>= {} 0)", tid_b));
+                ctx.assertions.push(format!(
+                    "(< {} {})",
+                    tid_b,
+                    smt_int(contract.threads_per_block)
+                ));
+                ctx.assertions.push(format!("(not (= {} {}))", tid_a, tid_b));
+                let ga = ctx.lower_bool(&subst_bool(
+                    &bi.guard,
+                    "tid",
+                    &SymExpr::Var("tid_a".to_string()),
+                ))?;
+                let gb = ctx.lower_bool(&subst_bool(
+                    &bi.guard,
+                    "tid",
+                    &SymExpr::Var("tid_b".to_string()),
+                ))?;
+                let mut conds = vec![ga, gb];
+                if let Some(ref si) = bi.slot_index {
+                    let sa = ctx.lower_sym(&subst_sym(
+                        si,
+                        "tid",
+                        &SymExpr::Var("tid_a".to_string()),
+                    ))?;
+                    let sb = ctx.lower_sym(&subst_sym(
+                        si,
+                        "tid",
+                        &SymExpr::Var("tid_b".to_string()),
+                    ))?;
+                    conds.push(format!("(= {} {})", sa, sb));
+                }
+                if let SatOutcome::Sat(witness) =
+                    ctx.check_sat(z3, &conds, &["tid_a", "tid_b"])?
+                {
+                    seen_bar_init_targets.insert(bi.target.clone());
+                    findings.push(Finding {
+                        category: "sync".to_string(),
+                        rule_id: "BARRIER_MULTI_LANE_INIT".to_string(),
+                        message: format!(
+                            "Hardware barrier '{}' initialized concurrently by multiple threads",
+                            bi.target
+                        ),
+                        witness,
+                    });
+                }
+                Ok(())
+            })();
+            if let Err(e) = res_bi {
+                unknowns.push(e);
+            }
+        }
+    }
+
+    let bar_invals: Vec<&LoweredLifecycleOp> = kernel
+        .lifecycle_ops
+        .iter()
+        .filter(|l| l.kind == LifecycleKind::BarrierInvalidate)
+        .collect();
+    for inv in &bar_invals {
+        let post_arrival = kernel.sync_ops.iter().any(|s| {
+            s.channel == inv.target
+                && s.kind == SyncKind::Signal
+                && s.op_id > inv.op_id
+                && s.slot_index == inv.slot_index
+                && !kernel.lifecycle_ops.iter().any(|reinit| {
+                    reinit.kind == LifecycleKind::BarrierInit
+                        && reinit.target == inv.target
+                        && reinit.slot_index == inv.slot_index
+                        && reinit.op_id > inv.op_id
+                        && reinit.op_id < s.op_id
+                })
+        });
+        if post_arrival {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "BARRIER_PHASE_IMBALANCE".to_string(),
+                message: format!(
+                    "Barrier '{}' receives asynchronous arrival after invalidation",
+                    inv.target
+                ),
+                witness: BTreeMap::new(),
+            });
+        }
+    }
+
+    let cluster_arrives: Vec<&LoweredLifecycleOp> = kernel
+        .lifecycle_ops
+        .iter()
+        .filter(|l| l.kind == LifecycleKind::ClusterArrive)
+        .collect();
+    let cluster_waits: Vec<&LoweredLifecycleOp> = kernel
+        .lifecycle_ops
+        .iter()
+        .filter(|l| l.kind == LifecycleKind::ClusterWait)
+        .collect();
+    if cluster_arrives.len() != cluster_waits.len() {
+        findings.push(Finding {
+            category: "sync".to_string(),
+            rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
+            message: format!(
+                "Cluster barrier imbalance: {} arrives vs {} waits",
+                cluster_arrives.len(),
+                cluster_waits.len()
+            ),
+            witness: BTreeMap::new(),
+        });
+    } else if !cluster_arrives.is_empty() {
+        if cluster_waits[0].op_id < cluster_arrives[0].op_id {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
+                message: "Cluster barrier wait precedes initial cluster barrier arrival".to_string(),
+                witness: BTreeMap::new(),
+            });
+        }
+        let mut misnested_block = false;
+        for idx in 0..cluster_arrives.len().saturating_sub(1) {
+            let a1 = cluster_arrives[idx];
+            let a2 = cluster_arrives[idx + 1];
+            if a1.block_id == a2.block_id
+                && !cluster_waits
+                    .iter()
+                    .any(|w| w.op_id > a1.op_id && w.op_id < a2.op_id)
+            {
+                misnested_block = true;
+                break;
+            }
+        }
+        if misnested_block {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
+                message: "Repeated cluster barrier arrival without intervening cluster wait"
+                    .to_string(),
+                witness: BTreeMap::new(),
+            });
+        }
+    }
+
+    if contract.cluster_ctas() > 1 {
+        let has_dsmem = kernel
+            .lifecycle_ops
+            .iter()
+            .any(|l| l.kind == LifecycleKind::ClusterSharedAccess);
+        let has_2cta_dealloc = kernel
+            .lifecycle_ops
+            .iter()
+            .any(|l| l.kind == LifecycleKind::PoolDealloc && l.mode_id == 2);
+        if has_dsmem && cluster_waits.is_empty() && !has_2cta_dealloc {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
+                message: "Distributed cluster shared memory accessed without cluster barrier synchronization before CTA exit".to_string(),
+                witness: BTreeMap::new(),
+            });
+        }
+    }
 
     for sop in &kernel.sync_ops {
         if sop.sem_class == "crosscore_flag" {
@@ -506,6 +957,7 @@ pub fn verify_synchronization(
     }
 
     let mut seen_race_keys: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
+    let mut checked_sync_sigs: BTreeSet<String> = BTreeSet::new();
     let footprints_provably_disjoint =
         |ctx: &SmtContext<'_>, lo1: &SymExpr, hi1: &SymExpr, lo2: &SymExpr, hi2: &SymExpr| -> bool {
             if let (Some((_, max_hi1)), Some((min_lo2, _))) =
@@ -542,7 +994,9 @@ pub fn verify_synchronization(
             if e1.space != e2.space || e1.buffer != e2.buffer {
                 continue;
             }
-            if e1.kind == MemKind::Read && e2.kind == MemKind::Read {
+            if (e1.kind == MemKind::Read && e2.kind == MemKind::Read)
+                || (e1.kind == MemKind::AtomicRmw && e2.kind == MemKind::AtomicRmw)
+            {
                 continue;
             }
 
@@ -555,6 +1009,13 @@ pub fn verify_synchronization(
                     Some(bids) => bids.iter().any(|&bid| e1.op_id < bid && bid < e2.op_id),
                     None => false,
                 };
+                let mbar_ordered = i != j
+                    && e1.active_loops.is_empty()
+                    && e2.active_loops.is_empty()
+                    && matched_event_edges.iter().any(|&(s_eid, w_eid)| {
+                        (e1.op_id < s_eid && s_eid < w_eid && w_eid < e2.op_id)
+                            || (e2.op_id < s_eid && s_eid < w_eid && w_eid < e1.op_id)
+                    });
                 let intra_key = (
                     "INTRA_CTA_SHARED_RACE".to_string(),
                     e1.unit.clone(),
@@ -562,7 +1023,7 @@ pub fn verify_synchronization(
                     e1.space.clone(),
                     e1.buffer.clone(),
                 );
-                if !has_bar && !seen_race_keys.contains(&intra_key) {
+                if !has_bar && !mbar_ordered && !seen_race_keys.contains(&intra_key) {
                     let res_intra: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
                         let union_loops = merge_loop_indices(&e1.active_loops, &e2.active_loops);
@@ -609,16 +1070,37 @@ pub fn verify_synchronization(
                         if footprints_provably_disjoint(&ctx, &lot1_e, &hit1_e, &lot2_e, &hit2_e) {
                             return Ok(());
                         }
+                        let intra_sig = format!(
+                            "intra:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                            e1.op_id == e2.op_id,
+                            e1.kind,
+                            e1.physical_lo,
+                            e1.physical_hi,
+                            e1.guard,
+                            e2.kind,
+                            e2.physical_lo,
+                            e2.physical_hi,
+                            e2.guard
+                        );
+                        if !checked_sync_sigs.insert(intra_sig) {
+                            return Ok(());
+                        }
                         let gt1 = ctx.lower_bool(&subst_bool(
                             &e1.guard,
                             "tid",
                             &SymExpr::Var("tid_a".to_string()),
                         ))?;
+                        if gt1 == "false" {
+                            return Ok(());
+                        }
                         let gt2 = ctx.lower_bool(&subst_bool(
                             &e2.guard,
                             "tid",
                             &SymExpr::Var("tid_b".to_string()),
                         ))?;
+                        if gt2 == "false" {
+                            return Ok(());
+                        }
                         let lot1 = ctx.lower_sym(&lot1_e)?;
                         let hit1 = ctx.lower_sym(&hit1_e)?;
                         let lot2 = ctx.lower_sym(&lot2_e)?;
@@ -645,6 +1127,7 @@ pub fn verify_synchronization(
                         )? {
                             SatOutcome::Unsat => {}
                             SatOutcome::Unknown(r) => {
+                                seen_race_keys.insert(intra_key.clone());
                                 unknowns.push(format!("Inconclusive intra-CTA shared race: {}", r));
                             }
                             SatOutcome::Sat(witness) => {
@@ -742,16 +1225,36 @@ pub fn verify_synchronization(
                     if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
                         return Ok(());
                     }
+                    let vis_sig = format!(
+                        "vis:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                        e1.unit,
+                        e2.unit,
+                        e1.physical_lo,
+                        e1.physical_hi,
+                        e1.guard,
+                        e2.physical_lo,
+                        e2.physical_hi,
+                        e2.guard
+                    );
+                    if !checked_sync_sigs.insert(vis_sig) {
+                        return Ok(());
+                    }
                     let g1 = ctx.lower_bool(&subst_bool(
                         &e1.guard,
                         "tid",
                         &SymExpr::Var("tid_a".to_string()),
                     ))?;
+                    if g1 == "false" {
+                        return Ok(());
+                    }
                     let g2 = ctx.lower_bool(&subst_bool(
                         &e2.guard,
                         "tid",
                         &SymExpr::Var("tid_b".to_string()),
                     ))?;
+                    if g2 == "false" {
+                        return Ok(());
+                    }
                     let lo1 = ctx.lower_sym(&lo1_e)?;
                     let hi1 = ctx.lower_sym(&hi1_e)?;
                     let lo2 = ctx.lower_sym(&lo2_e)?;
@@ -766,6 +1269,7 @@ pub fn verify_synchronization(
                     )? {
                         SatOutcome::Unsat => {}
                         SatOutcome::Unknown(r) => {
+                            seen_race_keys.insert(vis_key.clone());
                             unknowns.push(format!("Inconclusive cross-unit race check: {}", r));
                         }
                         SatOutcome::Sat(witness) => {

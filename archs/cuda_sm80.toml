@@ -11,11 +11,13 @@ units = ["WARP_GROUP_0", "WARP_GROUP_1", "TMA_ENGINE", "CP_ASYNC_ENGINE"]
 reserved_crosscore_flags = []
 max_crosscore_flag_id = 0
 max_repeat_times = 0
+max_cluster_ctas = 1
 
 [sram.smem]
 physical_bytes = 167936
 user_allocatable_bytes = 166912
 alignment_bytes = 16
+dynamic_lifecycle = false
 
 [semaphores.mbarrier]
 max_capacity = 1048575

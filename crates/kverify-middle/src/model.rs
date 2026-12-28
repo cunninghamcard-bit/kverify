@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use kverify_core::report::SliceStats;
-use kverify_ir::cfg::{BlockId, MemKind, SyncKind};
+use kverify_ir::cfg::{BlockId, LifecycleKind, MemKind, SyncKind};
 use kverify_ir::expr::{BoolExpr, SymExpr, ValueExpr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +76,22 @@ pub struct LoweredSyncOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredLifecycleOp {
+    pub op_id: usize,
+    pub block_id: BlockId,
+    pub phase: PhaseTag,
+    pub active_loops: Vec<usize>,
+    pub kind: LifecycleKind,
+    pub unit: String,
+    pub space: String,
+    pub target: String,
+    pub slot_index: Option<SymExpr>,
+    pub byte_len: Option<SymExpr>,
+    pub mode_id: i64,
+    pub guard: BoolExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyzedKernel {
     pub name: String,
     pub frontend: String,
@@ -85,6 +101,7 @@ pub struct AnalyzedKernel {
     pub epilogue_drain_depth: i64,
     pub mem_ops: Vec<LoweredMemOp>,
     pub sync_ops: Vec<LoweredSyncOp>,
+    pub lifecycle_ops: Vec<LoweredLifecycleOp>,
     pub cast_obligations: Vec<LoweredCastObligation>,
     pub uses_global_barrier: bool,
     pub unsupported_reasons: Vec<String>,

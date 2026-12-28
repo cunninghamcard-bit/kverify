@@ -31,6 +31,13 @@ impl TomlVal {
         }
     }
 
+    pub fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            TomlVal::Bool(b) => Ok(*b),
+            _ => Err("Expected TOML boolean".to_string()),
+        }
+    }
+
     pub fn as_arr(&self) -> Result<&[TomlVal], String> {
         match self {
             TomlVal::Arr(a) => Ok(a.as_slice()),

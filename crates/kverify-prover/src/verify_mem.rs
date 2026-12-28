@@ -1,11 +1,100 @@
+use std::collections::BTreeSet;
+
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiIntType, KernelContract};
 use kverify_core::report::Finding;
-use kverify_ir::cfg::MemKind;
-use kverify_ir::expr::{parse_contract_expr, subst_bool, subst_sym, BoolExpr, SymExpr};
+use kverify_ir::cfg::{LifecycleKind, MemKind};
+use kverify_ir::expr::{
+    collect_bool_vars, parse_contract_expr, subst_bool, subst_sym, BoolExpr, SymExpr,
+};
 use kverify_middle::model::AnalyzedKernel;
 
 use crate::smt::{smt_i128, smt_int, SatOutcome, SmtContext, Z3Process};
+
+fn extract_dim_only_conjuncts(
+    bexpr: &BoolExpr,
+    allowed_syms: &BTreeSet<String>,
+    out: &mut Vec<BoolExpr>,
+) {
+    match bexpr {
+        BoolExpr::And(l, r) => {
+            extract_dim_only_conjuncts(l, allowed_syms, out);
+            extract_dim_only_conjuncts(r, allowed_syms, out);
+        }
+        other => {
+            let mut fvars = BTreeSet::new();
+            collect_bool_vars(other, &mut fvars);
+            if fvars.iter().all(|v| allowed_syms.contains(v)) {
+                out.push(other.clone());
+            }
+        }
+    }
+}
+
+fn build_op_can_fire_smt(
+    ctx: &mut SmtContext<'_>,
+    kernel: &AnalyzedKernel,
+    active_loops: &[usize],
+    guard: &BoolExpr,
+) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::new();
+    for &lp_idx in active_loops {
+        if let Some(lp) = kernel.loops.get(lp_idx) {
+            let ts = ctx.lower_sym(&lp.trip_count)?;
+            parts.push(format!("(>= {} 1)", ts));
+        }
+    }
+    let allowed_snapshot = ctx.allowed_symbols.clone();
+    let mut dim_conjs = Vec::new();
+    extract_dim_only_conjuncts(guard, &allowed_snapshot, &mut dim_conjs);
+    for dc in &dim_conjs {
+        if let Ok(ds) = ctx.lower_bool(dc) {
+            parts.push(ds);
+        }
+    }
+    if parts.is_empty() {
+        Ok("true".to_string())
+    } else if parts.len() == 1 {
+        Ok(parts.remove(0))
+    } else {
+        Ok(format!("(and {})", parts.join(" ")))
+    }
+}
+
+fn build_grid_positive_smt(
+    ctx: &mut SmtContext<'_>,
+    contract: &KernelContract,
+) -> Result<(String, String), String> {
+    if let Some(lg) = &contract.launch_grid {
+        let mut pos_parts = Vec::new();
+        let mut prod_e = parse_contract_expr(&lg.x.expr)?;
+        let gx_s = ctx.lower_sym(&prod_e)?;
+        pos_parts.push(format!("(>= {} 1)", gx_s));
+        if let Some(ref y_ax) = lg.y {
+            let gy_e = parse_contract_expr(&y_ax.expr)?;
+            let gy_s = ctx.lower_sym(&gy_e)?;
+            pos_parts.push(format!("(>= {} 1)", gy_s));
+            prod_e = SymExpr::mul(prod_e, gy_e);
+        }
+        if let Some(ref z_ax) = lg.z {
+            let gz_e = parse_contract_expr(&z_ax.expr)?;
+            let gz_s = ctx.lower_sym(&gz_e)?;
+            pos_parts.push(format!("(>= {} 1)", gz_s));
+            prod_e = SymExpr::mul(prod_e, gz_e);
+        }
+        let prod_s = ctx.lower_sym(&prod_e)?;
+        let pos_s = if pos_parts.len() == 1 {
+            pos_parts.remove(0)
+        } else {
+            format!("(and {})", pos_parts.join(" "))
+        };
+        Ok((pos_s, prod_s))
+    } else {
+        let bdim_e = parse_contract_expr(&contract.block_dim_expr)?;
+        let bdim_s = ctx.lower_sym(&bdim_e)?;
+        Ok((format!("(>= {} 1)", bdim_s), bdim_s))
+    }
+}
 
 fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) -> SymExpr {
     let tid_var = SymExpr::Var(format!("tid{}", inst_idx));
@@ -81,6 +170,21 @@ pub fn verify_memory_safety(
     let has_nd_grid = contract.has_nd_grid();
 
     if let Some(lg) = &contract.launch_grid {
+        if let Some(cc) = lg.cluster_ctas {
+            if cc > arch.max_cluster_ctas {
+                let mut witness = std::collections::BTreeMap::new();
+                witness.insert("cluster_ctas".to_string(), cc);
+                findings.push(Finding {
+                    category: "abi".to_string(),
+                    rule_id: "LAUNCH_ABI_OVERFLOW".to_string(),
+                    message: format!(
+                        "Cluster CTA count {} exceeds silicon max_cluster_ctas ({})",
+                        cc, arch.max_cluster_ctas
+                    ),
+                    witness,
+                });
+            }
+        }
         let launch_axes = [
             ("x", Some(&lg.x)),
             ("y", lg.y.as_ref()),
@@ -88,6 +192,41 @@ pub fn verify_memory_safety(
         ];
         for (axis_name, axis_opt) in launch_axes {
             if let Some(axis_spec) = axis_opt {
+                let run_zero: Result<(), String> = (|| {
+                    let mut ctx = SmtContext::new(contract)?;
+                    let axis_e = parse_contract_expr(&axis_spec.expr)?;
+                    let val_s = ctx.lower_sym(&axis_e)?;
+                    let axis_probe = ctx.declare_var("__launch_zero_probe");
+                    ctx.assertions.push(format!("(= {} {})", axis_probe, val_s));
+                    let viol = format!("(< {} 1)", val_s);
+                    match ctx.check_sat(z3, &[viol], &["__launch_zero_probe"])? {
+                        SatOutcome::Unsat => {}
+                        SatOutcome::Unknown(r) => {
+                            unknowns.push(format!(
+                                "Inconclusive launch zero-dimension check on launch_grid.{}: {}",
+                                axis_name, r
+                            ));
+                        }
+                        SatOutcome::Sat(mut witness) => {
+                            let probed = witness.remove("__launch_zero_probe").map_or(0, |v| v);
+                            witness.insert(format!("launch_grid_{}", axis_name), probed);
+                            findings.push(Finding {
+                                category: "abi".to_string(),
+                                rule_id: "LAUNCH_ABI_ZERO_DIMENSION".to_string(),
+                                message: format!(
+                                    "Launch grid axis {} ('{}') admits non-positive CTA count {} <= 0",
+                                    axis_name, axis_spec.expr, probed
+                                ),
+                                witness,
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = run_zero {
+                    unknowns.push(e);
+                }
+
                 if let Some(abi_ty) = axis_spec.abi_type {
                     let run_launch: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
@@ -98,7 +237,8 @@ pub fn verify_memory_safety(
                         let min_v = 1i128.max(abi_ty.min_i128());
                         let max_v = abi_ty.max_i128();
                         let viol = format!(
-                            "(or (< {} {}) (> {} {}))",
+                            "(and (>= {} 1) (or (< {} {}) (> {} {})))",
+                            val_s,
                             val_s,
                             smt_i128(min_v),
                             val_s,
@@ -138,6 +278,41 @@ pub fn verify_memory_safety(
                     }
                 }
             }
+        }
+    } else {
+        let run_bdim_zero: Result<(), String> = (|| {
+            let mut ctx = SmtContext::new(contract)?;
+            let bdim_e = parse_contract_expr(&contract.block_dim_expr)?;
+            let val_s = ctx.lower_sym(&bdim_e)?;
+            let bdim_probe = ctx.declare_var("__launch_bdim_probe");
+            ctx.assertions.push(format!("(= {} {})", bdim_probe, val_s));
+            let viol = format!("(< {} 1)", val_s);
+            match ctx.check_sat(z3, &[viol], &["__launch_bdim_probe"])? {
+                SatOutcome::Unsat => {}
+                SatOutcome::Unknown(r) => {
+                    unknowns.push(format!(
+                        "Inconclusive launch zero-dimension check on block_dim_expr: {}",
+                        r
+                    ));
+                }
+                SatOutcome::Sat(mut witness) => {
+                    let probed = witness.remove("__launch_bdim_probe").map_or(0, |v| v);
+                    witness.insert("block_dim".to_string(), probed);
+                    findings.push(Finding {
+                        category: "abi".to_string(),
+                        rule_id: "LAUNCH_ABI_ZERO_DIMENSION".to_string(),
+                        message: format!(
+                            "Launch block_dim_expr ('{}') admits non-positive CTA count {} <= 0",
+                            contract.block_dim_expr, probed
+                        ),
+                        witness,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = run_bdim_zero {
+            unknowns.push(e);
         }
     }
 
@@ -266,6 +441,7 @@ pub fn verify_memory_safety(
     let mut seen_sram_viol: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut seen_gm_oob: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_gm_align: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut seen_gm_race: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for mop in &kernel.mem_ops {
@@ -410,6 +586,51 @@ pub fn verify_memory_safety(
                 })();
                 if let Err(e) = run_gm {
                     unknowns.push(e);
+                }
+
+                if mop.alignment_req > t_spec.elem_bytes.max(1)
+                    && !seen_gm_align.contains(&mop.buffer)
+                {
+                    let run_align: Result<(), String> = (|| {
+                        let mut ctx = SmtContext::new(contract)?;
+                        ctx.bind_exec_domain(arch, kernel, &mop.active_loops)?;
+                        let gs = ctx.lower_bool(&mop.guard)?;
+                        let plo_s = ctx.lower_sym(&mop.physical_lo)?;
+                        let (_, rem_s) = ctx.decompose_euclid(
+                            &plo_s,
+                            &format!("gm_align_{}", mop.op_id),
+                            mop.alignment_req,
+                        )?;
+                        let viol = format!("(not (= {} 0))", rem_s);
+                        let wvars = active_witness_slice(&mop.active_loops, has_nd_grid);
+                        match ctx.check_sat(z3, &[gs, viol], &wvars)? {
+                            SatOutcome::Unsat => {}
+                            SatOutcome::Unknown(r) => {
+                                unknowns.push(format!(
+                                    "Inconclusive GM vector alignment check on {}: {}",
+                                    mop.buffer, r
+                                ));
+                            }
+                            SatOutcome::Sat(witness) => {
+                                seen_gm_align.insert(mop.buffer.clone());
+                                findings.push(Finding {
+                                    category: "memory".to_string(),
+                                    rule_id: "GM_ALIGNMENT_VIOLATION".to_string(),
+                                    message: format!(
+                                        "Vectorized {} on gm:{} violates required {}B alignment",
+                                        mop.kind.as_str(),
+                                        mop.buffer,
+                                        mop.alignment_req
+                                    ),
+                                    witness,
+                                });
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = run_align {
+                        unknowns.push(e);
+                    }
                 }
 
                 let is_idempotent_const_init = matches!(
@@ -589,6 +810,268 @@ pub fn verify_memory_safety(
                     if let Err(e) = run_race {
                         unknowns.push(e);
                     }
+                }
+            }
+        }
+    }
+
+    for lop in &kernel.lifecycle_ops {
+        if lop.space == "gm" && lop.kind == LifecycleKind::TmaTensorWrite {
+            if let Some(t_spec) = contract.tensors.get(&lop.target) {
+                if t_spec.access == "read_only" {
+                    let run_tma_ro: Result<(), String> = (|| {
+                        let mut ctx = SmtContext::new(contract)?;
+                        ctx.bind_exec_domain(arch, kernel, &lop.active_loops)?;
+                        let gs = ctx.lower_bool(&lop.guard)?;
+                        let wvars = active_witness_slice(&lop.active_loops, has_nd_grid);
+                        if let SatOutcome::Sat(witness) = ctx.check_sat(z3, &[gs], &wvars)? {
+                            findings.push(Finding {
+                                category: "memory".to_string(),
+                                rule_id: "READ_ONLY_INPUT_MUTATION".to_string(),
+                                message: format!(
+                                    "TMA store mutates read_only contract tensor '{}'",
+                                    lop.target
+                                ),
+                                witness,
+                            });
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = run_tma_ro {
+                        unknowns.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    for t_name in &contract.tensor_order {
+        if let Some(t_spec) = contract.tensors.get(t_name) {
+            if t_spec.must_read == Some(true) {
+                let run_dead_in: Result<(), String> = (|| {
+                    let mut ctx = SmtContext::new(contract)?;
+                    let tot_e = parse_contract_expr(&t_spec.total_elements_expr)?;
+                    let tot_s = ctx.lower_sym(&tot_e)?;
+                    let (grid_pos_s, _) = build_grid_positive_smt(&mut ctx, contract)?;
+                    let mut fire_disj: Vec<String> = Vec::new();
+                    for mop in &kernel.mem_ops {
+                        if mop.space == "gm"
+                            && mop.buffer == *t_name
+                            && (mop.kind == MemKind::Read || mop.kind == MemKind::AtomicRmw)
+                        {
+                            fire_disj.push(build_op_can_fire_smt(
+                                &mut ctx,
+                                kernel,
+                                &mop.active_loops,
+                                &mop.guard,
+                            )?);
+                        }
+                    }
+                    for lop in &kernel.lifecycle_ops {
+                        if lop.space == "gm"
+                            && lop.target == *t_name
+                            && lop.kind == LifecycleKind::TmaTensorRead
+                        {
+                            fire_disj.push(build_op_can_fire_smt(
+                                &mut ctx,
+                                kernel,
+                                &lop.active_loops,
+                                &lop.guard,
+                            )?);
+                        }
+                    }
+                    let no_reads = if fire_disj.is_empty() {
+                        "true".to_string()
+                    } else if fire_disj.len() == 1 {
+                        format!("(not {})", fire_disj[0])
+                    } else {
+                        format!("(not (or {}))", fire_disj.join(" "))
+                    };
+                    let non_empty_in = format!("(>= {} 1)", tot_s);
+                    match ctx.check_sat(z3, &[non_empty_in, grid_pos_s, no_reads], &[])? {
+                        SatOutcome::Unsat => {}
+                        SatOutcome::Unknown(r) => {
+                            unknowns.push(format!(
+                                "Inconclusive input consumption check on {}: {}",
+                                t_name, r
+                            ));
+                        }
+                        SatOutcome::Sat(witness) => {
+                            findings.push(Finding {
+                                category: "memory".to_string(),
+                                rule_id: "DEAD_CONTRACT_INPUT".to_string(),
+                                message: format!(
+                                    "Mandatory contract input tensor '{}' is unread across all active kernel paths",
+                                    t_name
+                                ),
+                                witness,
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = run_dead_in {
+                    unknowns.push(e);
+                }
+            }
+
+            if t_spec.access == "write_only" || t_spec.updated_slice_bytes_expr.is_some() {
+                let run_cov: Result<(), String> = (|| {
+                    let mut ctx = SmtContext::new(contract)?;
+                    let req_bytes_e = match &t_spec.updated_slice_bytes_expr {
+                        Some(ue) => parse_contract_expr(ue)?,
+                        None => SymExpr::mul(
+                            parse_contract_expr(&t_spec.total_elements_expr)?,
+                            SymExpr::Const(t_spec.elem_bytes),
+                        ),
+                    };
+                    let req_bytes_s = ctx.lower_sym(&req_bytes_e)?;
+                    let (grid_pos_s, grid_total_s) = build_grid_positive_smt(&mut ctx, contract)?;
+                    let mut fire_disj: Vec<String> = Vec::new();
+                    let mut has_tma_write = false;
+                    let mut per_cta_byte_terms: Vec<SymExpr> = Vec::new();
+                    let mut capacity_exact = true;
+
+                    for mop in &kernel.mem_ops {
+                        if mop.space == "gm"
+                            && mop.buffer == *t_name
+                            && (mop.kind == MemKind::Write || mop.kind == MemKind::AtomicRmw)
+                        {
+                            fire_disj.push(build_op_can_fire_smt(
+                                &mut ctx,
+                                kernel,
+                                &mop.active_loops,
+                                &mop.guard,
+                            )?);
+                            let span_e =
+                                SymExpr::sub(mop.logical_hi.clone(), mop.logical_lo.clone());
+                            let mut term_e = SymExpr::mul(
+                                span_e,
+                                SymExpr::Const(contract.threads_per_block.max(1)),
+                            );
+                            for &lp_idx in &mop.active_loops {
+                                if let Some(lp) = kernel.loops.get(lp_idx) {
+                                    let clamped_trip = SymExpr::Ite {
+                                        cond: Box::new(kverify_ir::expr::BoolExpr::Cmp {
+                                            op: kverify_ir::expr::CmpOp::Gt,
+                                            lhs: Box::new(lp.trip_count.clone()),
+                                            rhs: Box::new(SymExpr::Const(0)),
+                                        }),
+                                        then_val: Box::new(lp.trip_count.clone()),
+                                        else_val: Box::new(SymExpr::Const(0)),
+                                    };
+                                    term_e = SymExpr::mul(term_e, clamped_trip);
+                                } else {
+                                    capacity_exact = false;
+                                }
+                            }
+                            let mut tvars = BTreeSet::new();
+                            kverify_ir::expr::collect_sym_vars(&term_e, &mut tvars);
+                            if tvars.iter().all(|v| ctx.allowed_symbols.contains(v)) {
+                                per_cta_byte_terms.push(term_e);
+                            } else {
+                                capacity_exact = false;
+                            }
+                        }
+                    }
+                    for lop in &kernel.lifecycle_ops {
+                        if lop.space == "gm"
+                            && lop.target == *t_name
+                            && lop.kind == LifecycleKind::TmaTensorWrite
+                        {
+                            has_tma_write = true;
+                            fire_disj.push(build_op_can_fire_smt(
+                                &mut ctx,
+                                kernel,
+                                &lop.active_loops,
+                                &lop.guard,
+                            )?);
+                        }
+                    }
+
+                    let no_writes = if fire_disj.is_empty() {
+                        "true".to_string()
+                    } else if fire_disj.len() == 1 {
+                        format!("(not {})", fire_disj[0])
+                    } else {
+                        format!("(not (or {}))", fire_disj.join(" "))
+                    };
+                    let req_pos = format!("(>= {} 1)", req_bytes_s);
+                    match ctx.check_sat(
+                        z3,
+                        &[req_pos.clone(), grid_pos_s.clone(), no_writes],
+                        &[],
+                    )? {
+                        SatOutcome::Unsat => {}
+                        SatOutcome::Unknown(r) => {
+                            unknowns.push(format!(
+                                "Inconclusive output write reachability check on {}: {}",
+                                t_name, r
+                            ));
+                            return Ok(());
+                        }
+                        SatOutcome::Sat(witness) => {
+                            findings.push(Finding {
+                                category: "memory".to_string(),
+                                rule_id: "OUTPUT_COVERAGE_GAP".to_string(),
+                                message: format!(
+                                    "Output tensor '{}' admits non-empty required slice with zero executed global writes",
+                                    t_name
+                                ),
+                                witness,
+                            });
+                            return Ok(());
+                        }
+                    }
+
+                    if !has_tma_write && capacity_exact && !per_cta_byte_terms.is_empty() {
+                        let mut sum_per_cta = per_cta_byte_terms[0].clone();
+                        for extra in per_cta_byte_terms.iter().skip(1) {
+                            sum_per_cta = SymExpr::add(sum_per_cta, extra.clone());
+                        }
+                        if let Ok(mut ctx_cap) = SmtContext::new(contract) {
+                            let req_s2 = ctx_cap.lower_sym(&req_bytes_e)?;
+                            let (gpos2, gtot2) = build_grid_positive_smt(&mut ctx_cap, contract)?;
+                            if let Ok(per_cta_s) = ctx_cap.lower_sym(&sum_per_cta) {
+                                let grid_e = if let Some(lg) = &contract.launch_grid {
+                                    let mut pe = parse_contract_expr(&lg.x.expr)?;
+                                    if let Some(ref ya) = lg.y {
+                                        pe = SymExpr::mul(pe, parse_contract_expr(&ya.expr)?);
+                                    }
+                                    if let Some(ref za) = lg.z {
+                                        pe = SymExpr::mul(pe, parse_contract_expr(&za.expr)?);
+                                    }
+                                    pe
+                                } else {
+                                    parse_contract_expr(&contract.block_dim_expr)?
+                                };
+                                let total_cap_e = SymExpr::mul(grid_e, sum_per_cta);
+                                let _ = (gtot2, per_cta_s);
+                                if let Ok(total_cap_s) = ctx_cap.lower_sym(&total_cap_e) {
+                                    let cap_viol = format!("(< {} {})", total_cap_s, req_s2);
+                                    let rpos2 = format!("(>= {} 1)", req_s2);
+                                    if let Ok(SatOutcome::Sat(witness)) =
+                                        ctx_cap.check_sat(z3, &[rpos2, gpos2, cap_viol], &[])
+                                    {
+                                        findings.push(Finding {
+                                            category: "memory".to_string(),
+                                            rule_id: "OUTPUT_COVERAGE_GAP".to_string(),
+                                            message: format!(
+                                                "Maximum written byte volume across all launched blocks and loop trips falls short of required slice on '{}'",
+                                                t_name
+                                            ),
+                                            witness,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = grid_total_s;
+                    Ok(())
+                })();
+                if let Err(e) = run_cov {
+                    unknowns.push(e);
                 }
             }
         }

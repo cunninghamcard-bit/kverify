@@ -10,6 +10,7 @@ pub struct SramPoolSpec {
     pub physical_bytes: i64,
     pub user_allocatable_bytes: i64,
     pub alignment_bytes: i64,
+    pub dynamic_lifecycle: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub struct HardwareSpec {
     pub reserved_crosscore_flags: BTreeSet<i64>,
     pub max_crosscore_flag_id: i64,
     pub max_repeat_times: i64,
+    pub max_cluster_ctas: i64,
     pub sram_pools: BTreeMap<String, SramPoolSpec>,
     pub semaphores: BTreeMap<String, SemaphoreSpec>,
     pub coherence_rules: Vec<CoherenceRule>,
@@ -93,6 +95,7 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
             "reserved_crosscore_flags",
             "max_crosscore_flag_id",
             "max_repeat_times",
+            "max_cluster_ctas",
             "sram",
             "semaphores",
             "coherence_rules",
@@ -135,6 +138,10 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
 
     let max_crosscore_flag_id = req_key(&root, "max_crosscore_flag_id", ctx)?.as_int()?;
     let max_repeat_times = req_key(&root, "max_repeat_times", ctx)?.as_int()?;
+    let max_cluster_ctas = req_key(&root, "max_cluster_ctas", ctx)?.as_int()?;
+    if max_cluster_ctas < 1 {
+        return Err(format!("Invalid max_cluster_ctas in {}", ctx));
+    }
 
     let sram_tbl = req_key(&root, "sram", ctx)?.as_table()?;
     let mut sram_pools = BTreeMap::new();
@@ -143,12 +150,18 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
         let pt = pool_val.as_table()?;
         check_allowed_keys(
             pt,
-            &["physical_bytes", "user_allocatable_bytes", "alignment_bytes"],
+            &[
+                "physical_bytes",
+                "user_allocatable_bytes",
+                "alignment_bytes",
+                "dynamic_lifecycle",
+            ],
             &p_ctx,
         )?;
         let physical_bytes = req_key(pt, "physical_bytes", &p_ctx)?.as_int()?;
         let user_allocatable_bytes = req_key(pt, "user_allocatable_bytes", &p_ctx)?.as_int()?;
         let alignment_bytes = req_key(pt, "alignment_bytes", &p_ctx)?.as_int()?;
+        let dynamic_lifecycle = req_key(pt, "dynamic_lifecycle", &p_ctx)?.as_bool()?;
         if user_allocatable_bytes > physical_bytes || alignment_bytes < 1 {
             return Err(format!("Invalid SRAM pool specification in {}", p_ctx));
         }
@@ -159,6 +172,7 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
                 physical_bytes,
                 user_allocatable_bytes,
                 alignment_bytes,
+                dynamic_lifecycle,
             },
         );
     }
@@ -219,6 +233,7 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
         reserved_crosscore_flags,
         max_crosscore_flag_id,
         max_repeat_times,
+        max_cluster_ctas,
         sram_pools,
         semaphores,
         coherence_rules,

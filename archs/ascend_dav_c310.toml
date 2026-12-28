@@ -11,31 +11,37 @@ units = ["PIPE_S", "PIPE_V", "PIPE_M", "PIPE_MTE1", "PIPE_MTE2", "PIPE_MTE3", "P
 reserved_crosscore_flags = [11, 12, 13]
 max_crosscore_flag_id = 10
 max_repeat_times = 255
+max_cluster_ctas = 1
 
 [sram.ub]
 physical_bytes = 262144
 user_allocatable_bytes = 245760
 alignment_bytes = 32
+dynamic_lifecycle = false
 
 [sram.l1]
 physical_bytes = 524288
 user_allocatable_bytes = 524288
 alignment_bytes = 32
+dynamic_lifecycle = false
 
 [sram.l0a]
 physical_bytes = 65536
 user_allocatable_bytes = 65536
 alignment_bytes = 512
+dynamic_lifecycle = false
 
 [sram.l0b]
 physical_bytes = 65536
 user_allocatable_bytes = 65536
 alignment_bytes = 512
+dynamic_lifecycle = false
 
 [sram.l0c]
 physical_bytes = 262144
 user_allocatable_bytes = 262144
 alignment_bytes = 512
+dynamic_lifecycle = false
 
 [semaphores.hard_event]
 max_capacity = 1

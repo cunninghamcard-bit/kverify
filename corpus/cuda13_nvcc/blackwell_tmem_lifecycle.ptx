@@ -1,0 +1,29 @@
+.version 8.8
+.target sm_100a
+.address_size 64
+
+.extern .shared .align 128 .b8 smem_buf[];
+
+.visible .entry blackwell_tmem_unwaited_kernel(
+    .param .u64 blackwell_tmem_unwaited_kernel_param_0,
+    .param .u32 blackwell_tmem_unwaited_kernel_param_1
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<8>;
+
+    ld.param.u64 %rd1, [blackwell_tmem_unwaited_kernel_param_0];
+    ld.param.u32 %r1, [blackwell_tmem_unwaited_kernel_param_1];
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, smem_buf;
+    mbarrier.init.shared::cta.b64 [%r3], 32;
+    barrier.cluster.arrive.relaxed.aligned;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r3+64], 32;
+    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r4}, [%r2];
+    tcgen05.dealloc.cta_group::1.sync.aligned.b32 0, 32;
+    mul.wide.u32 %rd2, %r2, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r4;
+    ret;
+}

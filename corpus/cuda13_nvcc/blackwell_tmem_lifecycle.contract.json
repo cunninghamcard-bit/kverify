@@ -1,0 +1,36 @@
+{
+  "kernel_name": "blackwell_tmem_unwaited_kernel",
+  "threads_per_block": 32,
+  "block_dim_expr": "N / 32",
+  "launch_grid": {
+    "x": "N / 32",
+    "y": null,
+    "z": null,
+    "ntid_x": 32,
+    "ntid_y": 1,
+    "ntid_z": 1,
+    "cluster_ctas": 2
+  },
+  "dims": {
+    "N": {
+      "min": 0,
+      "max": 1024,
+      "divisible_by": 32
+    }
+  },
+  "scalar_bindings": {
+    "param_1": "N"
+  },
+  "tensors": {
+    "param_0": {
+      "access": "write_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "N",
+      "logical_slice_bytes_per_block_expr": null,
+      "updated_slice_bytes_expr": null,
+      "must_read": null,
+      "index_domain": null,
+      "value_domain": null
+    }
+  }
+}
