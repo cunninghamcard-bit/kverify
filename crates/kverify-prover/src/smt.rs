@@ -757,6 +757,12 @@ impl<'a> SmtContext<'a> {
                         let rest = self.lower_sym(&SymExpr::Mul(il.clone(), r.clone()))?;
                         return Ok(format!("(* {} {})", smt_int(c), rest));
                     }
+                    if il != ir && ir == r {
+                        return self.lower_sym(&SymExpr::Mul(
+                            il.clone(),
+                            Box::new(SymExpr::Mul(ir.clone(), r.clone())),
+                        ));
+                    }
                 }
                 if let SymExpr::Mul(ref il, ref ir) = **r {
                     if let SymExpr::Const(c) = **ir {
@@ -987,7 +993,7 @@ impl<'a> SmtContext<'a> {
         }
 
         let saved_transcript_len = z3.transcript.len();
-        let lia_script = self.build_script_body(Some("QF_LIA"), 2500, extra_assertions, false);
+        let lia_script = self.build_script_body(Some("QF_LIA"), 6000, extra_assertions, false);
         let lia_out = z3.execute_script(&lia_script)?;
         let status = match lia_out.first() {
             Some(st) => st.as_str(),

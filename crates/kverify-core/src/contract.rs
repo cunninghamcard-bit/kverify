@@ -81,6 +81,31 @@ impl AbiIntType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatValueDomain {
+    Finite,
+    NonNegativeFinite,
+    PositiveFinite,
+    LogProb,
+    MaskedLogit,
+}
+
+impl FloatValueDomain {
+    pub fn parse(spec: &str, ctx: &str) -> Result<Self, String> {
+        match spec {
+            "finite" => Ok(FloatValueDomain::Finite),
+            "nonneg_finite" => Ok(FloatValueDomain::NonNegativeFinite),
+            "positive_finite" => Ok(FloatValueDomain::PositiveFinite),
+            "log_prob" => Ok(FloatValueDomain::LogProb),
+            "masked_logit" => Ok(FloatValueDomain::MaskedLogit),
+            _ => Err(format!(
+                "Invalid float value_domain '{}' in {} (expected finite, nonneg_finite, positive_finite, log_prob, or masked_logit)",
+                spec, ctx
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchAxisSpec {
     pub expr: String,
@@ -102,6 +127,7 @@ pub struct ScalarBinding {
     pub name: String,
     pub expr: String,
     pub abi_type: Option<AbiIntType>,
+    pub value_domain: Option<FloatValueDomain>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +152,7 @@ pub struct TensorBinding {
     pub total_elements_expr: String,
     pub logical_slice_bytes_per_block_expr: Option<String>,
     pub index_domain: Option<IndexValueDomain>,
+    pub value_domain: Option<FloatValueDomain>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,10 +394,11 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                             name: s_name.clone(),
                             expr: s.clone(),
                             abi_type: None,
+                            value_domain: None,
                         }
                     }
                     JsonVal::Obj(s_obj) => {
-                        obj_check_keys(s_obj, &["expr", "abi_type"], &s_ctx)?;
+                        obj_check_keys(s_obj, &["expr", "abi_type", "value_domain"], &s_ctx)?;
                         let expr = obj_req(s_obj, "expr", &s_ctx)?.as_str()?.to_string();
                         if expr.trim().is_empty() {
                             return Err(format!("Empty scalar binding expression in {}", s_ctx));
@@ -382,10 +410,18 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                                 &format!("{}.abi_type", s_ctx),
                             )?),
                         };
+                        let value_domain = match obj_get(s_obj, "value_domain") {
+                            None | Some(JsonVal::Null) => None,
+                            Some(v) => Some(FloatValueDomain::parse(
+                                v.as_str()?,
+                                &format!("{}.value_domain", s_ctx),
+                            )?),
+                        };
                         ScalarBinding {
                             name: s_name.clone(),
                             expr,
                             abi_type,
+                            value_domain,
                         }
                     }
                     _ => {
@@ -415,6 +451,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 "total_elements_expr",
                 "logical_slice_bytes_per_block_expr",
                 "index_domain",
+                "value_domain",
             ],
             &t_ctx,
         )?;
@@ -451,6 +488,14 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
             }
         };
 
+        let value_domain = match obj_get(t_obj, "value_domain") {
+            None | Some(JsonVal::Null) => None,
+            Some(vd) => Some(FloatValueDomain::parse(
+                vd.as_str()?,
+                &format!("{}.value_domain", t_ctx),
+            )?),
+        };
+
         tensor_order.push(t_name.clone());
         tensors.insert(
             t_name.clone(),
@@ -461,6 +506,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 total_elements_expr,
                 logical_slice_bytes_per_block_expr,
                 index_domain,
+                value_domain,
             },
         );
     }

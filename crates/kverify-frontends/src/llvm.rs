@@ -731,9 +731,75 @@ pub fn parse_llvm_to_cfg(
                             uses.push(tk.to_string());
                         }
                     }
+                    let mnem_l = rhs.split_whitespace().next().map_or("fp", |v| v);
+                    if matches!(mnem_l, "fadd" | "fsub" | "fmul" | "fdiv") {
+                        let c_parts = split_top_commas(rhs);
+                        if c_parts.len() >= 2 {
+                            let a_tok = c_parts[0].split_whitespace().last().map_or("0.0", |v| v);
+                            let b_tok = c_parts[1].trim();
+                            let av = if a_tok.starts_with('%') {
+                                ValueExpr::Var(a_tok.to_string())
+                            } else {
+                                ValueExpr::Const(a_tok.to_string())
+                            };
+                            let bv = if b_tok.starts_with('%') {
+                                ValueExpr::Var(b_tok.to_string())
+                            } else {
+                                ValueExpr::Const(b_tok.to_string())
+                            };
+                            let op_tag = match mnem_l {
+                                "fadd" => "add",
+                                "fsub" => "sub",
+                                "fmul" => "mul",
+                                _ => "div",
+                            };
+                            bb_insts.push(CfgInst::AssignVal {
+                                dst: lhs,
+                                val: ValueExpr::Binary {
+                                    op: op_tag.to_string(),
+                                    lhs: Box::new(av),
+                                    rhs: Box::new(bv),
+                                    commutative: op_tag == "add" || op_tag == "mul",
+                                },
+                                uses,
+                            });
+                            continue;
+                        }
+                    } else if mnem_l == "fneg" {
+                        let a_tok = rhs.split_whitespace().last().map_or("0.0", |v| v);
+                        let av = if a_tok.starts_with('%') {
+                            ValueExpr::Var(a_tok.to_string())
+                        } else {
+                            ValueExpr::Const(a_tok.to_string())
+                        };
+                        bb_insts.push(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::Unary {
+                                op: "neg".to_string(),
+                                arg: Box::new(av),
+                            },
+                            uses,
+                        });
+                        continue;
+                    } else if mnem_l == "sitofp" || mnem_l == "uitofp" {
+                        if let Some(to_pos) = rhs.find(" to ") {
+                            let src_tok = rhs[..to_pos].split_whitespace().last().map_or("0", |v| v);
+                            let se = if let Ok(iv) = src_tok.parse::<i64>() {
+                                SymExpr::Const(iv)
+                            } else {
+                                SymExpr::Var(src_tok.to_string())
+                            };
+                            bb_insts.push(CfgInst::AssignVal {
+                                dst: lhs,
+                                val: ValueExpr::FromInt(se),
+                                uses,
+                            });
+                            continue;
+                        }
+                    }
                     bb_insts.push(CfgInst::OpaqueCompute {
                         dst: Some(lhs),
-                        mnemonic: rhs.split_whitespace().next().map_or("fp", |v| v).to_string(),
+                        mnemonic: mnem_l.to_string(),
                         uses,
                     });
                     continue;
@@ -1218,20 +1284,84 @@ pub fn parse_llvm_to_cfg(
                             || fn_name.starts_with("llvm.fma.")
                             || fn_name.starts_with("llvm.fabs.")
                             || fn_name.starts_with("llvm.exp2.")
+                            || fn_name.starts_with("llvm.exp.")
+                            || fn_name.starts_with("llvm.log.")
+                            || fn_name.starts_with("llvm.log2.")
+                            || fn_name.starts_with("llvm.sqrt.")
                             || fn_name.starts_with("llvm.maxnum.")
                             || fn_name.starts_with("llvm.minnum.")
                         {
                             let args = parse_call_args(&raw_args);
-                            let uses: Vec<String> = args
-                                .into_iter()
-                                .map(|(_, v)| v)
+                            let vals: Vec<String> = args.into_iter().map(|(_, v)| v).collect();
+                            let uses: Vec<String> = vals
+                                .iter()
                                 .filter(|v| v.starts_with('%'))
+                                .cloned()
                                 .collect();
-                            bb_insts.push(CfgInst::OpaqueCompute {
-                                dst: Some(lhs),
-                                mnemonic: fn_name,
-                                uses,
-                            });
+                            let mk_v = |s: &str| -> ValueExpr {
+                                if s.starts_with('%') {
+                                    ValueExpr::Var(s.to_string())
+                                } else {
+                                    ValueExpr::Const(s.to_string())
+                                }
+                            };
+                            if (fn_name.starts_with("llvm.fmuladd.") || fn_name.starts_with("llvm.fma."))
+                                && vals.len() >= 3
+                            {
+                                bb_insts.push(CfgInst::AssignVal {
+                                    dst: lhs,
+                                    val: ValueExpr::Binary {
+                                        op: "add".to_string(),
+                                        lhs: Box::new(ValueExpr::Binary {
+                                            op: "mul".to_string(),
+                                            lhs: Box::new(mk_v(&vals[0])),
+                                            rhs: Box::new(mk_v(&vals[1])),
+                                            commutative: true,
+                                        }),
+                                        rhs: Box::new(mk_v(&vals[2])),
+                                        commutative: true,
+                                    },
+                                    uses,
+                                });
+                            } else if (fn_name.starts_with("llvm.maxnum.") || fn_name.starts_with("llvm.minnum."))
+                                && vals.len() >= 2
+                            {
+                                let tag = if fn_name.starts_with("llvm.maxnum.") { "max" } else { "min" };
+                                bb_insts.push(CfgInst::AssignVal {
+                                    dst: lhs,
+                                    val: ValueExpr::Binary {
+                                        op: tag.to_string(),
+                                        lhs: Box::new(mk_v(&vals[0])),
+                                        rhs: Box::new(mk_v(&vals[1])),
+                                        commutative: true,
+                                    },
+                                    uses,
+                                });
+                            } else if !vals.is_empty() {
+                                let u_tag = if fn_name.starts_with("llvm.fabs.") {
+                                    "abs"
+                                } else if fn_name.starts_with("llvm.exp") {
+                                    "exp"
+                                } else if fn_name.starts_with("llvm.log") {
+                                    "ln"
+                                } else {
+                                    "sqrt"
+                                };
+                                bb_insts.push(CfgInst::AssignVal {
+                                    dst: lhs,
+                                    val: ValueExpr::Unary {
+                                        op: u_tag.to_string(),
+                                        arg: Box::new(mk_v(&vals[0])),
+                                    },
+                                    uses,
+                                });
+                            } else {
+                                bb_insts.push(CfgInst::OpaqueCompute {
+                                    dst: Some(lhs),
+                                    mnemonic: fn_name,
+                                    uses,
+                                });
+                            }
                             continue;
                         }
                     }

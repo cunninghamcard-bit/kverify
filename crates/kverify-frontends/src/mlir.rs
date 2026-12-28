@@ -204,6 +204,8 @@ struct MlirCfgBuilder<'a> {
     structured_loops: Vec<StructuredLoopHint>,
     active_loop_stack: Vec<(BlockId, String)>,
     const_env: BTreeMap<String, i64>,
+    fp_const_env: BTreeMap<String, String>,
+    fp_pred_guards: BTreeMap<String, String>,
     narrow_int_env: BTreeMap<String, (SymExpr, u32, String)>,
     ub_origin: BTreeMap<String, String>,
     mem_env: BTreeMap<String, MemRefDesc>,
@@ -232,6 +234,8 @@ impl<'a> MlirCfgBuilder<'a> {
             structured_loops: Vec::new(),
             active_loop_stack: Vec::new(),
             const_env: BTreeMap::new(),
+            fp_const_env: BTreeMap::new(),
+            fp_pred_guards: BTreeMap::new(),
             narrow_int_env: BTreeMap::new(),
             ub_origin: BTreeMap::new(),
             mem_env: BTreeMap::new(),
@@ -436,11 +440,24 @@ impl<'a> MlirCfgBuilder<'a> {
                         );
                     }
                 }
-                self.emit(CfgInst::AssignSym {
-                    dst: ssa.clone(),
-                    expr: bound_expr,
-                    uses: Vec::new(),
-                });
+                let ty_base = ty.split(|c: char| c.is_ascii_whitespace() || c == '{').next().map_or("", |v| v);
+                if matches!(ty_base, "f16" | "bf16" | "f32" | "f64") {
+                    let p_key = match &bound_expr {
+                        SymExpr::Var(vn) => vn.clone(),
+                        _ => arg_clean.to_string(),
+                    };
+                    self.emit(CfgInst::AssignVal {
+                        dst: ssa.clone(),
+                        val: ValueExpr::Const(format!("fp_param:{}", p_key)),
+                        uses: Vec::new(),
+                    });
+                } else {
+                    self.emit(CfgInst::AssignSym {
+                        dst: ssa.clone(),
+                        expr: bound_expr,
+                        uses: Vec::new(),
+                    });
+                }
             }
         }
     }
@@ -789,6 +806,10 @@ impl<'a> MlirCfgBuilder<'a> {
                     tensor: mv.buffer,
                     byte_offset: mv.byte_offset,
                 });
+            } else if let Some(&cv) = self.const_env.get(ir) {
+                in_vals.push(ValueExpr::FromInt(SymExpr::Const(cv)));
+            } else if ir.starts_with('%') {
+                in_vals.push(ValueExpr::Var(ir.clone()));
             }
         }
 
@@ -807,8 +828,26 @@ impl<'a> MlirCfgBuilder<'a> {
                 None => 1,
             };
             let short_tag = op_name.split('.').last().map_or("vop", |v| v).to_string();
-            let v_out = if in_vals.len() >= 2 {
-                let comm = short_tag == "vadd" || short_tag == "vmul";
+            let v_out = if short_tag == "varange" {
+                Some(ValueExpr::Unary {
+                    op: "varange".to_string(),
+                    arg: Box::new(ValueExpr::Const("0".to_string())),
+                })
+            } else if short_tag == "vsel" && in_vals.len() >= 3 {
+                let cond_key = match &in_vals[0] {
+                    ValueExpr::Input { tensor, byte_offset } => {
+                        format!("sram_bool:{}@{:?}", tensor, byte_offset)
+                    }
+                    ValueExpr::Var(vn) => vn.clone(),
+                    other => format!("{:?}", other),
+                };
+                Some(ValueExpr::Select {
+                    cond: cond_key,
+                    then_val: Box::new(in_vals[1].clone()),
+                    else_val: Box::new(in_vals[2].clone()),
+                })
+            } else if in_vals.len() >= 2 {
+                let comm = short_tag == "vadd" || short_tag == "vmul" || short_tag == "vmax" || short_tag == "vmin";
                 Some(ValueExpr::Binary {
                     op: short_tag,
                     lhs: Box::new(in_vals[0].clone()),
@@ -816,11 +855,9 @@ impl<'a> MlirCfgBuilder<'a> {
                     commutative: comm,
                 })
             } else if in_vals.len() == 1 {
-                Some(ValueExpr::Binary {
+                Some(ValueExpr::Unary {
                     op: short_tag,
-                    lhs: Box::new(in_vals[0].clone()),
-                    rhs: Box::new(in_vals[0].clone()),
-                    commutative: false,
+                    arg: Box::new(in_vals[0].clone()),
                 })
             } else {
                 None
@@ -1718,6 +1755,7 @@ enum ScopeFrame {
         parent_hdr: Option<BlockId>,
         iter_arg_phis: Vec<String>,
         yield_regs: Vec<String>,
+        result_base: Option<String>,
     },
     IfThen {
         pred_bb: BlockId,
@@ -2375,6 +2413,7 @@ pub fn parse_mlir_to_cfg(
                         parent_hdr,
                         iter_arg_phis,
                         yield_regs,
+                        result_base,
                     } => {
                         let latch_bb = b.cur_bb;
                         for (p_idx, phi_dst) in iter_arg_phis.iter().enumerate() {
@@ -2405,6 +2444,29 @@ pub fn parse_mlir_to_cfg(
                             parent_header: parent_hdr,
                         });
                         b.cur_bb = exit_bb;
+                        if let Some(rb) = result_base {
+                            if iter_arg_phis.len() == 1 {
+                                let p0 = iter_arg_phis[0].clone();
+                                b.emit(CfgInst::AssignVal {
+                                    dst: rb.clone(),
+                                    val: ValueExpr::Var(p0.clone()),
+                                    uses: vec![p0.clone()],
+                                });
+                                b.emit(CfgInst::AssignVal {
+                                    dst: format!("{}#0", rb),
+                                    val: ValueExpr::Var(p0.clone()),
+                                    uses: vec![p0],
+                                });
+                            } else {
+                                for (r_idx, p_dst) in iter_arg_phis.iter().enumerate() {
+                                    b.emit(CfgInst::AssignVal {
+                                        dst: format!("{}#{}", rb, r_idx),
+                                        val: ValueExpr::Var(p_dst.clone()),
+                                        uses: vec![p_dst.clone()],
+                                    });
+                                }
+                            }
+                        }
                     }
                     ScopeFrame::IfThen { merge_bb, .. } | ScopeFrame::IfElse { merge_bb } => {
                         let end_bb = b.cur_bb;
@@ -2419,6 +2481,18 @@ pub fn parse_mlir_to_cfg(
         }
 
         if let Some(for_pos) = ln.find("scf.for ") {
+            let prefix_res = ln[..for_pos].trim();
+            let result_base = if let Some(eq_l) = prefix_res.find('=') {
+                let raw_lhs = prefix_res[..eq_l].trim();
+                let base_name = raw_lhs.split(':').next().map_or("", |v| v.trim());
+                if base_name.starts_with('%') {
+                    Some(base_name.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let after_for = ln[for_pos + 8..].trim_end_matches('{').trim();
             if let (Some(eq_p), Some(to_p), Some(st_p)) = (
                 after_for.find('='),
@@ -2565,6 +2639,7 @@ pub fn parse_mlir_to_cfg(
                     parent_hdr,
                     iter_arg_phis: resolved_iter_phis,
                     yield_regs: Vec::new(),
+                    result_base,
                 });
                 continue;
             }
@@ -2618,9 +2693,10 @@ pub fn parse_mlir_to_cfg(
                             uses: Vec::new(),
                         });
                     } else {
-                        b.emit(CfgInst::OpaqueCompute {
-                            dst: Some(lhs),
-                            mnemonic: "arith.constant.fp".to_string(),
+                        b.fp_const_env.insert(lhs.clone(), val_tok.to_string());
+                        b.emit(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::Const(val_tok.to_string()),
                             uses: Vec::new(),
                         });
                     }
@@ -2802,6 +2878,7 @@ pub fn parse_mlir_to_cfg(
                     || rhs.starts_with("arith.minimumf ")
                     || rhs.starts_with("arith.maxnumf ")
                     || rhs.starts_with("arith.minnumf ")
+                    || rhs.starts_with("arith.negf ")
                     || rhs.starts_with("arith.sitofp ")
                     || rhs.starts_with("arith.uitofp ")
                     || rhs.starts_with("arith.fptosi ")
@@ -2816,11 +2893,99 @@ pub fn parse_mlir_to_cfg(
                             uses.push(tk.to_string());
                         }
                     }
-                    b.emit(CfgInst::OpaqueCompute {
-                        dst: Some(lhs),
-                        mnemonic: rhs.split_whitespace().next().map_or("fp", |v| v).to_string(),
-                        uses,
-                    });
+                    let mnem_f = rhs.split_whitespace().next().map_or("fp", |v| v);
+                    let (left_no_ty, ty_tail) = match rhs.find(':') {
+                        Some(c) => (rhs[..c].trim(), rhs[c + 1..].trim()),
+                        None => (rhs, ""),
+                    };
+                    let args_str = left_no_ty
+                        .strip_prefix(mnem_f)
+                        .map_or("", |v| v.trim());
+                    let f_args = split_top_level_commas(args_str);
+                    if (mnem_f == "arith.sitofp" || mnem_f == "arith.uitofp") && !f_args.is_empty() {
+                        let mut i_uses = Vec::new();
+                        let se = b.sym_tok(f_args[0].trim(), &mut i_uses);
+                        b.emit(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::FromInt(se),
+                            uses,
+                        });
+                    } else if matches!(
+                        mnem_f,
+                        "arith.addf"
+                            | "arith.subf"
+                            | "arith.mulf"
+                            | "arith.divf"
+                            | "arith.maximumf"
+                            | "arith.maxnumf"
+                            | "arith.minimumf"
+                            | "arith.minnumf"
+                    ) && f_args.len() >= 2
+                    {
+                        let op_tag = match mnem_f {
+                            "arith.addf" => "add",
+                            "arith.subf" => "sub",
+                            "arith.mulf" => "mul",
+                            "arith.divf" => "div",
+                            "arith.maximumf" | "arith.maxnumf" => "max",
+                            _ => "min",
+                        };
+                        let comm = matches!(op_tag, "add" | "mul" | "max" | "min");
+                        b.emit(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::Binary {
+                                op: op_tag.to_string(),
+                                lhs: Box::new(ValueExpr::Var(f_args[0].trim().to_string())),
+                                rhs: Box::new(ValueExpr::Var(f_args[1].trim().to_string())),
+                                commutative: comm,
+                            },
+                            uses,
+                        });
+                    } else if matches!(
+                        mnem_f,
+                        "arith.negf"
+                            | "arith.extf"
+                            | "arith.truncf"
+                            | "math.exp"
+                            | "math.exp2"
+                            | "math.log"
+                            | "math.log2"
+                            | "math.sqrt"
+                            | "math.rsqrt"
+                            | "math.absf"
+                    ) && !f_args.is_empty()
+                    {
+                        let u_tag = match mnem_f {
+                            "arith.negf" => "neg",
+                            "arith.extf" => "copy",
+                            "arith.truncf" => {
+                                if ty_tail.contains("f8E4M3") {
+                                    "trunc_fp8_e4m3"
+                                } else {
+                                    "copy"
+                                }
+                            }
+                            "math.exp" | "math.exp2" => "exp",
+                            "math.log" | "math.log2" => "ln",
+                            "math.sqrt" => "sqrt",
+                            "math.rsqrt" => "rsqrt",
+                            _ => "abs",
+                        };
+                        b.emit(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::Unary {
+                                op: u_tag.to_string(),
+                                arg: Box::new(ValueExpr::Var(f_args[0].trim().to_string())),
+                            },
+                            uses,
+                        });
+                    } else {
+                        b.emit(CfgInst::OpaqueCompute {
+                            dst: Some(lhs),
+                            mnemonic: mnem_f.to_string(),
+                            uses,
+                        });
+                    }
                     continue;
                 }
 
@@ -3007,10 +3172,51 @@ pub fn parse_mlir_to_cfg(
                     continue;
                 }
 
+                if let Some(after_cmpf) = rhs.strip_prefix("arith.cmpf ") {
+                    let left_no_ty = match after_cmpf.find(':') {
+                        Some(c) => after_cmpf[..c].trim(),
+                        None => after_cmpf,
+                    };
+                    let parts = split_top_level_commas(left_no_ty);
+                    let mut uses = Vec::new();
+                    for p in &parts {
+                        let pt = p.trim();
+                        if pt.starts_with('%') {
+                            uses.push(pt.to_string());
+                        }
+                    }
+                    if parts.len() >= 3 {
+                        let pred_tok = parts[0].trim();
+                        let a_tok = parts[1].trim();
+                        let b_tok = parts[2].trim();
+                        if let Some(b_lit) = b.fp_const_env.get(b_tok) {
+                            if b_lit.eq_ignore_ascii_case("0xff800000") || b_lit == "-inf" {
+                                if pred_tok == "oeq" || pred_tok == "ueq" {
+                                    b.fp_pred_guards.insert(lhs.clone(), format!("eq_neginf:{}", a_tok));
+                                } else if pred_tok == "one" || pred_tok == "une" {
+                                    b.fp_pred_guards.insert(lhs.clone(), format!("ne_neginf:{}", a_tok));
+                                }
+                            } else if b_lit.starts_with("0.0") || b_lit == "0x00000000" {
+                                if pred_tok == "oeq" || pred_tok == "ueq" {
+                                    b.fp_pred_guards.insert(lhs.clone(), format!("eq_zero:{}", a_tok));
+                                } else if pred_tok == "one" || pred_tok == "une" {
+                                    b.fp_pred_guards.insert(lhs.clone(), format!("ne_zero:{}", a_tok));
+                                }
+                            }
+                        }
+                    }
+                    b.emit(CfgInst::AssignBool {
+                        dst: lhs,
+                        expr: BoolExpr::UnknownPred(ln.clone()),
+                        uses,
+                    });
+                    continue;
+                }
+
                 if let Some(after_sel) = rhs.strip_prefix("arith.select ") {
-                    let left_no_ty = match after_sel.find(':') {
-                        Some(c) => after_sel[..c].trim(),
-                        None => after_sel,
+                    let (left_no_ty, ty_tail) = match after_sel.find(':') {
+                        Some(c) => (after_sel[..c].trim(), after_sel[c + 1..].trim()),
+                        None => (after_sel, ""),
                     };
                     let parts = split_top_level_commas(left_no_ty);
                     if parts.len() >= 3 {
@@ -3019,17 +3225,45 @@ pub fn parse_mlir_to_cfg(
                         if c_tok.starts_with('%') {
                             uses.push(c_tok.to_string());
                         }
-                        let te = b.sym_tok(&parts[1], &mut uses);
-                        let fe = b.sym_tok(&parts[2], &mut uses);
-                        b.emit(CfgInst::AssignSym {
-                            dst: lhs,
-                            expr: SymExpr::Ite {
-                                cond: Box::new(BoolExpr::Var(c_tok.to_string())),
-                                then_val: Box::new(te),
-                                else_val: Box::new(fe),
-                            },
-                            uses,
-                        });
+                        let is_fp_sel = ty_tail.ends_with("f16")
+                            || ty_tail.ends_with("bf16")
+                            || ty_tail.ends_with("f32")
+                            || ty_tail.ends_with("f64");
+                        if is_fp_sel {
+                            let t_tok = parts[1].trim();
+                            let f_tok = parts[2].trim();
+                            if t_tok.starts_with('%') && !uses.contains(&t_tok.to_string()) {
+                                uses.push(t_tok.to_string());
+                            }
+                            if f_tok.starts_with('%') && !uses.contains(&f_tok.to_string()) {
+                                uses.push(f_tok.to_string());
+                            }
+                            let cond_tag = match b.fp_pred_guards.get(c_tok) {
+                                Some(tag) => tag.clone(),
+                                None => c_tok.to_string(),
+                            };
+                            b.emit(CfgInst::AssignVal {
+                                dst: lhs,
+                                val: ValueExpr::Select {
+                                    cond: cond_tag,
+                                    then_val: Box::new(ValueExpr::Var(t_tok.to_string())),
+                                    else_val: Box::new(ValueExpr::Var(f_tok.to_string())),
+                                },
+                                uses,
+                            });
+                        } else {
+                            let te = b.sym_tok(&parts[1], &mut uses);
+                            let fe = b.sym_tok(&parts[2], &mut uses);
+                            b.emit(CfgInst::AssignSym {
+                                dst: lhs,
+                                expr: SymExpr::Ite {
+                                    cond: Box::new(BoolExpr::Var(c_tok.to_string())),
+                                    then_val: Box::new(te),
+                                    else_val: Box::new(fe),
+                                },
+                                uses,
+                            });
+                        }
                     }
                     continue;
                 }
@@ -3372,6 +3606,7 @@ pub fn parse_mlir_to_cfg(
                                 uses: uses.clone(),
                                 val_uses: Vec::new(),
                             });
+                            let m_buf = mv.buffer.clone();
                             let dom_tensor = if contract
                                 .tensors
                                 .get(&mv.buffer)
@@ -3402,6 +3637,15 @@ pub fn parse_mlir_to_cfg(
                                     },
                                     uses,
                                 });
+                            } else {
+                                b.emit(CfgInst::AssignVal {
+                                    dst: lhs,
+                                    val: ValueExpr::Input {
+                                        tensor: m_buf,
+                                        byte_offset: boff,
+                                    },
+                                    uses,
+                                });
                             }
                         }
                     }
@@ -3412,6 +3656,7 @@ pub fn parse_mlir_to_cfg(
 
         if let Some(after_ms) = ln.strip_prefix("memref.store ") {
             if let Some(comma) = after_ms.find(',') {
+                let val_part = after_ms[..comma].trim();
                 let target_part = after_ms[comma + 1..].trim();
                 if let (Some(ob), Some(cb)) = (target_part.find('['), target_part.find(']')) {
                     let base_s = target_part[..ob].trim();
@@ -3436,6 +3681,14 @@ pub fn parse_mlir_to_cfg(
                                 uses.push(v);
                             }
                         }
+                        let (v_expr_opt, val_uses_vec) = if val_part.starts_with('%') {
+                            (
+                                Some(ValueExpr::Var(val_part.to_string())),
+                                vec![val_part.to_string()],
+                            )
+                        } else {
+                            (None, Vec::new())
+                        };
                         b.units_used.insert("PIPE_S".to_string());
                         b.op_counter += 1;
                         let op_id = b.op_counter;
@@ -3454,9 +3707,9 @@ pub fn parse_mlir_to_cfg(
                             inst_guard: BoolExpr::Lit(true),
                             dcci_covered: dcci,
                             proxy_fenced: false,
-                            value_expr: None,
+                            value_expr: v_expr_opt,
                             uses,
-                            val_uses: Vec::new(),
+                            val_uses: val_uses_vec,
                         });
                     }
                 }
@@ -3616,7 +3869,15 @@ pub fn parse_mlir_to_cfg(
             || ln.starts_with("hivm.hir.mmad")
             || ln.starts_with("hivm.hir.matmul")
         {
-            let op_name = ln.split_whitespace().next().map_or("hivm.hir.vop", |v| v);
+            let op_name = if ln.starts_with("hivm.hir.vreduce") && ln.contains("<max>") {
+                "hivm.hir.vreduce_max"
+            } else if ln.starts_with("hivm.hir.vreduce") && ln.contains("<sum>") {
+                "hivm.hir.vreduce_sum"
+            } else if ln.starts_with("hivm.hir.vcmp") {
+                "hivm.hir.vcmp"
+            } else {
+                ln.split_whitespace().next().map_or("hivm.hir.vop", |v| v)
+            };
             if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
                 b.emit_hivm_compute(op_name, &in_regs, &out_reg);
             }

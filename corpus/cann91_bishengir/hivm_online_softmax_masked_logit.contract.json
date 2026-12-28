@@ -1,0 +1,43 @@
+{
+  "kernel_name": "_softmax_multi_block_forward_kernel",
+  "block_dim_expr": "40",
+  "threads_per_block": 1,
+  "dims": {
+    "M": {
+      "min": 41,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "arg4": "512",
+    "arg6": "512",
+    "arg7": "M",
+    "arg8": "40",
+    "arg9": "1",
+    "arg10": "1"
+  },
+  "tensors": {
+    "Y": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 512",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 512",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": "masked_logit"
+    }
+  },
+  "launch_grid": {
+    "x": {
+      "expr": "40",
+      "abi_type": "u16"
+    }
+  }
+}

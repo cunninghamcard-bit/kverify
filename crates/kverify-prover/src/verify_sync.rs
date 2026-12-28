@@ -436,33 +436,49 @@ pub fn verify_synchronization(
         Some(lp) => lp.stage_modulus.max(1),
         None => 1,
     };
-    let max_off = (2 * stage_mod).max(2);
-    let mut active_units: BTreeSet<String> = arch.units.iter().cloned().collect();
+    let mut active_units: Vec<String> = arch.units.clone();
     for u in &kernel.units_used {
-        active_units.insert(u.clone());
-    }
-
-    let mut reach: BTreeSet<(String, String, i64)> = BTreeSet::new();
-    for u in &active_units {
-        reach.insert((u.clone(), u.clone(), 0));
-        reach.insert((u.clone(), u.clone(), 1));
-    }
-    for (su, du, lag) in &matched_unit_edges {
-        if *lag <= max_off {
-            reach.insert((su.clone(), du.clone(), *lag));
+        if !active_units.contains(u) {
+            active_units.push(u.clone());
         }
     }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let snapshot: Vec<(String, String, i64)> = reach.iter().cloned().collect();
-        for (u1, u2, d1) in &snapshot {
-            for (u3, u4, d2) in &snapshot {
-                if u2 == u3 && d1 + d2 <= max_off {
-                    let triple = (u1.clone(), u4.clone(), d1 + d2);
-                    if reach.insert(triple) {
-                        changed = true;
+    for (su, du, _) in &matched_unit_edges {
+        if !active_units.contains(su) {
+            active_units.push(su.clone());
+        }
+        if !active_units.contains(du) {
+            active_units.push(du.clone());
+        }
+    }
+    let mut unit_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, u) in active_units.iter().enumerate() {
+        unit_idx.insert(u.clone(), idx);
+    }
+    let n_units = active_units.len();
+    let mut min_lag: Vec<Vec<Option<i64>>> = vec![vec![None; n_units]; n_units];
+    for i in 0..n_units {
+        min_lag[i][i] = Some(0);
+    }
+    for (su, du, lag) in &matched_unit_edges {
+        if *lag >= 0 {
+            if let (Some(&si), Some(&di)) = (unit_idx.get(su), unit_idx.get(du)) {
+                min_lag[si][di] = Some(match min_lag[si][di] {
+                    Some(cur) => cur.min(*lag),
+                    None => *lag,
+                });
+            }
+        }
+    }
+    for k in 0..n_units {
+        for i in 0..n_units {
+            if let Some(dik) = min_lag[i][k] {
+                for j in 0..n_units {
+                    if let Some(dkj) = min_lag[k][j] {
+                        let cand = dik.saturating_add(dkj);
+                        min_lag[i][j] = Some(match min_lag[i][j] {
+                            Some(cur) => cur.min(cand),
+                            None => cand,
+                        });
                     }
                 }
             }
@@ -490,6 +506,34 @@ pub fn verify_synchronization(
     }
 
     let mut seen_race_keys: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
+    let footprints_provably_disjoint =
+        |ctx: &SmtContext<'_>, lo1: &SymExpr, hi1: &SymExpr, lo2: &SymExpr, hi2: &SymExpr| -> bool {
+            if let (Some((_, max_hi1)), Some((min_lo2, _))) =
+                (ctx.infer_bounds(hi1), ctx.infer_bounds(lo2))
+            {
+                if max_hi1 <= min_lo2 {
+                    return true;
+                }
+            }
+            if let (Some((_, max_hi2)), Some((min_lo1, _))) =
+                (ctx.infer_bounds(hi2), ctx.infer_bounds(lo1))
+            {
+                if max_hi2 <= min_lo1 {
+                    return true;
+                }
+            }
+            if let Some((diff_lo, _)) = ctx.infer_bounds(&SymExpr::sub(lo2.clone(), hi1.clone())) {
+                if diff_lo >= 0 {
+                    return true;
+                }
+            }
+            if let Some((diff_lo, _)) = ctx.infer_bounds(&SymExpr::sub(lo1.clone(), hi2.clone())) {
+                if diff_lo >= 0 {
+                    return true;
+                }
+            }
+            false
+        };
 
     for i in 0..kernel.mem_ops.len() {
         for j in i..kernel.mem_ops.len() {
@@ -542,6 +586,29 @@ pub fn verify_synchronization(
                         ));
                         ctx.assertions.push(format!("(not (= {} {}))", tid_a, tid_b));
 
+                        let lot1_e = subst_sym(
+                            &e1.physical_lo,
+                            "tid",
+                            &SymExpr::Var("tid_a".to_string()),
+                        );
+                        let hit1_e = subst_sym(
+                            &e1.physical_hi,
+                            "tid",
+                            &SymExpr::Var("tid_a".to_string()),
+                        );
+                        let lot2_e = subst_sym(
+                            &e2.physical_lo,
+                            "tid",
+                            &SymExpr::Var("tid_b".to_string()),
+                        );
+                        let hit2_e = subst_sym(
+                            &e2.physical_hi,
+                            "tid",
+                            &SymExpr::Var("tid_b".to_string()),
+                        );
+                        if footprints_provably_disjoint(&ctx, &lot1_e, &hit1_e, &lot2_e, &hit2_e) {
+                            return Ok(());
+                        }
                         let gt1 = ctx.lower_bool(&subst_bool(
                             &e1.guard,
                             "tid",
@@ -552,26 +619,10 @@ pub fn verify_synchronization(
                             "tid",
                             &SymExpr::Var("tid_b".to_string()),
                         ))?;
-                        let lot1 = ctx.lower_sym(&subst_sym(
-                            &e1.physical_lo,
-                            "tid",
-                            &SymExpr::Var("tid_a".to_string()),
-                        ))?;
-                        let hit1 = ctx.lower_sym(&subst_sym(
-                            &e1.physical_hi,
-                            "tid",
-                            &SymExpr::Var("tid_a".to_string()),
-                        ))?;
-                        let lot2 = ctx.lower_sym(&subst_sym(
-                            &e2.physical_lo,
-                            "tid",
-                            &SymExpr::Var("tid_b".to_string()),
-                        ))?;
-                        let hit2 = ctx.lower_sym(&subst_sym(
-                            &e2.physical_hi,
-                            "tid",
-                            &SymExpr::Var("tid_b".to_string()),
-                        ))?;
+                        let lot1 = ctx.lower_sym(&lot1_e)?;
+                        let hit1 = ctx.lower_sym(&hit1_e)?;
+                        let lot2 = ctx.lower_sym(&lot2_e)?;
+                        let hit2 = ctx.lower_sym(&hit2_e)?;
 
                         let ov1 = format!("(< {} {})", lot1, hit2);
                         let ov2 = format!("(< {} {})", lot2, hit1);
@@ -668,6 +719,29 @@ pub fn verify_synchronization(
                         smt_int(contract.threads_per_block)
                     ));
 
+                    let lo1_e = subst_sym(
+                        &e1.physical_lo,
+                        "tid",
+                        &SymExpr::Var("tid_a".to_string()),
+                    );
+                    let hi1_e = subst_sym(
+                        &e1.physical_hi,
+                        "tid",
+                        &SymExpr::Var("tid_a".to_string()),
+                    );
+                    let lo2_e = subst_sym(
+                        &e2.physical_lo,
+                        "tid",
+                        &SymExpr::Var("tid_b".to_string()),
+                    );
+                    let hi2_e = subst_sym(
+                        &e2.physical_hi,
+                        "tid",
+                        &SymExpr::Var("tid_b".to_string()),
+                    );
+                    if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
+                        return Ok(());
+                    }
                     let g1 = ctx.lower_bool(&subst_bool(
                         &e1.guard,
                         "tid",
@@ -678,26 +752,10 @@ pub fn verify_synchronization(
                         "tid",
                         &SymExpr::Var("tid_b".to_string()),
                     ))?;
-                    let lo1 = ctx.lower_sym(&subst_sym(
-                        &e1.physical_lo,
-                        "tid",
-                        &SymExpr::Var("tid_a".to_string()),
-                    ))?;
-                    let hi1 = ctx.lower_sym(&subst_sym(
-                        &e1.physical_hi,
-                        "tid",
-                        &SymExpr::Var("tid_a".to_string()),
-                    ))?;
-                    let lo2 = ctx.lower_sym(&subst_sym(
-                        &e2.physical_lo,
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    ))?;
-                    let hi2 = ctx.lower_sym(&subst_sym(
-                        &e2.physical_hi,
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    ))?;
+                    let lo1 = ctx.lower_sym(&lo1_e)?;
+                    let hi1 = ctx.lower_sym(&hi1_e)?;
+                    let lo2 = ctx.lower_sym(&lo2_e)?;
+                    let hi2 = ctx.lower_sym(&hi2_e)?;
 
                     let ov1 = format!("(< {} {})", lo1, hi2);
                     let ov2 = format!("(< {} {})", lo2, hi1);
@@ -808,6 +866,29 @@ pub fn verify_synchronization(
                                 smt_int(contract.threads_per_block)
                             ));
 
+                            let lo1_e = subst_sym(
+                                &e1.physical_lo,
+                                "tid",
+                                &SymExpr::Var("tid_a".to_string()),
+                            );
+                            let hi1_e = subst_sym(
+                                &e1.physical_hi,
+                                "tid",
+                                &SymExpr::Var("tid_a".to_string()),
+                            );
+                            let lo2_e = subst_sym(
+                                &e2.physical_lo,
+                                "tid",
+                                &SymExpr::Var("tid_b".to_string()),
+                            );
+                            let hi2_e = subst_sym(
+                                &e2.physical_hi,
+                                "tid",
+                                &SymExpr::Var("tid_b".to_string()),
+                            );
+                            if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
+                                return Ok(());
+                            }
                             let g1 = ctx.lower_bool(&subst_bool(
                                 &e1.guard,
                                 "tid",
@@ -818,26 +899,10 @@ pub fn verify_synchronization(
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             ))?;
-                            let lo1 = ctx.lower_sym(&subst_sym(
-                                &e1.physical_lo,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            ))?;
-                            let hi1 = ctx.lower_sym(&subst_sym(
-                                &e1.physical_hi,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            ))?;
-                            let lo2 = ctx.lower_sym(&subst_sym(
-                                &e2.physical_lo,
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            ))?;
-                            let hi2 = ctx.lower_sym(&subst_sym(
-                                &e2.physical_hi,
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            ))?;
+                            let lo1 = ctx.lower_sym(&lo1_e)?;
+                            let hi1 = ctx.lower_sym(&hi1_e)?;
+                            let lo2 = ctx.lower_sym(&lo2_e)?;
+                            let hi2 = ctx.lower_sym(&hi2_e)?;
 
                             let ov1 = format!("(< {} {})", lo1, hi2);
                             let ov2 = format!("(< {} {})", lo2, hi1);
@@ -886,9 +951,14 @@ pub fn verify_synchronization(
                         e1.space.clone(),
                         e1.buffer.clone(),
                     );
-                    if !reach.contains(&(earlier.unit.clone(), later.unit.clone(), stage_mod))
-                        && !seen_race_keys.contains(&wrap_key)
-                    {
+                    let wrap_ordered = match (unit_idx.get(&earlier.unit), unit_idx.get(&later.unit)) {
+                        (Some(&ui), Some(&uj)) => match min_lag[ui][uj] {
+                            Some(d_min) => d_min <= stage_mod,
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                    if !wrap_ordered && !seen_race_keys.contains(&wrap_key) {
                         let res_wrap: Result<(), String> = (|| {
                             let mut ctx = SmtContext::new(contract)?;
                             let union_loops =
@@ -955,6 +1025,9 @@ pub fn verify_synchronization(
                                 &SymExpr::Var("tid_b".to_string()),
                             );
 
+                            if footprints_provably_disjoint(&ctx, &elo, &ehi, &llo, &lhi) {
+                                return Ok(());
+                            }
                             let eg_s = ctx.lower_bool(&eg)?;
                             let lg_s = ctx.lower_bool(&lg)?;
                             let elo_s = ctx.lower_sym(&elo)?;

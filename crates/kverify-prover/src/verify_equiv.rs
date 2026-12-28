@@ -51,6 +51,16 @@ fn canonical_val_sig(
             }
             Some(format!("{}({},{})", op, ls, rs))
         }
+        ValueExpr::FromInt(se) => Some(format!("I2F({:?})", se)),
+        ValueExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            let ts = canonical_val_sig(Some(then_val), buffer_origin, depth + 1)?;
+            let es = canonical_val_sig(Some(else_val), buffer_origin, depth + 1)?;
+            Some(format!("SEL({},{},{})", cond, ts, es))
+        }
     }
 }
 

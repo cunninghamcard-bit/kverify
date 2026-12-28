@@ -1,0 +1,72 @@
+{
+  "kernel_name": "_layer_norm_forward_row",
+  "block_dim_expr": "40",
+  "threads_per_block": 1,
+  "dims": {
+    "M": {
+      "min": 41,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "arg4": "256",
+    "arg6": "256",
+    "arg9": "1",
+    "arg10_s": "1",
+    "arg11": "M",
+    "arg12": "40",
+    "arg13": "1",
+    "arg14": "1"
+  },
+  "tensors": {
+    "Y": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "W": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "B": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Mean": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "RSTD": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  },
+  "launch_grid": {
+    "x": {
+      "expr": "40",
+      "abi_type": "u16"
+    }
+  }
+}

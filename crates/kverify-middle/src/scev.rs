@@ -656,6 +656,7 @@ fn normalize_val(
             ValueExpr::Var(reg.clone())
         }
         ValueExpr::Const(c) => ValueExpr::Const(c.clone()),
+        ValueExpr::FromInt(se) => ValueExpr::FromInt(normalize_sym(se, ssa_sym, ssa_bool, 0)),
         ValueExpr::Unary { op, arg } => ValueExpr::Unary {
             op: op.clone(),
             arg: Box::new(normalize_val(arg, ssa_sym, ssa_bool, ssa_val, depth + 1)),
@@ -670,6 +671,15 @@ fn normalize_val(
             lhs: Box::new(normalize_val(lhs, ssa_sym, ssa_bool, ssa_val, depth + 1)),
             rhs: Box::new(normalize_val(rhs, ssa_sym, ssa_bool, ssa_val, depth + 1)),
             commutative: *commutative,
+        },
+        ValueExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => ValueExpr::Select {
+            cond: cond.clone(),
+            then_val: Box::new(normalize_val(then_val, ssa_sym, ssa_bool, ssa_val, depth + 1)),
+            else_val: Box::new(normalize_val(else_val, ssa_sym, ssa_bool, ssa_val, depth + 1)),
         },
     }
 }

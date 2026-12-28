@@ -114,6 +114,7 @@ pub enum ValueExpr {
     },
     Var(String),
     Const(String),
+    FromInt(SymExpr),
     Unary {
         op: String,
         arg: Box<ValueExpr>,
@@ -123,6 +124,11 @@ pub enum ValueExpr {
         lhs: Box<ValueExpr>,
         rhs: Box<ValueExpr>,
         commutative: bool,
+    },
+    Select {
+        cond: String,
+        then_val: Box<ValueExpr>,
+        else_val: Box<ValueExpr>,
     },
 }
 
@@ -328,11 +334,18 @@ pub fn collect_unknowns_bool(bexpr: &BoolExpr, out: &mut Vec<String>) {
 pub fn collect_unknowns_val(val: &ValueExpr, out: &mut Vec<String>) {
     match val {
         ValueExpr::Input { byte_offset, .. } => collect_unknowns_sym(byte_offset, out),
+        ValueExpr::FromInt(se) => collect_unknowns_sym(se, out),
         ValueExpr::Var(_) | ValueExpr::Const(_) => {}
         ValueExpr::Unary { arg, .. } => collect_unknowns_val(arg, out),
         ValueExpr::Binary { lhs, rhs, .. } => {
             collect_unknowns_val(lhs, out);
             collect_unknowns_val(rhs, out);
+        }
+        ValueExpr::Select {
+            then_val, else_val, ..
+        } => {
+            collect_unknowns_val(then_val, out);
+            collect_unknowns_val(else_val, out);
         }
     }
 }

@@ -150,6 +150,14 @@ fn enforce_zero_silent_fallbacks() {
         "Contract parser must reject 1D launch_grid.x mismatching block_dim_expr"
     );
     assert!(
+        parse_contract_str(
+            "{\"kernel_name\":\"k\",\"block_dim_expr\":\"N\",\"threads_per_block\":1,\"dims\":{\"N\":{\"min\":1,\"max\":64,\"divisible_by\":1}},\"scalar_bindings\":{},\"tensors\":{\"x\":{\"access\":\"read_only\",\"elem_bytes\":4,\"total_elements_expr\":\"N\",\"value_domain\":\"unbounded_float\"}}}",
+            "invalid_float_value_domain"
+        )
+        .is_err(),
+        "Contract parser must reject unrecognized float value_domain identifiers"
+    );
+    assert!(
         parse_hardware_spec_str("arch_id = \"x\"\nvendor = \"cuda\"\n", "bad_arch").is_err(),
         "Hardware spec parser must reject missing required fields"
     );

@@ -13,6 +13,7 @@ use crate::shapes::synthesize_critical_shapes;
 use crate::smt::Z3Process;
 use crate::verify_equiv::verify_schedule_isomorphism;
 use crate::verify_mem::verify_memory_safety;
+use crate::verify_num::verify_numerical_domain;
 use crate::verify_sync::verify_synchronization;
 
 pub fn verify_ir_file(
@@ -57,14 +58,18 @@ pub fn verify_ir_file(
     let (mem_findings, mem_unknowns) = verify_memory_safety(&kernel, &contract, &arch, &mut z3);
     let (sync_findings, sync_unknowns) =
         verify_synchronization(&kernel, &contract, &arch, &mut z3);
+    let (num_findings, num_unknowns) =
+        verify_numerical_domain(&raw_cfg, &kernel, &contract, &arch, &mut z3);
 
     let mut all_findings = Vec::new();
     all_findings.extend(mem_findings);
     all_findings.extend(sync_findings);
+    all_findings.extend(num_findings);
 
     let mut all_unknowns = Vec::new();
     all_unknowns.extend(mem_unknowns);
     all_unknowns.extend(sync_unknowns);
+    all_unknowns.extend(num_unknowns);
 
     let mut dedup_unknowns: Vec<String> = Vec::new();
     for ur in &all_unknowns {

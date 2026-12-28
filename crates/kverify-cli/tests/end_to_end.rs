@@ -860,3 +860,61 @@ fn verify_cross_ecosystem_launch_and_frame_abi_contracts() {
         .any(|f| f.rule_id == "UNSUPPORTED_IR_CONSTRUCT"));
 }
 
+
+#[test]
+fn verify_ieee754_special_value_and_sign_domain_contracts() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let hivm_dir = root.join("corpus").join("cann91_bishengir");
+    let cuda_dir = root.join("corpus").join("cuda13_nvcc");
+
+    let unclamped_ln = verify_ir_file(
+        &hivm_dir.join("hivm_layer_norm_unclamped_variance.mlir"),
+        &hivm_dir.join("hivm_layer_norm_unclamped_variance.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("hivm one-pass unclamped variance check");
+    assert_eq!(unclamped_ln.verdict, Verdict::Refuted);
+    assert!(unclamped_ln
+        .findings
+        .iter()
+        .any(|f| f.category == "numerical" && f.rule_id == "DOMAIN_VIOLATION_NAN" && !f.witness.is_empty()));
+
+    let masked_sm = verify_ir_file(
+        &hivm_dir.join("hivm_online_softmax_masked_logit.mlir"),
+        &hivm_dir.join("hivm_online_softmax_masked_logit.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("hivm online softmax masked logit check");
+    assert_eq!(masked_sm.verdict, Verdict::Refuted);
+    assert!(masked_sm
+        .findings
+        .iter()
+        .any(|f| f.category == "numerical" && f.rule_id == "IEEE754_INDETERMINATE_NAN" && !f.witness.is_empty()));
+
+    let two_pass_ln = verify_ir_file(
+        &cuda_dir.join("ptx_two_pass_layer_norm_centered.ptx"),
+        &cuda_dir.join("ptx_two_pass_layer_norm_centered.contract.json"),
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("cuda two-pass centered layer_norm check");
+    assert_eq!(two_pass_ln.verdict, Verdict::Proved);
+    assert!(two_pass_ln.findings.is_empty());
+
+    let guarded_sink = verify_ir_file(
+        &cuda_dir.join("ptx_guarded_lse_sink_reduce.ptx"),
+        &cuda_dir.join("ptx_guarded_lse_sink_reduce.contract.json"),
+        "cuda_sm100a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("cuda blackwell guarded lse sink reduce check");
+    assert_eq!(guarded_sink.verdict, Verdict::Proved);
+    assert!(guarded_sink.findings.is_empty());
+}
