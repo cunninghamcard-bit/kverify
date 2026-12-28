@@ -1,0 +1,92 @@
+use std::collections::BTreeSet;
+
+use kverify_core::report::SliceStats;
+use kverify_ir::cfg::{BlockId, MemKind, SyncKind};
+use kverify_ir::expr::{BoolExpr, SymExpr, ValueExpr};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopDimension {
+    pub loop_idx: usize,
+    pub header: BlockId,
+    pub depth: usize,
+    pub parent_loop: Option<usize>,
+    pub iv_name: String,
+    pub lower_bound: SymExpr,
+    pub trip_count: SymExpr,
+    pub step: i64,
+    pub stage_modulus: i64,
+    pub body_blocks: BTreeSet<BlockId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseTag {
+    Prologue,
+    LoopBody(usize),
+    Epilogue,
+    StraightLine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredCastObligation {
+    pub site: String,
+    pub expr: SymExpr,
+    pub bits: u32,
+    pub signed: bool,
+    pub guard: BoolExpr,
+    pub active_loops: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredMemOp {
+    pub op_id: usize,
+    pub block_id: BlockId,
+    pub phase: PhaseTag,
+    pub active_loops: Vec<usize>,
+    pub unit: String,
+    pub kind: MemKind,
+    pub space: String,
+    pub buffer: String,
+    pub logical_lo: SymExpr,
+    pub logical_hi: SymExpr,
+    pub physical_lo: SymExpr,
+    pub physical_hi: SymExpr,
+    pub alignment_req: i64,
+    pub guard: BoolExpr,
+    pub dcci_covered: bool,
+    pub proxy_fenced: bool,
+    pub value_expr: Option<ValueExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredSyncOp {
+    pub op_id: usize,
+    pub block_id: BlockId,
+    pub phase: PhaseTag,
+    pub active_loops: Vec<usize>,
+    pub kind: SyncKind,
+    pub src_unit: String,
+    pub dst_unit: String,
+    pub channel: String,
+    pub slot_index: Option<SymExpr>,
+    pub sem_class: String,
+    pub flag_id: i64,
+    pub mode_id: i64,
+    pub step_lag: i64,
+    pub guard: BoolExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedKernel {
+    pub name: String,
+    pub frontend: String,
+    pub units_used: BTreeSet<String>,
+    pub loops: Vec<LoopDimension>,
+    pub prologue_peel_depth: i64,
+    pub epilogue_drain_depth: i64,
+    pub mem_ops: Vec<LoweredMemOp>,
+    pub sync_ops: Vec<LoweredSyncOp>,
+    pub cast_obligations: Vec<LoweredCastObligation>,
+    pub uses_global_barrier: bool,
+    pub unsupported_reasons: Vec<String>,
+    pub slice_stats: SliceStats,
+}

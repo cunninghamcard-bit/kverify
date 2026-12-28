@@ -1,0 +1,15 @@
+[package]
+name = "kverify-cli"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "kverify"
+path = "src/main.rs"
+
+[dependencies]
+kverify-core = { path = "../kverify-core" }
+kverify-ir = { path = "../kverify-ir" }
+kverify-frontends = { path = "../kverify-frontends" }
+kverify-middle = { path = "../kverify-middle" }
+kverify-prover = { path = "../kverify-prover" }

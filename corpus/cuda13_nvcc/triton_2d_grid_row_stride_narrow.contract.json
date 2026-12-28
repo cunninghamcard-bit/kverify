@@ -1,0 +1,54 @@
+{
+  "kernel_name": "_dyt_fwd_kernel",
+  "block_dim_expr": "M",
+  "launch_grid": {
+    "x": "1",
+    "y": "M"
+  },
+  "threads_per_block": 128,
+  "dims": {
+    "M": {
+      "min": 1,
+      "max": 33554432,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {},
+  "tensors": {
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Y": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Alpha": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Gamma": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Beta": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "256",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

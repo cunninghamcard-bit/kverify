@@ -1,0 +1,30 @@
+{
+  "kernel_name": "nvcc13_strided",
+  "block_dim_expr": "num_rows",
+  "threads_per_block": 256,
+  "dims": {
+    "num_rows": {
+      "min": 1,
+      "max": 1048576,
+      "divisible_by": 1
+    },
+    "hidden_dim": {
+      "min": 256,
+      "max": 8192,
+      "divisible_by": 256
+    }
+  },
+  "scalar_bindings": {},
+  "tensors": {
+    "Inp": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "num_rows * hidden_dim"
+    },
+    "Out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "num_rows * hidden_dim"
+    }
+  }
+}

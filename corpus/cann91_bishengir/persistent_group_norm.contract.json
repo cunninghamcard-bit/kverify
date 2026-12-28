@@ -1,0 +1,63 @@
+{
+  "kernel_name": "_group_norm_forward_kernel",
+  "block_dim_expr": "40",
+  "threads_per_block": 1,
+  "dims": {
+    "B": {
+      "min": 6,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "arg9": "8",
+    "arg10": "B * 8",
+    "arg12": "40",
+    "arg13": "1",
+    "arg14": "1"
+  },
+  "tensors": {
+    "Y": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * 8 * 64",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * 8 * 64",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Mean": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * 8",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "RSTD": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * 8",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "W": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "8 * 2",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "Bias": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "8 * 2",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "kernel_name": "nvcc13_hopper_tma_2stage",
+  "block_dim_expr": "grid_x",
+  "threads_per_block": 256,
+  "dims": {
+    "grid_x": {
+      "min": 1,
+      "max": 2048,
+      "divisible_by": 1
+    },
+    "num_steps": {
+      "min": 1,
+      "max": 1024,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {},
+  "tensors": {
+    "TmaDesc": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "grid_x * num_steps * 256"
+    },
+    "Out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "grid_x * num_steps * 256"
+    }
+  }
+}

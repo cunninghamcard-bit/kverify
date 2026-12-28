@@ -1,0 +1,52 @@
+arch_id = "ascend_dav_m200"
+vendor = "ascend"
+execution_model = "unified_core"
+physical_cores = 8
+sub_cores_per_core = 1
+dma_min_granularity_bytes = 32
+dcache_line_bytes = 64
+units = ["PIPE_S", "PIPE_V", "PIPE_M", "PIPE_MTE1", "PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"]
+reserved_crosscore_flags = []
+max_crosscore_flag_id = -1
+max_repeat_times = 255
+
+[sram.ub]
+physical_bytes = 262144
+user_allocatable_bytes = 245760
+alignment_bytes = 32
+
+[sram.l1]
+physical_bytes = 1048576
+user_allocatable_bytes = 1048576
+alignment_bytes = 32
+
+[sram.l0a]
+physical_bytes = 65536
+user_allocatable_bytes = 65536
+alignment_bytes = 512
+
+[sram.l0b]
+physical_bytes = 65536
+user_allocatable_bytes = 65536
+alignment_bytes = 512
+
+[sram.l0c]
+physical_bytes = 262144
+user_allocatable_bytes = 262144
+alignment_bytes = 512
+
+[semaphores.hard_event]
+max_capacity = 1
+max_id = 7
+
+[[coherence_rules]]
+space = "gm"
+unit_a = "PIPE_S"
+unit_b = "PIPE_MTE2"
+required_primitive = "dcci"
+
+[[coherence_rules]]
+space = "gm"
+unit_a = "PIPE_S"
+unit_b = "PIPE_MTE3"
+required_primitive = "dcci"

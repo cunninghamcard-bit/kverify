@@ -1,0 +1,10 @@
+[package]
+name = "kverify-prover"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+kverify-core = { path = "../kverify-core" }
+kverify-ir = { path = "../kverify-ir" }
+kverify-frontends = { path = "../kverify-frontends" }
+kverify-middle = { path = "../kverify-middle" }

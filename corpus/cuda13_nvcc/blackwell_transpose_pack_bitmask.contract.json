@@ -1,0 +1,54 @@
+{
+  "kernel_name": "_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj32ELj128ELj1ELb0EEEvPfPjjPKjj",
+  "block_dim_expr": "cdiv(MN, 48) * G",
+  "launch_grid": {
+    "x": {
+      "expr": "cdiv(MN, 48)",
+      "abi_type": "u31"
+    },
+    "y": {
+      "expr": "G",
+      "abi_type": "u16"
+    }
+  },
+  "threads_per_block": 512,
+  "dims": {
+    "G": {
+      "min": 1,
+      "max": 8,
+      "divisible_by": 1
+    },
+    "MN": {
+      "min": 48,
+      "max": 268435456,
+      "divisible_by": 4
+    }
+  },
+  "scalar_bindings": {
+    "param_2": "MN",
+    "param_4": "4"
+  },
+  "tensors": {
+    "sf": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "G * MN * 32",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "G * 8 * MN",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "grouped_layout": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "16",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

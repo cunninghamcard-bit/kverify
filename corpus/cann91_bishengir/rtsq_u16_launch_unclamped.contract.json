@@ -1,0 +1,43 @@
+{
+  "kernel_name": "triton_vadd_unaligned",
+  "block_dim_expr": "B * S",
+  "launch_grid": {
+    "x": {
+      "expr": "B * S",
+      "abi_type": "u16"
+    }
+  },
+  "threads_per_block": 1,
+  "dims": {
+    "B": {
+      "min": 1,
+      "max": 64,
+      "divisible_by": 1
+    },
+    "S": {
+      "min": 128,
+      "max": 4096,
+      "divisible_by": 128
+    }
+  },
+  "scalar_bindings": {
+    "arg6": "B * S * 256"
+  },
+  "tensors": {
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * S * 256"
+    },
+    "Y": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * S * 256"
+    },
+    "Out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B * S * 256"
+    }
+  }
+}

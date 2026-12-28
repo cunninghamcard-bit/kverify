@@ -1,0 +1,263 @@
+use std::collections::BTreeSet;
+
+use crate::expr::{BoolExpr, SymExpr, ValueExpr};
+
+pub type BlockId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtrInfo {
+    pub space: String,
+    pub buffer: String,
+    pub byte_offset: SymExpr,
+    pub byte_len: Option<SymExpr>,
+    pub elem_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhiNode {
+    pub dst: String,
+    pub incoming: Vec<(BlockId, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemKind {
+    Read,
+    Write,
+    AtomicRmw,
+}
+
+impl MemKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemKind::Read => "read",
+            MemKind::Write => "write",
+            MemKind::AtomicRmw => "atomic_rmw",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    Signal,
+    Wait,
+    Barrier,
+    Dcci,
+    ProxyFence,
+}
+
+impl SyncKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncKind::Signal => "signal",
+            SyncKind::Wait => "wait",
+            SyncKind::Barrier => "barrier",
+            SyncKind::Dcci => "dcci",
+            SyncKind::ProxyFence => "proxy_fence",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CfgInst {
+    AssignSym {
+        dst: String,
+        expr: SymExpr,
+        uses: Vec<String>,
+    },
+    AssignBool {
+        dst: String,
+        expr: BoolExpr,
+        uses: Vec<String>,
+    },
+    AssignPtr {
+        dst: String,
+        ptr: PtrInfo,
+        uses: Vec<String>,
+    },
+    AssignVal {
+        dst: String,
+        val: ValueExpr,
+        uses: Vec<String>,
+    },
+    OpaqueCompute {
+        dst: Option<String>,
+        mnemonic: String,
+        uses: Vec<String>,
+    },
+    CastCheck {
+        site: String,
+        expr: SymExpr,
+        bits: u32,
+        signed: bool,
+        inst_guard: BoolExpr,
+        uses: Vec<String>,
+    },
+    MemAccess {
+        op_id: usize,
+        unit: String,
+        kind: MemKind,
+        space: String,
+        buffer: String,
+        logical_lo: SymExpr,
+        logical_hi: SymExpr,
+        physical_lo: SymExpr,
+        physical_hi: SymExpr,
+        alignment_req: i64,
+        inst_guard: BoolExpr,
+        dcci_covered: bool,
+        proxy_fenced: bool,
+        value_expr: Option<ValueExpr>,
+        uses: Vec<String>,
+        val_uses: Vec<String>,
+    },
+    SyncEvent {
+        op_id: usize,
+        kind: SyncKind,
+        src_unit: String,
+        dst_unit: String,
+        channel: String,
+        slot_index: Option<SymExpr>,
+        sem_class: String,
+        flag_id: i64,
+        mode_id: i64,
+        explicit_lag: i64,
+        inst_guard: BoolExpr,
+        uses: Vec<String>,
+    },
+    GlobalBarrier,
+    UnsupportedEffect {
+        reason: String,
+    },
+}
+
+impl CfgInst {
+    pub fn def_reg(&self) -> Option<&str> {
+        match self {
+            CfgInst::AssignSym { dst, .. }
+            | CfgInst::AssignBool { dst, .. }
+            | CfgInst::AssignPtr { dst, .. }
+            | CfgInst::AssignVal { dst, .. } => Some(dst.as_str()),
+            CfgInst::OpaqueCompute { dst, .. } => dst.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn use_regs_for_mode(&self, keep_value_exprs: bool) -> Vec<String> {
+        match self {
+            CfgInst::AssignSym { uses, .. }
+            | CfgInst::AssignBool { uses, .. }
+            | CfgInst::AssignPtr { uses, .. }
+            | CfgInst::AssignVal { uses, .. }
+            | CfgInst::OpaqueCompute { uses, .. }
+            | CfgInst::CastCheck { uses, .. }
+            | CfgInst::SyncEvent { uses, .. } => uses.clone(),
+            CfgInst::MemAccess {
+                uses, val_uses, ..
+            } => {
+                if !keep_value_exprs {
+                    uses.clone()
+                } else {
+                    let mut out = uses.clone();
+                    for v in val_uses {
+                        if !out.contains(v) {
+                            out.push(v.clone());
+                        }
+                    }
+                    out
+                }
+            }
+            CfgInst::GlobalBarrier | CfgInst::UnsupportedEffect { .. } => Vec::new(),
+        }
+    }
+
+    pub fn is_verification_root(&self) -> bool {
+        matches!(
+            self,
+            CfgInst::CastCheck { .. }
+                | CfgInst::MemAccess { .. }
+                | CfgInst::SyncEvent { .. }
+                | CfgInst::GlobalBarrier
+                | CfgInst::UnsupportedEffect { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminator {
+    Jump(BlockId),
+    Branch {
+        cond_reg: Option<String>,
+        cond_expr: BoolExpr,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    Return,
+}
+
+impl Terminator {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Jump(t) => vec![*t],
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if then_bb == else_bb {
+                    vec![*then_bb]
+                } else {
+                    vec![*then_bb, *else_bb]
+                }
+            }
+            Terminator::Return => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredLoopHint {
+    pub header: BlockId,
+    pub body_blocks: BTreeSet<BlockId>,
+    pub iv_var: String,
+    pub lower_bound: SymExpr,
+    pub upper_bound: SymExpr,
+    pub step: i64,
+    pub parent_header: Option<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub label: String,
+    pub phis: Vec<PhiNode>,
+    pub insts: Vec<CfgInst>,
+    pub term: Terminator,
+    pub preds: Vec<BlockId>,
+    pub succs: Vec<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgProgram {
+    pub name: String,
+    pub frontend: String,
+    pub entry: BlockId,
+    pub blocks: Vec<BasicBlock>,
+    pub units_used: BTreeSet<String>,
+    pub structured_loops: Vec<StructuredLoopHint>,
+}
+
+impl CfgProgram {
+    pub fn recompute_cfg_edges(&mut self) {
+        let n = self.blocks.len();
+        for b in &mut self.blocks {
+            b.preds.clear();
+            b.succs = b.term.successors();
+        }
+        for src in 0..n {
+            let succs = self.blocks[src].succs.clone();
+            for dst in succs {
+                if dst < n && !self.blocks[dst].preds.contains(&src) {
+                    self.blocks[dst].preds.push(src);
+                }
+            }
+        }
+    }
+}

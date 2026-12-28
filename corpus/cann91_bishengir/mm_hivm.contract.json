@@ -1,0 +1,34 @@
+{
+  "kernel_name": "triton_matmul_2stage_kernel",
+  "block_dim_expr": "4",
+  "threads_per_block": 1,
+  "dims": {
+    "K": {
+      "min": 32,
+      "max": 4096,
+      "divisible_by": 32
+    }
+  },
+  "scalar_bindings": {
+    "arg7": "2",
+    "arg8": "2",
+    "arg9": "1"
+  },
+  "tensors": {
+    "A": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "128 * K"
+    },
+    "B": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "K * 128"
+    },
+    "C": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "128 * 128"
+    }
+  }
+}

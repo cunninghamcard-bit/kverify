@@ -1,0 +1,52 @@
+{
+  "kernel_name": "_rms_norm_forward_kernel",
+  "block_dim_expr": "M",
+  "threads_per_block": 128,
+  "dims": {
+    "M": {
+      "min": 1,
+      "max": 2097152,
+      "divisible_by": 1
+    },
+    "N": {
+      "min": 16,
+      "max": 256,
+      "divisible_by": 16
+    }
+  },
+  "scalar_bindings": {
+    "param_1": "N",
+    "param_3": "N",
+    "param_6": "N"
+  },
+  "tensors": {
+    "Y": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * N",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "X": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * N",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "W": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "N",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "RSTD": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

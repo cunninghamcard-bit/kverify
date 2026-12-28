@@ -1,0 +1,39 @@
+{
+  "kernel_name": "flashinfer_rmsnorm_f32x4",
+  "block_dim_expr": "num_tokens",
+  "threads_per_block": 128,
+  "dims": {
+    "num_tokens": {
+      "min": 1,
+      "max": 1048576,
+      "divisible_by": 1
+    },
+    "d": {
+      "min": 128,
+      "max": 8192,
+      "divisible_by": 128
+    }
+  },
+  "scalar_bindings": {
+    "flashinfer_rmsnorm_f32x4_param_3": "d",
+    "flashinfer_rmsnorm_f32x4_param_4": "d",
+    "flashinfer_rmsnorm_f32x4_param_5": "d"
+  },
+  "tensors": {
+    "Input": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "num_tokens * d"
+    },
+    "Weight": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "d"
+    },
+    "Output": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "num_tokens * d"
+    }
+  }
+}

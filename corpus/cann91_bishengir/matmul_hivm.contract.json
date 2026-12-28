@@ -1,0 +1,47 @@
+{
+  "kernel_name": "triton_matmul_pipelined",
+  "block_dim_expr": "cdiv(M, 32) * cdiv(N, 32)",
+  "threads_per_block": 1,
+  "dims": {
+    "M": {
+      "min": 32,
+      "max": 4096,
+      "divisible_by": 16
+    },
+    "N": {
+      "min": 32,
+      "max": 4096,
+      "divisible_by": 16
+    },
+    "K": {
+      "min": 32,
+      "max": 4096,
+      "divisible_by": 16
+    }
+  },
+  "scalar_bindings": {
+    "arg9": "K",
+    "arg10": "N",
+    "arg11": "N",
+    "arg12": "cdiv(M, 32)",
+    "arg13": "cdiv(N, 32)",
+    "arg14": "1"
+  },
+  "tensors": {
+    "A": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "M * K"
+    },
+    "B": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "K * N"
+    },
+    "C": {
+      "access": "read_write",
+      "elem_bytes": 2,
+      "total_elements_expr": "M * N"
+    }
+  }
+}

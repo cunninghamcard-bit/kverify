@@ -1,0 +1,30 @@
+{
+  "kernel_name": "nvcc13_hopper_tma_s2g",
+  "block_dim_expr": "grid_x",
+  "threads_per_block": 256,
+  "dims": {
+    "grid_x": {
+      "min": 1,
+      "max": 2048,
+      "divisible_by": 1
+    },
+    "n_tiles": {
+      "min": 1,
+      "max": 1024,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {},
+  "tensors": {
+    "Inp": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "grid_x * n_tiles * 256"
+    },
+    "Out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "grid_x * n_tiles * 256"
+    }
+  }
+}

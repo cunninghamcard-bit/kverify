@@ -1,0 +1,10 @@
+[workspace]
+members = [
+    "crates/kverify-core",
+    "crates/kverify-ir",
+    "crates/kverify-frontends",
+    "crates/kverify-middle",
+    "crates/kverify-prover",
+    "crates/kverify-cli",
+]
+resolver = "2"

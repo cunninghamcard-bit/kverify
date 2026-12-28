@@ -1,0 +1,24 @@
+arch_id = "cuda_sm80"
+vendor = "cuda"
+execution_model = "simt_warp_specialized"
+physical_cores = 108
+sub_cores_per_core = 1
+dma_min_granularity_bytes = 1
+dcache_line_bytes = 128
+units = ["WARP_GROUP_0", "WARP_GROUP_1", "TMA_ENGINE", "CP_ASYNC_ENGINE"]
+reserved_crosscore_flags = []
+max_crosscore_flag_id = 0
+max_repeat_times = 0
+
+[sram.smem]
+physical_bytes = 167936
+user_allocatable_bytes = 166912
+alignment_bytes = 16
+
+[semaphores.mbarrier]
+max_capacity = 1048575
+max_id = 63
+
+[semaphores.named_barrier]
+max_capacity = 1
+max_id = 15

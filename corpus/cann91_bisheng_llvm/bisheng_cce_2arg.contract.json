@@ -1,0 +1,25 @@
+{
+  "kernel_name": "bisheng_cce_2arg",
+  "block_dim_expr": "cdiv(N, 256)",
+  "threads_per_block": 1,
+  "dims": {
+    "N": {
+      "min": 256,
+      "max": 65536,
+      "divisible_by": 256
+    }
+  },
+  "scalar_bindings": {},
+  "tensors": {
+    "a": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "N"
+    },
+    "out": {
+      "access": "read_write",
+      "elem_bytes": 2,
+      "total_elements_expr": "N"
+    }
+  }
+}

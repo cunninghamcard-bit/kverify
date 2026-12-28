@@ -1,0 +1,3740 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use kverify_core::arch::HardwareSpec;
+use kverify_core::contract::KernelContract;
+use kverify_ir::cfg::{
+    BasicBlock, BlockId, CfgInst, CfgProgram, MemKind, PhiNode, PtrInfo, StructuredLoopHint,
+    SyncKind, Terminator,
+};
+use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, SymExpr, ValueExpr};
+
+#[derive(Debug, Clone)]
+struct MemRefDesc {
+    space: String,
+    buffer: String,
+    byte_offset: SymExpr,
+    byte_len: SymExpr,
+    elem_bytes: i64,
+    row_count: Option<SymExpr>,
+    row_stride_elems: Option<SymExpr>,
+}
+
+fn normalize_hivm_space(raw: &str) -> String {
+    match raw.trim() {
+        "cbuf" => "l1".to_string(),
+        "cc" => "l0c".to_string(),
+        "ca" => "l0a".to_string(),
+        "cb" => "l0b".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn elem_bytes_of_dtype(dt: &str) -> Result<i64, String> {
+    match dt {
+        "i1" | "i8" => Ok(1),
+        "f16" | "bf16" | "i16" => Ok(2),
+        "f32" | "i32" => Ok(4),
+        "f64" | "i64" => Ok(8),
+        other => Err(format!("Unsupported MLIR element dtype '{}'", other)),
+    }
+}
+
+fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
+    let pos = ty_str.find("memref<")?;
+    let after = &ty_str[pos + 7..];
+    let mut depth = 1i32;
+    let mut end_idx = after.len();
+    for (i, ch) in after.char_indices() {
+        if ch == '<' {
+            depth += 1;
+        } else if ch == '>' {
+            depth -= 1;
+            if depth == 0 {
+                end_idx = i;
+                break;
+            }
+        }
+    }
+    let body = &after[..end_idx];
+    let shape_dtype = match body.find(',') {
+        Some(c) => body[..c].trim(),
+        None => body.trim(),
+    };
+    let parts: Vec<&str> = shape_dtype.split('x').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let dtype = parts[parts.len() - 1];
+    let eb = match elem_bytes_of_dtype(dtype) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut static_prod: Option<i64> = Some(1);
+    for &dim_s in &parts[..parts.len() - 1] {
+        if dim_s == "?" {
+            static_prod = None;
+            break;
+        }
+        match dim_s.parse::<i64>() {
+            Ok(v) => {
+                if let Some(p) = static_prod {
+                    static_prod = Some(p.saturating_mul(v));
+                }
+            }
+            Err(_) => {
+                static_prod = None;
+                break;
+            }
+        }
+    }
+    let space = if let Some(as_pos) = body.find("#hivm.address_space<") {
+        let rest = &body[as_pos + 20..];
+        match rest.find('>') {
+            Some(ge) => normalize_hivm_space(&rest[..ge]),
+            None => "gm".to_string(),
+        }
+    } else {
+        "gm".to_string()
+    };
+    Some((static_prod, eb, space))
+}
+
+fn find_last_memref_type_info(s: &str) -> Option<(Option<i64>, i64, String)> {
+    let mut last = None;
+    let mut search = s;
+    while let Some(pos) = search.find("memref<") {
+        if let Some(info) = parse_memref_type_info(&search[pos..]) {
+            last = Some(info);
+        }
+        search = &search[pos + 7..];
+    }
+    last
+}
+
+fn strip_mlir_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_line_comment = false;
+
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+                out.push('\n');
+            }
+            i += 1;
+        } else if in_str {
+            if bytes[i] == b'\\' && i + 1 < self_safe_next(i, bytes.len()) {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            } else {
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        } else if bytes[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn self_safe_next(_i: usize, len: usize) -> usize {
+    len
+}
+
+fn split_top_level_commas(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in text.chars() {
+        if ch == '<' || ch == '{' || ch == '(' || ch == '[' {
+            depth += 1;
+            cur.push(ch);
+        } else if ch == '>' || ch == '}' || ch == ')' || ch == ']' {
+            depth -= 1;
+            cur.push(ch);
+        } else if ch == ',' && depth == 0 {
+            let p = cur.trim().to_string();
+            if !p.is_empty() {
+                parts.push(p);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_narrow_mlir_int_bits(ty: &str) -> Option<u32> {
+    let base = ty.split('{').next().map_or("", |v| v.trim());
+    match base {
+        "i8" => Some(8),
+        "i16" => Some(16),
+        "i32" => Some(32),
+        _ => None,
+    }
+}
+
+struct MlirCfgBuilder<'a> {
+    contract: &'a KernelContract,
+    arch: &'a HardwareSpec,
+    kernel_name: String,
+    blocks: Vec<BasicBlock>,
+    cur_bb: BlockId,
+    units_used: BTreeSet<String>,
+    structured_loops: Vec<StructuredLoopHint>,
+    active_loop_stack: Vec<(BlockId, String)>,
+    const_env: BTreeMap<String, i64>,
+    narrow_int_env: BTreeMap<String, (SymExpr, u32, String)>,
+    ub_origin: BTreeMap<String, String>,
+    mem_env: BTreeMap<String, MemRefDesc>,
+    dcci_active: bool,
+    op_counter: usize,
+}
+
+impl<'a> MlirCfgBuilder<'a> {
+    fn new(contract: &'a KernelContract, arch: &'a HardwareSpec) -> Self {
+        let entry_bb = BasicBlock {
+            id: 0,
+            label: "entry".to_string(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Return,
+            preds: Vec::new(),
+            succs: Vec::new(),
+        };
+        Self {
+            contract,
+            arch,
+            kernel_name: contract.kernel_name.clone(),
+            blocks: vec![entry_bb],
+            cur_bb: 0,
+            units_used: BTreeSet::new(),
+            structured_loops: Vec::new(),
+            active_loop_stack: Vec::new(),
+            const_env: BTreeMap::new(),
+            narrow_int_env: BTreeMap::new(),
+            ub_origin: BTreeMap::new(),
+            mem_env: BTreeMap::new(),
+            dcci_active: false,
+            op_counter: 0,
+        }
+    }
+
+    fn new_block(&mut self, label_prefix: &str) -> BlockId {
+        let id = self.blocks.len();
+        self.blocks.push(BasicBlock {
+            id,
+            label: format!("{}_{}", label_prefix, id),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Return,
+            preds: Vec::new(),
+            succs: Vec::new(),
+        });
+        id
+    }
+
+    fn emit(&mut self, inst: CfgInst) {
+        self.blocks[self.cur_bb].insts.push(inst);
+    }
+
+    fn sym_tok(&self, tok: &str, uses: &mut Vec<String>) -> SymExpr {
+        let t = tok.trim();
+        if let Ok(v) = t.parse::<i64>() {
+            return SymExpr::Const(v);
+        }
+        if let Some(&cv) = self.const_env.get(t) {
+            return SymExpr::Const(cv);
+        }
+        if t == "%step" {
+            let iv = match self.active_loop_stack.last() {
+                Some((_, name)) => name.clone(),
+                None => "step".to_string(),
+            };
+            return SymExpr::Var(iv);
+        }
+        if t.starts_with('%') {
+            if !uses.contains(&t.to_string()) {
+                uses.push(t.to_string());
+            }
+            return SymExpr::Var(t.to_string());
+        }
+        let clean = t.trim_start_matches('%');
+        if self.contract.dims.contains_key(clean) {
+            return SymExpr::Var(clean.to_string());
+        }
+        SymExpr::Var(t.to_string())
+    }
+
+    fn bind_func_arguments(&mut self, raw_args: &[(String, String)]) {
+        let mut non_abi_scalars = 0usize;
+        for (_, ty) in raw_args {
+            if !ty.contains("#hacc.arg_type<") && !ty.contains("memref<") && !ty.contains("!tt.ptr")
+            {
+                non_abi_scalars += 1;
+            }
+        }
+        let declared_scalars = self.contract.dim_order.len() + self.contract.scalar_order.len();
+        let has_implicit_grid3 = non_abi_scalars == declared_scalars + 3;
+
+        let mut t_idx = 0usize;
+        let mut s_idx = 0usize;
+        for (ssa, ty) in raw_args {
+            let arg_clean = ssa.trim_start_matches('%');
+            if let Some(abi_pos) = ty.find("#hacc.arg_type<") {
+                let rest = &ty[abi_pos + 15..];
+                let abi_kind = match rest.find('>') {
+                    Some(ge) => rest[..ge].trim(),
+                    None => "abi",
+                };
+                if ty.contains("memref<") {
+                    self.mem_env.insert(
+                        ssa.clone(),
+                        MemRefDesc {
+                            space: "gm".to_string(),
+                            buffer: format!("__hacc_{}", abi_kind),
+                            byte_offset: SymExpr::Const(0),
+                            byte_len: SymExpr::Const(64),
+                            elem_bytes: 1,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
+                } else {
+                    self.const_env.insert(ssa.clone(), 0);
+                    self.emit(CfgInst::AssignSym {
+                        dst: ssa.clone(),
+                        expr: SymExpr::Const(0),
+                        uses: Vec::new(),
+                    });
+                }
+                continue;
+            }
+
+            if ty.contains("memref<") || ty.contains("!tt.ptr") {
+                let matched_t = if self.contract.tensors.contains_key(arg_clean) {
+                    arg_clean.to_string()
+                } else if t_idx < self.contract.tensor_order.len() {
+                    self.contract.tensor_order[t_idx].clone()
+                } else {
+                    arg_clean.to_string()
+                };
+                t_idx += 1;
+                let (st_elems, eb, space) = match parse_memref_type_info(ty) {
+                    Some((se, e, sp)) => (se, e, sp),
+                    None => {
+                        let fallback_eb = match self.contract.tensors.get(&matched_t) {
+                            Some(tb) => tb.elem_bytes,
+                            None => 2,
+                        };
+                        (None, fallback_eb, "gm".to_string())
+                    }
+                };
+                let init_bytes = match st_elems {
+                    Some(cnt) => SymExpr::Const(cnt * eb),
+                    None => SymExpr::Const(eb),
+                };
+                self.mem_env.insert(
+                    ssa.clone(),
+                    MemRefDesc {
+                        space: space.clone(),
+                        buffer: matched_t.clone(),
+                        byte_offset: SymExpr::Const(0),
+                        byte_len: init_bytes.clone(),
+                        elem_bytes: eb,
+                        row_count: None,
+                        row_stride_elems: None,
+                    },
+                );
+                self.emit(CfgInst::AssignPtr {
+                    dst: ssa.clone(),
+                    ptr: PtrInfo {
+                        space,
+                        buffer: matched_t,
+                        byte_offset: SymExpr::Const(0),
+                        byte_len: Some(init_bytes),
+                        elem_bytes: eb,
+                    },
+                    uses: Vec::new(),
+                });
+            } else {
+                let mut is_contract_bound = true;
+                let bound_expr = if self.contract.dims.contains_key(arg_clean) {
+                    SymExpr::Var(arg_clean.to_string())
+                } else if let Some(sb) = self.contract.scalar_bindings.get(arg_clean) {
+                    match parse_contract_expr(&sb.expr) {
+                        Ok(SymExpr::Const(cv)) => {
+                            self.const_env.insert(ssa.clone(), cv);
+                            SymExpr::Const(cv)
+                        }
+                        _ => SymExpr::Var(arg_clean.to_string()),
+                    }
+                } else if s_idx < self.contract.dim_order.len() {
+                    let d = self.contract.dim_order[s_idx].clone();
+                    s_idx += 1;
+                    SymExpr::Var(d)
+                } else if s_idx - self.contract.dim_order.len() < self.contract.scalar_order.len() {
+                    let sc =
+                        self.contract.scalar_order[s_idx - self.contract.dim_order.len()].clone();
+                    s_idx += 1;
+                    match self
+                        .contract
+                        .scalar_bindings
+                        .get(&sc)
+                        .and_then(|sb| parse_contract_expr(&sb.expr).ok())
+                    {
+                        Some(SymExpr::Const(cv)) => {
+                            self.const_env.insert(ssa.clone(), cv);
+                            SymExpr::Const(cv)
+                        }
+                        _ => SymExpr::Var(sc),
+                    }
+                } else if has_implicit_grid3 {
+                    let grid_pos = s_idx - declared_scalars;
+                    s_idx += 1;
+                    if grid_pos == 0 {
+                        parse_contract_expr(&self.contract.block_dim_expr)
+                            .map_or(SymExpr::Const(1), |e| e)
+                    } else {
+                        self.const_env.insert(ssa.clone(), 1);
+                        SymExpr::Const(1)
+                    }
+                } else {
+                    is_contract_bound = false;
+                    s_idx += 1;
+                    SymExpr::Var(arg_clean.to_string())
+                };
+                if is_contract_bound {
+                    if let Some(bits) = parse_narrow_mlir_int_bits(ty) {
+                        self.narrow_int_env.insert(
+                            ssa.clone(),
+                            (
+                                bound_expr.clone(),
+                                bits,
+                                format!("mlir:abi_arg:{}", ssa),
+                            ),
+                        );
+                    }
+                }
+                self.emit(CfgInst::AssignSym {
+                    dst: ssa.clone(),
+                    expr: bound_expr,
+                    uses: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn effective_mem_footprint(&self, mv: &MemRefDesc) -> (SymExpr, SymExpr, BoolExpr) {
+        if mv.space == "gm" {
+            if let (Some(rc), Some(rst)) = (&mv.row_count, &mv.row_stride_elems) {
+                let rvar = SymExpr::Var("__dma_row".to_string());
+                let row_byte_off = SymExpr::mul(
+                    SymExpr::mul(rvar.clone(), rst.clone()),
+                    SymExpr::Const(mv.elem_bytes),
+                );
+                let eff_lo = SymExpr::add(mv.byte_offset.clone(), row_byte_off);
+                let eff_len = mv.byte_len.clone();
+                let g_rc_pos = BoolExpr::Cmp {
+                    op: CmpOp::Gt,
+                    lhs: Box::new(rc.clone()),
+                    rhs: Box::new(SymExpr::Const(0)),
+                };
+                let g_len_pos = BoolExpr::Cmp {
+                    op: CmpOp::Gt,
+                    lhs: Box::new(eff_len.clone()),
+                    rhs: Box::new(SymExpr::Const(0)),
+                };
+                let g_r_lo = BoolExpr::Cmp {
+                    op: CmpOp::Ge,
+                    lhs: Box::new(rvar.clone()),
+                    rhs: Box::new(SymExpr::Const(0)),
+                };
+                let g_r_hi = BoolExpr::Cmp {
+                    op: CmpOp::Lt,
+                    lhs: Box::new(rvar),
+                    rhs: Box::new(rc.clone()),
+                };
+                let g = BoolExpr::and(
+                    BoolExpr::and(g_rc_pos, g_len_pos),
+                    BoolExpr::and(g_r_lo, g_r_hi),
+                );
+                return (eff_lo, eff_len, g);
+            }
+        }
+        let g = if mv.space == "gm" {
+            BoolExpr::Cmp {
+                op: CmpOp::Gt,
+                lhs: Box::new(mv.byte_len.clone()),
+                rhs: Box::new(SymExpr::Const(0)),
+            }
+        } else {
+            BoolExpr::Lit(true)
+        };
+        (mv.byte_offset.clone(), mv.byte_len.clone(), g)
+    }
+
+    fn emit_dma_pair(
+        &mut self,
+        sv: &MemRefDesc,
+        dv: &MemRefDesc,
+        pipe: &str,
+        padded: bool,
+        is_atomic: bool,
+    ) {
+        self.units_used.insert(pipe.to_string());
+        let gran = self.arch.dma_min_granularity_bytes;
+        let (s_lo, s_len, s_guard) = self.effective_mem_footprint(sv);
+        let (d_lo, d_len, d_guard) = self.effective_mem_footprint(dv);
+        if sv.space == "gm" && dv.space != "gm" {
+            self.ub_origin
+                .insert(format!("{:?}", dv.byte_offset), sv.buffer.clone());
+        }
+        let is_subgran_static_load = matches!(s_len, SymExpr::Const(b) if b > 0 && b < gran);
+        let is_subgran_static_store = matches!(d_len, SymExpr::Const(b) if b > 0 && b < gran);
+        let s_phys = if padded || sv.space != "gm" || is_subgran_static_load {
+            s_len.clone()
+        } else {
+            SymExpr::align_up(s_len.clone(), gran)
+        };
+        let d_phys = if padded || is_atomic || dv.space != "gm" || is_subgran_static_store {
+            d_len.clone()
+        } else {
+            SymExpr::align_up(d_len.clone(), gran)
+        };
+        let mut r_uses = Vec::new();
+        let mut tmp_set = BTreeSet::new();
+        kverify_ir::expr::collect_sym_vars(&s_lo, &mut tmp_set);
+        kverify_ir::expr::collect_sym_vars(&s_len, &mut tmp_set);
+        kverify_ir::expr::collect_sym_vars(&d_lo, &mut tmp_set);
+        kverify_ir::expr::collect_sym_vars(&d_len, &mut tmp_set);
+        kverify_ir::expr::collect_bool_vars(&s_guard, &mut tmp_set);
+        kverify_ir::expr::collect_bool_vars(&d_guard, &mut tmp_set);
+        for v in tmp_set {
+            if v.starts_with('%') {
+                r_uses.push(v);
+            }
+        }
+
+        self.op_counter += 1;
+        let op1 = self.op_counter;
+        let dcci = self.dcci_active;
+        self.emit(CfgInst::MemAccess {
+            op_id: op1,
+            unit: pipe.to_string(),
+            kind: MemKind::Read,
+            space: sv.space.clone(),
+            buffer: sv.buffer.clone(),
+            logical_lo: s_lo.clone(),
+            logical_hi: SymExpr::add(s_lo.clone(), s_len),
+            physical_lo: s_lo.clone(),
+            physical_hi: SymExpr::add(s_lo.clone(), s_phys),
+            alignment_req: if sv.space != "gm" {
+                match self.arch.sram_pools.get(&sv.space) {
+                    Some(pool) => pool.alignment_bytes,
+                    None => gran,
+                }
+            } else {
+                sv.elem_bytes
+            },
+            inst_guard: s_guard,
+            dcci_covered: dcci,
+            proxy_fenced: false,
+            value_expr: None,
+            uses: r_uses.clone(),
+            val_uses: Vec::new(),
+        });
+
+        self.op_counter += 1;
+        let op2 = self.op_counter;
+        let write_kind = if is_atomic && dv.space == "gm" {
+            MemKind::AtomicRmw
+        } else {
+            MemKind::Write
+        };
+        self.emit(CfgInst::MemAccess {
+            op_id: op2,
+            unit: pipe.to_string(),
+            kind: write_kind,
+            space: dv.space.clone(),
+            buffer: dv.buffer.clone(),
+            logical_lo: d_lo.clone(),
+            logical_hi: SymExpr::add(d_lo.clone(), d_len),
+            physical_lo: d_lo.clone(),
+            physical_hi: SymExpr::add(d_lo, d_phys),
+            alignment_req: if dv.space != "gm" {
+                match self.arch.sram_pools.get(&dv.space) {
+                    Some(pool) => pool.alignment_bytes,
+                    None => gran,
+                }
+            } else {
+                dv.elem_bytes
+            },
+            inst_guard: d_guard,
+            dcci_covered: dcci,
+            proxy_fenced: false,
+            value_expr: Some(ValueExpr::Input {
+                tensor: sv.buffer.clone(),
+                byte_offset: s_lo,
+            }),
+            uses: r_uses,
+            val_uses: Vec::new(),
+        });
+    }
+
+    fn emit_hard_sync_event(&mut self, kind: SyncKind, src_p: &str, dst_p: &str, ev_id: i64, lag: i64) {
+        self.op_counter += 1;
+        let op_id = self.op_counter;
+        self.emit(CfgInst::SyncEvent {
+            op_id,
+            kind,
+            src_unit: src_p.to_string(),
+            dst_unit: dst_p.to_string(),
+            channel: format!("{}_{}_ev{}", src_p, dst_p, ev_id),
+            slot_index: None,
+            sem_class: "hard_event".to_string(),
+            flag_id: ev_id,
+            mode_id: 0,
+            explicit_lag: lag,
+            inst_guard: BoolExpr::Lit(true),
+            uses: Vec::new(),
+        });
+    }
+
+    fn emit_mmad_l1(
+        &mut self,
+        in_regs: &[String],
+        out_reg: &str,
+        sync_ev_args: Option<(i64, i64, i64, i64)>,
+    ) {
+        self.units_used.insert("PIPE_MTE1".to_string());
+        self.units_used.insert("PIPE_M".to_string());
+        let dcci = self.dcci_active;
+
+        if let Some((w0, w1, _, _)) = sync_ev_args {
+            if w0 >= 0 {
+                self.emit_hard_sync_event(SyncKind::Wait, "PIPE_MTE2", "PIPE_MTE1", w0, 0);
+            }
+            if w1 >= 0 {
+                self.emit_hard_sync_event(SyncKind::Wait, "PIPE_MTE2", "PIPE_MTE1", w1, 0);
+            }
+        }
+
+        for ir in in_regs.iter().take(2) {
+            if let Some(mv) = self.mem_env.get(ir).cloned() {
+                let mut uses = Vec::new();
+                let mut tset = BTreeSet::new();
+                kverify_ir::expr::collect_sym_vars(&mv.byte_offset, &mut tset);
+                kverify_ir::expr::collect_sym_vars(&mv.byte_len, &mut tset);
+                for v in tset {
+                    if v.starts_with('%') {
+                        uses.push(v);
+                    }
+                }
+                let align_r = match self.arch.sram_pools.get(&mv.space) {
+                    Some(pool) => pool.alignment_bytes,
+                    None => 32,
+                };
+                self.op_counter += 1;
+                let op_id = self.op_counter;
+                self.emit(CfgInst::MemAccess {
+                    op_id,
+                    unit: "PIPE_MTE1".to_string(),
+                    kind: MemKind::Read,
+                    space: mv.space,
+                    buffer: mv.buffer,
+                    logical_lo: mv.byte_offset.clone(),
+                    logical_hi: SymExpr::add(mv.byte_offset.clone(), mv.byte_len.clone()),
+                    physical_lo: mv.byte_offset.clone(),
+                    physical_hi: SymExpr::add(mv.byte_offset, mv.byte_len),
+                    alignment_req: align_r,
+                    inst_guard: BoolExpr::Lit(true),
+                    dcci_covered: dcci,
+                    proxy_fenced: false,
+                    value_expr: None,
+                    uses,
+                    val_uses: Vec::new(),
+                });
+            }
+        }
+
+        if let Some((_, _, s0, s1)) = sync_ev_args {
+            if s0 >= 0 {
+                self.emit_hard_sync_event(SyncKind::Signal, "PIPE_MTE1", "PIPE_MTE2", s0, -1);
+            }
+            if s1 >= 0 {
+                self.emit_hard_sync_event(SyncKind::Signal, "PIPE_MTE1", "PIPE_MTE2", s1, -1);
+            }
+        }
+
+        if let Some(ov) = self.mem_env.get(out_reg).cloned() {
+            let mut uses = Vec::new();
+            let mut tset = BTreeSet::new();
+            kverify_ir::expr::collect_sym_vars(&ov.byte_offset, &mut tset);
+            kverify_ir::expr::collect_sym_vars(&ov.byte_len, &mut tset);
+            for v in tset {
+                if v.starts_with('%') {
+                    uses.push(v);
+                }
+            }
+            let align_w = match self.arch.sram_pools.get(&ov.space) {
+                Some(pool) => pool.alignment_bytes,
+                None => 512,
+            };
+            self.op_counter += 1;
+            let op_id = self.op_counter;
+            self.emit(CfgInst::MemAccess {
+                op_id,
+                unit: "PIPE_M".to_string(),
+                kind: MemKind::Write,
+                space: ov.space,
+                buffer: ov.buffer,
+                logical_lo: ov.byte_offset.clone(),
+                logical_hi: SymExpr::add(ov.byte_offset.clone(), ov.byte_len.clone()),
+                physical_lo: ov.byte_offset.clone(),
+                physical_hi: SymExpr::add(ov.byte_offset, ov.byte_len),
+                alignment_req: align_w,
+                inst_guard: BoolExpr::Lit(true),
+                dcci_covered: dcci,
+                proxy_fenced: false,
+                value_expr: None,
+                uses,
+                val_uses: Vec::new(),
+            });
+        }
+    }
+
+    fn emit_hivm_compute(&mut self, op_name: &str, in_regs: &[String], out_reg: &str) {
+        let out_space = self
+            .mem_env
+            .get(out_reg)
+            .map(|m| m.space.as_str())
+            .unwrap_or("ub");
+        let unit = if op_name.contains("mmad") || op_name.contains("matmul") {
+            "PIPE_M"
+        } else if op_name.contains("fixpipe") {
+            "PIPE_FIX"
+        } else if op_name.contains("vbrc") && out_space == "l1" {
+            "PIPE_MTE2"
+        } else {
+            "PIPE_V"
+        };
+        self.units_used.insert(unit.to_string());
+        let dcci = self.dcci_active;
+        let mut in_vals: Vec<ValueExpr> = Vec::new();
+
+        for ir in in_regs {
+            if let Some(mv) = self.mem_env.get(ir).cloned() {
+                let mut uses = Vec::new();
+                let mut tset = BTreeSet::new();
+                kverify_ir::expr::collect_sym_vars(&mv.byte_offset, &mut tset);
+                kverify_ir::expr::collect_sym_vars(&mv.byte_len, &mut tset);
+                for v in tset {
+                    if v.starts_with('%') {
+                        uses.push(v);
+                    }
+                }
+                let align_r = match self.arch.sram_pools.get(&mv.space) {
+                    Some(pool) => pool.alignment_bytes,
+                    None => 1,
+                };
+                self.op_counter += 1;
+                let op_id = self.op_counter;
+                self.emit(CfgInst::MemAccess {
+                    op_id,
+                    unit: unit.to_string(),
+                    kind: MemKind::Read,
+                    space: mv.space,
+                    buffer: mv.buffer.clone(),
+                    logical_lo: mv.byte_offset.clone(),
+                    logical_hi: SymExpr::add(mv.byte_offset.clone(), mv.byte_len.clone()),
+                    physical_lo: mv.byte_offset.clone(),
+                    physical_hi: SymExpr::add(mv.byte_offset.clone(), mv.byte_len),
+                    alignment_req: align_r,
+                    inst_guard: BoolExpr::Lit(true),
+                    dcci_covered: dcci,
+                    proxy_fenced: false,
+                    value_expr: None,
+                    uses,
+                    val_uses: Vec::new(),
+                });
+                in_vals.push(ValueExpr::Input {
+                    tensor: mv.buffer,
+                    byte_offset: mv.byte_offset,
+                });
+            }
+        }
+
+        if let Some(ov) = self.mem_env.get(out_reg).cloned() {
+            let mut uses = Vec::new();
+            let mut tset = BTreeSet::new();
+            kverify_ir::expr::collect_sym_vars(&ov.byte_offset, &mut tset);
+            kverify_ir::expr::collect_sym_vars(&ov.byte_len, &mut tset);
+            for v in tset {
+                if v.starts_with('%') {
+                    uses.push(v);
+                }
+            }
+            let align_w = match self.arch.sram_pools.get(&ov.space) {
+                Some(pool) => pool.alignment_bytes,
+                None => 1,
+            };
+            let short_tag = op_name.split('.').last().map_or("vop", |v| v).to_string();
+            let v_out = if in_vals.len() >= 2 {
+                let comm = short_tag == "vadd" || short_tag == "vmul";
+                Some(ValueExpr::Binary {
+                    op: short_tag,
+                    lhs: Box::new(in_vals[0].clone()),
+                    rhs: Box::new(in_vals[1].clone()),
+                    commutative: comm,
+                })
+            } else if in_vals.len() == 1 {
+                Some(ValueExpr::Binary {
+                    op: short_tag,
+                    lhs: Box::new(in_vals[0].clone()),
+                    rhs: Box::new(in_vals[0].clone()),
+                    commutative: false,
+                })
+            } else {
+                None
+            };
+            self.op_counter += 1;
+            let op_id = self.op_counter;
+            self.emit(CfgInst::MemAccess {
+                op_id,
+                unit: unit.to_string(),
+                kind: MemKind::Write,
+                space: ov.space,
+                buffer: ov.buffer,
+                logical_lo: ov.byte_offset.clone(),
+                logical_hi: SymExpr::add(ov.byte_offset.clone(), ov.byte_len.clone()),
+                physical_lo: ov.byte_offset.clone(),
+                physical_hi: SymExpr::add(ov.byte_offset, ov.byte_len),
+                alignment_req: align_w,
+                inst_guard: BoolExpr::Lit(true),
+                dcci_covered: dcci,
+                proxy_fenced: false,
+                value_expr: v_out,
+                uses,
+                val_uses: Vec::new(),
+            });
+        }
+    }
+
+    fn finish(mut self) -> CfgProgram {
+        let mut prog = CfgProgram {
+            name: self.kernel_name,
+            frontend: "hivm_mlir".to_string(),
+            entry: 0,
+            blocks: {
+                let last_id = self.cur_bb;
+                self.blocks[last_id].term = Terminator::Return;
+                self.blocks
+            },
+            units_used: self.units_used,
+            structured_loops: self.structured_loops,
+        };
+        prog.recompute_cfg_edges();
+        prog
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GenericOp {
+    results: Vec<String>,
+    name: String,
+    operands: Vec<String>,
+    props_raw: String,
+    regions: Vec<GenericBlock>,
+    attrs_raw: String,
+    sig_raw: String,
+}
+
+#[derive(Debug, Clone)]
+struct GenericBlock {
+    args: Vec<(String, String)>,
+    ops: Vec<GenericOp>,
+}
+
+struct GenericParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GenericParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        if self.pos < self.bytes.len() {
+            Some(self.bytes[self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn read_balanced(&mut self, open: u8, close: u8) -> Result<String, String> {
+        self.skip_ws();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != open {
+            return Err(format!("Expected '{}' at {}", open as char, self.pos));
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut depth = 1i32;
+        let mut in_str = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if in_str {
+                if b == b'\\' && self.pos + 1 < self.bytes.len() {
+                    self.pos += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+                self.pos += 1;
+            } else {
+                if b == b'"' {
+                    in_str = true;
+                } else if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        let out = std::str::from_utf8(&self.bytes[start..self.pos])
+                            .map_err(|_| "Bad UTF-8".to_string())?
+                            .to_string();
+                        self.pos += 1;
+                        return Ok(out);
+                    }
+                }
+                self.pos += 1;
+            }
+        }
+        Err("Unbalanced delimiter in generic MLIR".to_string())
+    }
+
+    fn read_quoted(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+            return Err(format!("Expected '\"' at {}", self.pos));
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] == b'"' {
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "Bad UTF-8".to_string())?
+                    .to_string();
+                self.pos += 1;
+                return Ok(s);
+            }
+            self.pos += 1;
+        }
+        Err("Unterminated string in generic MLIR".to_string())
+    }
+
+    fn read_type_signature(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+            return Ok(String::new());
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let in_tys = self.read_balanced(b'(', b')')?;
+        self.skip_ws();
+        if self.pos + 1 < self.bytes.len()
+            && self.bytes[self.pos] == b'-'
+            && self.bytes[self.pos + 1] == b'>'
+        {
+            self.pos += 2;
+        }
+        self.skip_ws();
+        let out_tys = if self.peek() == Some(b'(') {
+            self.read_balanced(b'(', b')')?
+        } else {
+            let start = self.pos;
+            let mut angle = 0i32;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'<' {
+                    angle += 1;
+                } else if b == b'>' {
+                    angle -= 1;
+                } else if angle == 0 && (b == b'\n' || b == b'}' || b == b')') {
+                    break;
+                }
+                self.pos += 1;
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "Bad UTF-8".to_string())?
+                .trim()
+                .to_string()
+        };
+        Ok(format!("({}) -> ({})", in_tys, out_tys))
+    }
+
+    fn parse_region_block(&mut self) -> Result<GenericBlock, String> {
+        self.skip_ws();
+        let mut args = Vec::new();
+        if self.peek() == Some(b'^') {
+            while self.pos < self.bytes.len()
+                && self.bytes[self.pos] != b'('
+                && self.bytes[self.pos] != b':'
+            {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'(') {
+                let raw_arg_str = self.read_balanced(b'(', b')')?;
+                for piece in split_top_level_commas(&raw_arg_str) {
+                    if let Some(colon) = piece.find(':') {
+                        args.push((
+                            piece[..colon].trim().to_string(),
+                            piece[colon + 1..].trim().to_string(),
+                        ));
+                    }
+                }
+            }
+            self.skip_ws();
+            if self.peek() == Some(b':') {
+                self.pos += 1;
+            }
+        }
+        let mut ops = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == b'}' {
+                break;
+            }
+            ops.push(self.parse_op()?);
+        }
+        Ok(GenericBlock { args, ops })
+    }
+
+    fn parse_op(&mut self) -> Result<GenericOp, String> {
+        self.skip_ws();
+        let mut results = Vec::new();
+        if self.peek() == Some(b'%') {
+            let start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'=' {
+                self.pos += 1;
+            }
+            let lhs_str = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "Bad UTF-8".to_string())?
+                .trim();
+            for r in lhs_str.split(',') {
+                let rt = r.trim();
+                let base_r = match rt.find(':') {
+                    Some(c) => rt[..c].trim(),
+                    None => rt,
+                };
+                if !base_r.is_empty() {
+                    results.push(base_r.to_string());
+                }
+            }
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'=' {
+                self.pos += 1;
+            }
+        }
+        let name = self.read_quoted()?;
+        let operands_str = self.read_balanced(b'(', b')')?;
+        let operands: Vec<String> = split_top_level_commas(&operands_str);
+
+        let mut props_raw = String::new();
+        if self.peek() == Some(b'<') {
+            self.pos += 1;
+            if self.peek() == Some(b'{') {
+                props_raw = self.read_balanced(b'{', b'}')?;
+            }
+            if self.peek() == Some(b'>') {
+                self.pos += 1;
+            }
+        }
+
+        let mut regions = Vec::new();
+        if self.peek() == Some(b'(') {
+            let reg_blob = self.read_balanced(b'(', b')')?;
+            let mut sub = GenericParser {
+                bytes: reg_blob.as_bytes(),
+                pos: 0,
+            };
+            while sub.peek() == Some(b'{') {
+                let blk_blob = sub.read_balanced(b'{', b'}')?;
+                let mut b_sub = GenericParser {
+                    bytes: blk_blob.as_bytes(),
+                    pos: 0,
+                };
+                regions.push(b_sub.parse_region_block()?);
+                if sub.peek() == Some(b',') {
+                    sub.pos += 1;
+                }
+            }
+        }
+
+        let mut attrs_raw = String::new();
+        if self.peek() == Some(b'{') {
+            attrs_raw = self.read_balanced(b'{', b'}')?;
+        }
+        let sig_raw = self.read_type_signature()?;
+
+        Ok(GenericOp {
+            results,
+            name,
+            operands,
+            props_raw,
+            regions,
+            attrs_raw,
+            sig_raw,
+        })
+    }
+}
+
+fn extract_attr_int(blob: &str, key: &str) -> Option<i64> {
+    let pos = blob.find(key)?;
+    let after = &blob[pos + key.len()..];
+    let eq = after.find('=')?;
+    let val_part = after[eq + 1..].trim();
+    let end = val_part
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .map_or(val_part.len(), |v| v);
+    if end == 0 {
+        return None;
+    }
+    val_part[..end].parse::<i64>().ok()
+}
+
+fn extract_attr_str(blob: &str, key: &str) -> Option<String> {
+    let pos = blob.find(key)?;
+    let after = &blob[pos + key.len()..];
+    let q1 = after.find('"')?;
+    let rest = &after[q1 + 1..];
+    let q2 = rest.find('"')?;
+    Some(rest[..q2].to_string())
+}
+
+fn extract_pipe_tokens(blob: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut scan = blob;
+    while let Some(pos) = scan.find("PIPE_") {
+        let rest = &scan[pos..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(rest.len(), |v| v);
+        out.push(rest[..end].to_string());
+        scan = &rest[end..];
+    }
+    out
+}
+
+fn extract_event_id(blob: &str) -> i64 {
+    if let Some(pos) = blob.find("EVENT_ID") {
+        let rest = &blob[pos + 8..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len(), |v| v);
+        if let Ok(v) = rest[..end].parse::<i64>() {
+            return v;
+        }
+    }
+    0
+}
+
+fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), String> {
+    let meta = format!("{} {} {}", op.props_raw, op.attrs_raw, op.sig_raw);
+    match op.name.as_str() {
+        "builtin.module" => {
+            for reg in &op.regions {
+                for child in &reg.ops {
+                    lower_generic_op(child, b)?;
+                }
+            }
+        }
+        "func.func" => {
+            if let Some(sn) = extract_attr_str(&meta, "sym_name") {
+                b.kernel_name = sn;
+            }
+            if let Some(reg) = op.regions.first() {
+                b.bind_func_arguments(&reg.args);
+                for child in &reg.ops {
+                    lower_generic_op(child, b)?;
+                }
+            }
+        }
+        "func.return" | "scf.yield" | "annotation.mark" | "hivm.hir.debug"
+        | "hivm.hir.sync_block_lock" | "hivm.hir.sync_block_unlock"
+        | "hivm.hir.create_sync_block_lock" => {}
+        "arith.constant" => {
+            if let Some(dst) = op.results.first() {
+                let val = extract_attr_int(&meta, "value").map_or(0, |v| v);
+                b.const_env.insert(dst.clone(), val);
+                b.emit(CfgInst::AssignSym {
+                    dst: dst.clone(),
+                    expr: SymExpr::Const(val),
+                    uses: Vec::new(),
+                });
+            }
+        }
+        "hivm.hir.get_block_idx" | "tt.get_program_id" => {
+            if let Some(dst) = op.results.first() {
+                b.emit(CfgInst::AssignSym {
+                    dst: dst.clone(),
+                    expr: SymExpr::Var("block_idx".to_string()),
+                    uses: Vec::new(),
+                });
+            }
+        }
+        "hivm.hir.get_sub_block_idx" => {
+            if let Some(dst) = op.results.first() {
+                b.emit(CfgInst::AssignSym {
+                    dst: dst.clone(),
+                    expr: SymExpr::Var("sub_block_idx".to_string()),
+                    uses: Vec::new(),
+                });
+            }
+        }
+        "arith.addi" | "arith.subi" | "arith.muli" | "arith.divsi" | "arith.divui"
+        | "arith.ceildivsi" | "arith.remsi" | "arith.remui" | "arith.andi" | "arith.ori"
+        | "arith.xori" | "arith.maxsi" | "arith.maxui" | "arith.minsi" | "arith.minui" => {
+            if let (Some(dst), true) = (op.results.first(), op.operands.len() >= 2) {
+                let is_bool_i1 = (op.name == "arith.andi"
+                    || op.name == "arith.ori"
+                    || op.name == "arith.xori")
+                    && op.sig_raw.contains("i1");
+                if is_bool_i1 {
+                    let a_tok = op.operands[0].trim();
+                    let b_tok = op.operands[1].trim();
+                    let mut uses = Vec::new();
+                    if a_tok.starts_with('%') {
+                        uses.push(a_tok.to_string());
+                    }
+                    if b_tok.starts_with('%') && !uses.contains(&b_tok.to_string()) {
+                        uses.push(b_tok.to_string());
+                    }
+                    let ba = BoolExpr::Var(a_tok.to_string());
+                    let bb = BoolExpr::Var(b_tok.to_string());
+                    let bexpr = match op.name.as_str() {
+                        "arith.andi" => BoolExpr::And(Box::new(ba), Box::new(bb)),
+                        "arith.ori" => BoolExpr::Or(Box::new(ba), Box::new(bb)),
+                        _ => BoolExpr::Xor(Box::new(ba), Box::new(bb)),
+                    };
+                    b.emit(CfgInst::AssignBool {
+                        dst: dst.clone(),
+                        expr: bexpr,
+                        uses,
+                    });
+                } else {
+                    let mut uses = Vec::new();
+                    let ea = b.sym_tok(&op.operands[0], &mut uses);
+                    let eb = b.sym_tok(&op.operands[1], &mut uses);
+                    let expr = match op.name.as_str() {
+                        "arith.addi" => SymExpr::add(ea, eb),
+                        "arith.subi" => SymExpr::sub(ea, eb),
+                        "arith.muli" => SymExpr::mul(ea, eb),
+                        "arith.andi" => SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
+                        "arith.xori" => SymExpr::BitXor(Box::new(ea), Box::new(eb)),
+                        "arith.maxsi" | "arith.maxui" => SymExpr::Ite {
+                            cond: Box::new(BoolExpr::Cmp {
+                                op: CmpOp::Ge,
+                                lhs: Box::new(ea.clone()),
+                                rhs: Box::new(eb.clone()),
+                            }),
+                            then_val: Box::new(ea),
+                            else_val: Box::new(eb),
+                        },
+                        "arith.minsi" | "arith.minui" => SymExpr::Ite {
+                            cond: Box::new(BoolExpr::Cmp {
+                                op: CmpOp::Le,
+                                lhs: Box::new(ea.clone()),
+                                rhs: Box::new(eb.clone()),
+                            }),
+                            then_val: Box::new(ea),
+                            else_val: Box::new(eb),
+                        },
+                        "arith.divsi" | "arith.divui" => match eb {
+                            SymExpr::Const(d) if d > 0 => SymExpr::FloorDiv(Box::new(ea), d),
+                            _ => SymExpr::SymDiv(Box::new(ea), Box::new(eb)),
+                        },
+                        "arith.ceildivsi" => match eb {
+                            SymExpr::Const(d) if d > 0 => SymExpr::CeilDiv(Box::new(ea), d),
+                            _ => SymExpr::UnknownVal(op.name.clone()),
+                        },
+                        "arith.remsi" | "arith.remui" => match eb {
+                            SymExpr::Const(d) if d > 0 => SymExpr::Mod(Box::new(ea), d),
+                            _ => SymExpr::SymMod(Box::new(ea), Box::new(eb)),
+                        },
+                        _ => SymExpr::UnknownVal(op.name.clone()),
+                    };
+                    b.emit(CfgInst::AssignSym {
+                        dst: dst.clone(),
+                        expr,
+                        uses,
+                    });
+                }
+            }
+        }
+        "arith.cmpi" => {
+            if let (Some(dst), true) = (op.results.first(), op.operands.len() >= 2) {
+                let mut uses = Vec::new();
+                let ea = b.sym_tok(&op.operands[0], &mut uses);
+                let eb = b.sym_tok(&op.operands[1], &mut uses);
+                let pred_id = extract_attr_int(&meta, "predicate").map_or(0, |v| v);
+                let cop = match pred_id {
+                    0 => CmpOp::Eq,
+                    1 => CmpOp::Ne,
+                    2 | 6 => CmpOp::Lt,
+                    3 | 7 => CmpOp::Le,
+                    4 | 8 => CmpOp::Gt,
+                    5 | 9 => CmpOp::Ge,
+                    _ => CmpOp::Eq,
+                };
+                b.emit(CfgInst::AssignBool {
+                    dst: dst.clone(),
+                    expr: BoolExpr::Cmp {
+                        op: cop,
+                        lhs: Box::new(ea),
+                        rhs: Box::new(eb),
+                    },
+                    uses,
+                });
+            }
+        }
+        "arith.addf"
+        | "arith.subf"
+        | "arith.mulf"
+        | "arith.divf"
+        | "arith.sitofp"
+        | "arith.uitofp"
+        | "arith.fptosi"
+        | "arith.fptoui"
+        | "arith.extf"
+        | "arith.truncf"
+        | "math.exp"
+        | "math.exp2" => {
+            let uses: Vec<String> = op
+                .operands
+                .iter()
+                .filter(|s| s.starts_with('%'))
+                .cloned()
+                .collect();
+            b.emit(CfgInst::OpaqueCompute {
+                dst: op.results.first().cloned(),
+                mnemonic: op.name.clone(),
+                uses,
+            });
+        }
+        "memref.alloc" => {
+            if let Some(dst) = op.results.first() {
+                let (st_elems, eb, space) = match find_last_memref_type_info(&op.sig_raw) {
+                    Some(info) => info,
+                    None => (Some(1024), 2, "ub".to_string()),
+                };
+                let nbytes = st_elems.map_or(1024, |v| v) * eb;
+                let mut uses = Vec::new();
+                let off_e = if !op.operands.is_empty() {
+                    b.sym_tok(&op.operands[0], &mut uses)
+                } else if let Some(off_c) = extract_attr_int(&meta, "offset") {
+                    SymExpr::Const(off_c)
+                } else {
+                    SymExpr::Const(0)
+                };
+                b.mem_env.insert(
+                    dst.clone(),
+                    MemRefDesc {
+                        space: space.clone(),
+                        buffer: dst.trim_start_matches('%').to_string(),
+                        byte_offset: off_e.clone(),
+                        byte_len: SymExpr::Const(nbytes),
+                        elem_bytes: eb,
+                        row_count: None,
+                        row_stride_elems: None,
+                    },
+                );
+            }
+        }
+        "memref.subview" | "memref.reinterpret_cast" => {
+            if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
+                let base_v = match b.mem_env.get(src).cloned() {
+                    Some(m) => m,
+                    None => MemRefDesc {
+                        space: "gm".to_string(),
+                        buffer: "unknown".to_string(),
+                        byte_offset: SymExpr::Const(0),
+                        byte_len: SymExpr::Const(32),
+                        elem_bytes: 2,
+                        row_count: None,
+                        row_stride_elems: None,
+                    },
+                };
+                let mut uses = Vec::new();
+                let elem_off = if op.operands.len() >= 2 {
+                    b.sym_tok(&op.operands[1], &mut uses)
+                } else {
+                    SymExpr::Const(0)
+                };
+                let (st_elems, eb, _) = match find_last_memref_type_info(&op.sig_raw) {
+                    Some(info) => info,
+                    None => (Some(16), base_v.elem_bytes, base_v.space.clone()),
+                };
+                let elem_cnt = if op.operands.len() >= 3 {
+                    b.sym_tok(&op.operands[2], &mut uses)
+                } else {
+                    SymExpr::Const(st_elems.map_or(16, |v| v))
+                };
+                b.mem_env.insert(
+                    dst.clone(),
+                    MemRefDesc {
+                        space: base_v.space,
+                        buffer: base_v.buffer,
+                        byte_offset: SymExpr::add(
+                            base_v.byte_offset,
+                            SymExpr::mul(elem_off, SymExpr::Const(eb)),
+                        ),
+                        byte_len: SymExpr::mul(elem_cnt, SymExpr::Const(eb)),
+                        elem_bytes: eb,
+                        row_count: None,
+                        row_stride_elems: None,
+                    },
+                );
+            }
+        }
+        "hivm.hir.copy" => {
+            if op.operands.len() >= 2 {
+                if let (Some(sv), Some(dv)) = (
+                    b.mem_env.get(&op.operands[0]).cloned(),
+                    b.mem_env.get(&op.operands[1]).cloned(),
+                ) {
+                    if sv.space == "gm" || dv.space == "gm" {
+                        let pipe = if sv.space == "gm" { "PIPE_MTE2" } else { "PIPE_MTE3" };
+                        b.emit_dma_pair(&sv, &dv, pipe, meta.contains("pad_mode"), meta.contains("atomic"));
+                    } else {
+                        b.emit_hivm_compute("hivm.hir.copy", &[op.operands[0].clone()], &op.operands[1]);
+                    }
+                }
+            }
+        }
+        "hivm.hir.load" | "hivm.hir.store" => {
+            if op.operands.len() >= 2 {
+                let is_load = op.name == "hivm.hir.load";
+                let padded = meta.contains("pad_mode");
+                let is_atomic = meta.contains("atomic");
+                if let (Some(sv), Some(dv)) = (
+                    b.mem_env.get(&op.operands[0]).cloned(),
+                    b.mem_env.get(&op.operands[1]).cloned(),
+                ) {
+                    let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
+                    b.emit_dma_pair(&sv, &dv, pipe, padded, is_atomic);
+                }
+            }
+        }
+        "hivm.hir.set_flag" | "hivm.hir.wait_flag" => {
+            let pipes = extract_pipe_tokens(&meta);
+            if pipes.len() >= 2 {
+                let src_p = pipes[0].clone();
+                let dst_p = pipes[1].clone();
+                let ev_id = extract_event_id(&meta);
+                let lag = if meta.contains("lag_stage") { -1 } else { 0 };
+                let kind = if op.name == "hivm.hir.set_flag" {
+                    SyncKind::Signal
+                } else {
+                    SyncKind::Wait
+                };
+                b.op_counter += 1;
+                let op_id = b.op_counter;
+                b.emit(CfgInst::SyncEvent {
+                    op_id,
+                    kind,
+                    src_unit: src_p.clone(),
+                    dst_unit: dst_p.clone(),
+                    channel: format!("{}_{}_ev{}", src_p, dst_p, ev_id),
+                    slot_index: None,
+                    sem_class: "hard_event".to_string(),
+                    flag_id: ev_id,
+                    mode_id: 0,
+                    explicit_lag: lag,
+                    inst_guard: BoolExpr::Lit(true),
+                    uses: Vec::new(),
+                });
+            }
+        }
+        "hivm.hir.sync_block_set" | "hivm.hir.sync_block_wait" => {
+            let pipes = extract_pipe_tokens(&meta);
+            let pipe_v = match pipes.first() {
+                Some(p) => p.clone(),
+                None => "PIPE_MTE3".to_string(),
+            };
+            let mode_v = extract_attr_int(&meta, "mode").map_or(2, |v| v);
+            let flag_v = extract_attr_int(&meta, "flag").map_or(0, |v| v);
+            let is_sig = op.name == "hivm.hir.sync_block_set";
+            b.op_counter += 1;
+            let op_id = b.op_counter;
+            b.emit(CfgInst::SyncEvent {
+                op_id,
+                kind: if is_sig {
+                    SyncKind::Signal
+                } else {
+                    SyncKind::Wait
+                },
+                src_unit: if is_sig {
+                    pipe_v.clone()
+                } else {
+                    "CROSSCORE".to_string()
+                },
+                dst_unit: if is_sig {
+                    "CROSSCORE".to_string()
+                } else {
+                    pipe_v
+                },
+                channel: format!("cc_m{}_f{}", mode_v, flag_v),
+                slot_index: None,
+                sem_class: "crosscore_flag".to_string(),
+                flag_id: flag_v,
+                mode_id: mode_v,
+                explicit_lag: 0,
+                inst_guard: BoolExpr::Lit(true),
+                uses: Vec::new(),
+            });
+        }
+        "scf.for" => {
+            if op.operands.len() >= 3 {
+                if let Some(reg) = op.regions.first() {
+                    let mut uses = Vec::new();
+                    let lb_e = b.sym_tok(&op.operands[0], &mut uses);
+                    let ub_e = b.sym_tok(&op.operands[1], &mut uses);
+                    let st_e = b.sym_tok(&op.operands[2], &mut uses);
+                    let st_val = match st_e {
+                        SymExpr::Const(v) if v > 0 => v,
+                        _ => {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: "Non-constant scf.for step".to_string(),
+                            });
+                            return Ok(());
+                        }
+                    };
+                    let depth = b.active_loop_stack.len();
+                    let iv_name = if depth == 0 {
+                        "step".to_string()
+                    } else {
+                        format!("step_{}", depth)
+                    };
+                    let parent_hdr = b.active_loop_stack.last().map(|(h, _)| *h);
+                    let hdr_bb = b.new_block("for_hdr");
+                    let body_bb = b.new_block("for_body");
+                    let exit_bb = b.new_block("for_exit");
+
+                    b.blocks[b.cur_bb].term = Terminator::Jump(hdr_bb);
+                    let span = SymExpr::sub(ub_e.clone(), lb_e.clone());
+                    let trip = if st_val == 1 {
+                        span
+                    } else {
+                        SymExpr::CeilDiv(Box::new(span), st_val)
+                    };
+                    b.blocks[hdr_bb].term = Terminator::Branch {
+                        cond_reg: None,
+                        cond_expr: BoolExpr::Cmp {
+                            op: CmpOp::Lt,
+                            lhs: Box::new(SymExpr::Var(iv_name.clone())),
+                            rhs: Box::new(trip),
+                        },
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    };
+
+                    b.cur_bb = body_bb;
+                    if let Some((iv_ssa, iv_ty)) = reg.args.first() {
+                        if let Some(bits) = parse_narrow_mlir_int_bits(iv_ty) {
+                            b.narrow_int_env.insert(
+                                iv_ssa.clone(),
+                                (
+                                    SymExpr::Var(iv_ssa.clone()),
+                                    bits,
+                                    format!("mlir:scf.for:{}", iv_ssa),
+                                ),
+                            );
+                        }
+                        b.emit(CfgInst::AssignSym {
+                            dst: iv_ssa.clone(),
+                            expr: SymExpr::add(
+                                lb_e.clone(),
+                                SymExpr::mul(
+                                    SymExpr::Var(iv_name.clone()),
+                                    SymExpr::Const(st_val),
+                                ),
+                            ),
+                            uses,
+                        });
+                    }
+                    let start_blk_idx = hdr_bb;
+                    b.active_loop_stack.push((hdr_bb, iv_name.clone()));
+                    for child in &reg.ops {
+                        lower_generic_op(child, b)?;
+                    }
+                    let _ = b.active_loop_stack.pop();
+                    let latch_bb = b.cur_bb;
+                    b.blocks[latch_bb].term = Terminator::Jump(hdr_bb);
+
+                    let mut body_set = BTreeSet::new();
+                    for bid in start_blk_idx..=latch_bb {
+                        if bid != exit_bb {
+                            body_set.insert(bid);
+                        }
+                    }
+                    b.structured_loops.push(StructuredLoopHint {
+                        header: hdr_bb,
+                        body_blocks: body_set,
+                        iv_var: iv_name,
+                        lower_bound: lb_e,
+                        upper_bound: ub_e,
+                        step: st_val,
+                        parent_header: parent_hdr,
+                    });
+                    b.cur_bb = exit_bb;
+                }
+            }
+        }
+        "scf.if" => {
+            if let Some(cond_ssa) = op.operands.first() {
+                let pred_bb = b.cur_bb;
+                let then_bb = b.new_block("if_then");
+                let has_else = op.regions.len() >= 2 && !op.regions[1].ops.is_empty();
+                let else_bb = if has_else {
+                    b.new_block("if_else")
+                } else {
+                    0
+                };
+                let merge_bb = b.new_block("if_merge");
+                let actual_else = if has_else { else_bb } else { merge_bb };
+                b.blocks[pred_bb].term = Terminator::Branch {
+                    cond_reg: Some(cond_ssa.clone()),
+                    cond_expr: BoolExpr::Var(cond_ssa.clone()),
+                    then_bb,
+                    else_bb: actual_else,
+                };
+                b.cur_bb = then_bb;
+                if let Some(r0) = op.regions.first() {
+                    for child in &r0.ops {
+                        lower_generic_op(child, b)?;
+                    }
+                }
+                b.blocks[b.cur_bb].term = Terminator::Jump(merge_bb);
+                if has_else {
+                    b.cur_bb = else_bb;
+                    for child in &op.regions[1].ops {
+                        lower_generic_op(child, b)?;
+                    }
+                    b.blocks[b.cur_bb].term = Terminator::Jump(merge_bb);
+                }
+                b.cur_bb = merge_bb;
+            }
+        }
+        other => {
+            if other.starts_with("hivm.hir.v")
+                || other.starts_with("hivm.hir.mmad")
+                || other.starts_with("hivm.hir.matmul")
+                || other.starts_with("hivm.hir.fixpipe")
+            {
+                if !op.operands.is_empty() {
+                    let out_reg = &op.operands[op.operands.len() - 1];
+                    let in_regs = &op.operands[..op.operands.len() - 1];
+                    b.emit_hivm_compute(other, in_regs, out_reg);
+                }
+            } else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Unrecognized generic MLIR operation: {}", other),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_generic_mlir_to_cfg(
+    cleaned: &str,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+) -> Result<CfgProgram, String> {
+    let mut parser = GenericParser {
+        bytes: cleaned.as_bytes(),
+        pos: 0,
+    };
+    let root_op = parser.parse_op()?;
+    let mut builder = MlirCfgBuilder::new(contract, arch);
+    lower_generic_op(&root_op, &mut builder)?;
+    Ok(builder.finish())
+}
+
+enum ScopeFrame {
+    Loop {
+        hdr_bb: BlockId,
+        exit_bb: BlockId,
+        start_blk: BlockId,
+        iv_name: String,
+        lb: SymExpr,
+        ub: SymExpr,
+        step: i64,
+        parent_hdr: Option<BlockId>,
+        iter_arg_phis: Vec<String>,
+        yield_regs: Vec<String>,
+    },
+    IfThen {
+        pred_bb: BlockId,
+        cond_ssa: String,
+        then_bb: BlockId,
+        merge_bb: BlockId,
+    },
+    IfElse {
+        merge_bb: BlockId,
+    },
+}
+
+fn is_compiler_diagnostic_line(ln: &str) -> bool {
+    ln.starts_with("bisheng:")
+        || ln.starts_with("warning:")
+        || ln.starts_with("loc(")
+        || ln.ends_with("warning generated.")
+        || ln.ends_with("warnings generated.")
+}
+
+fn line_brace_delta(ln: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_str = false;
+    let bytes = ln.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_str {
+            if ch == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if ch == b'"' {
+                in_str = false;
+            }
+        } else if ch == b'"' {
+            in_str = true;
+        } else if ch == b'{' {
+            delta += 1;
+        } else if ch == b'}' {
+            delta -= 1;
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn join_pretty_mlir_lines(cleaned: &str, target_kernel: &str) -> Vec<String> {
+    let raw_lines: Vec<String> = cleaned
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !is_compiler_diagnostic_line(l))
+        .collect();
+    let mut merged = Vec::new();
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let ln = &raw_lines[i];
+        if ln.starts_with("func.func ") && !ln.ends_with('{') {
+            let mut buf = vec![ln.clone()];
+            i += 1;
+            while i < raw_lines.len() {
+                buf.push(raw_lines[i].clone());
+                if raw_lines[i].ends_with('{') {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            merged.push(buf.join(" "));
+        } else {
+            merged.push(ln.clone());
+            i += 1;
+        }
+    }
+
+    let mut func_blocks: Vec<(String, bool, Vec<String>)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < merged.len() {
+        let ln = &merged[idx];
+        if let Some((fname, _)) = extract_pretty_func_header(ln) {
+            let is_host = ln.contains("#hacc.function_kind<HOST>");
+            let mut depth = line_brace_delta(ln);
+            let mut blk = vec![ln.clone()];
+            idx += 1;
+            while idx < merged.len() && depth > 0 {
+                depth += line_brace_delta(&merged[idx]);
+                blk.push(merged[idx].clone());
+                idx += 1;
+            }
+            func_blocks.push((fname, is_host, blk));
+        } else {
+            idx += 1;
+        }
+    }
+
+    let device_funcs: Vec<&(String, bool, Vec<String>)> =
+        func_blocks.iter().filter(|(_, is_host, _)| !*is_host).collect();
+    if device_funcs.is_empty() {
+        return merged;
+    }
+    if let Some((_, _, chosen)) = device_funcs
+        .iter()
+        .rev()
+        .find(|(fname, _, _)| fname == target_kernel)
+    {
+        return chosen.clone();
+    }
+    match device_funcs.last() {
+        Some((_, _, chosen)) => chosen.clone(),
+        None => merged,
+    }
+}
+
+fn extract_pretty_func_header(ln: &str) -> Option<(String, Vec<(String, String)>)> {
+    let fpos = ln.find("func.func ")?;
+    let after = &ln[fpos + 10..];
+    let at_pos = after.find('@')?;
+    let after_at = &after[at_pos + 1..];
+    let open_p = after_at.find('(')?;
+    let name = after_at[..open_p].trim().to_string();
+    let mut depth = 0i32;
+    let mut close_p = None;
+    for (idx, ch) in after_at[open_p..].char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                close_p = Some(open_p + idx);
+                break;
+            }
+        }
+    }
+    let end_p = close_p?;
+    let arg_blob = &after_at[open_p + 1..end_p];
+    let mut args = Vec::new();
+    for piece in split_top_level_commas(arg_blob) {
+        if let Some(colon) = piece.find(':') {
+            args.push((
+                piece[..colon].trim().to_string(),
+                piece[colon + 1..].trim().to_string(),
+            ));
+        }
+    }
+    Some((name, args))
+}
+
+fn extract_bracket_list(s: &str, key: &str) -> Option<String> {
+    let pos = s.find(key)?;
+    let after = &s[pos + key.len()..];
+    let open_b = after.find('[')?;
+    let rest = &after[open_b + 1..];
+    let close_b = rest.find(']')?;
+    Some(rest[..close_b].trim().to_string())
+}
+
+fn extract_positional_brackets(s: &str) -> Vec<Vec<String>> {
+    let head = match s.find(':') {
+        Some(c) => &s[..c],
+        None => s,
+    };
+    let mut groups = Vec::new();
+    let mut cur = head;
+    while let Some(ob) = cur.find('[') {
+        let rest = &cur[ob + 1..];
+        match rest.find(']') {
+            Some(cb) => {
+                let items: Vec<String> = rest[..cb]
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                groups.push(items);
+                cur = &rest[cb + 1..];
+            }
+            None => break,
+        }
+    }
+    groups
+}
+
+fn extract_ins_outs(ln: &str) -> Option<(Vec<String>, String)> {
+    let ins_pos = ln.find("ins(")?;
+    let after_ins = &ln[ins_pos + 4..];
+    let ins_close = after_ins.find(')')?;
+    let ins_blob = &after_ins[..ins_close];
+    let ins_left = match ins_blob.find(':') {
+        Some(c) => &ins_blob[..c],
+        None => ins_blob,
+    };
+    let in_regs: Vec<String> = ins_left
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with('%'))
+        .collect();
+
+    let after_ins_full = &after_ins[ins_close + 1..];
+    let outs_pos = after_ins_full.find("outs(")?;
+    let after_outs = &after_ins_full[outs_pos + 5..];
+    let outs_close = after_outs.find(')')?;
+    let outs_blob = &after_outs[..outs_close];
+    let out_reg = match outs_blob.find(':') {
+        Some(c) => outs_blob[..c].trim().to_string(),
+        None => outs_blob.trim().to_string(),
+    };
+    Some((in_regs, out_reg))
+}
+
+fn extract_sync_related_args(
+    ln: &str,
+    const_env: &BTreeMap<String, i64>,
+) -> Option<(i64, i64, i64, i64)> {
+    let pos = ln.find("sync_related_args(")?;
+    let after = &ln[pos + 18..];
+    let close_p = after.find(')')?;
+    let blob = &after[..close_p];
+    let left = match blob.find(':') {
+        Some(c) => &blob[..c],
+        None => blob,
+    };
+    let toks: Vec<&str> = left.split(',').map(|s| s.trim()).collect();
+    if toks.len() < 4 {
+        return None;
+    }
+    let resolve_one = |t: &str| -> Option<i64> {
+        if let Ok(v) = t.parse::<i64>() {
+            Some(v)
+        } else {
+            const_env.get(t).copied()
+        }
+    };
+    Some((
+        resolve_one(toks[0])?,
+        resolve_one(toks[1])?,
+        resolve_one(toks[2])?,
+        resolve_one(toks[3])?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AffineTok {
+    Num(i64),
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    LParen,
+    RParen,
+    FloorDiv,
+    CeilDiv,
+    Mod,
+}
+
+fn tokenize_affine_expr(s: &str) -> Result<Vec<AffineTok>, String> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+        } else if ch == b'+' {
+            out.push(AffineTok::Plus);
+            i += 1;
+        } else if ch == b'-' {
+            out.push(AffineTok::Minus);
+            i += 1;
+        } else if ch == b'*' {
+            out.push(AffineTok::Star);
+            i += 1;
+        } else if ch == b'(' {
+            out.push(AffineTok::LParen);
+            i += 1;
+        } else if ch == b')' {
+            out.push(AffineTok::RParen);
+            i += 1;
+        } else if ch.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num_s = std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?;
+            let v = num_s.parse::<i64>().map_err(|e| e.to_string())?;
+            out.push(AffineTok::Num(v));
+        } else if ch.is_ascii_alphabetic() || ch == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let id = std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?;
+            match id {
+                "floordiv" => out.push(AffineTok::FloorDiv),
+                "ceildiv" => out.push(AffineTok::CeilDiv),
+                "mod" => out.push(AffineTok::Mod),
+                _ => out.push(AffineTok::Ident(id.to_string())),
+            }
+        } else {
+            return Err(format!("Unexpected character in affine_map: '{}'", ch as char));
+        }
+    }
+    Ok(out)
+}
+
+struct AffineParser<'a> {
+    toks: &'a [AffineTok],
+    pos: usize,
+    env: &'a BTreeMap<String, SymExpr>,
+}
+
+impl<'a> AffineParser<'a> {
+    fn peek(&self) -> Option<&'a AffineTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn parse_expr(&mut self) -> Result<SymExpr, String> {
+        let mut lhs = self.parse_term()?;
+        while let Some(tk) = self.peek() {
+            match tk {
+                AffineTok::Plus => {
+                    self.pos += 1;
+                    let rhs = self.parse_term()?;
+                    lhs = SymExpr::add(lhs, rhs);
+                }
+                AffineTok::Minus => {
+                    self.pos += 1;
+                    let rhs = self.parse_term()?;
+                    lhs = SymExpr::sub(lhs, rhs);
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self) -> Result<SymExpr, String> {
+        let mut lhs = self.parse_unary()?;
+        while let Some(tk) = self.peek() {
+            match tk {
+                AffineTok::Star => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    lhs = SymExpr::mul(lhs, rhs);
+                }
+                AffineTok::FloorDiv => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    lhs = match rhs {
+                        SymExpr::Const(1) => lhs,
+                        SymExpr::Const(d) if d > 0 => SymExpr::FloorDiv(Box::new(lhs), d),
+                        other => SymExpr::SymDiv(Box::new(lhs), Box::new(other)),
+                    };
+                }
+                AffineTok::CeilDiv => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    lhs = match rhs {
+                        SymExpr::Const(1) => lhs,
+                        SymExpr::Const(d) if d > 0 => SymExpr::CeilDiv(Box::new(lhs), d),
+                        other => {
+                            let adj = SymExpr::sub(
+                                SymExpr::add(lhs, other.clone()),
+                                SymExpr::Const(1),
+                            );
+                            SymExpr::SymDiv(Box::new(adj), Box::new(other))
+                        }
+                    };
+                }
+                AffineTok::Mod => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    lhs = match rhs {
+                        SymExpr::Const(1) => SymExpr::Const(0),
+                        SymExpr::Const(d) if d > 0 => SymExpr::Mod(Box::new(lhs), d),
+                        other => SymExpr::SymMod(Box::new(lhs), Box::new(other)),
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<SymExpr, String> {
+        match self.peek() {
+            Some(AffineTok::Minus) => {
+                self.pos += 1;
+                let inner = self.parse_unary()?;
+                Ok(SymExpr::sub(SymExpr::Const(0), inner))
+            }
+            Some(AffineTok::LParen) => {
+                self.pos += 1;
+                let inner = self.parse_expr()?;
+                match self.peek() {
+                    Some(AffineTok::RParen) => {
+                        self.pos += 1;
+                        Ok(inner)
+                    }
+                    _ => Err("Unclosed parenthesis in affine_map".to_string()),
+                }
+            }
+            Some(AffineTok::Num(v)) => {
+                self.pos += 1;
+                Ok(SymExpr::Const(*v))
+            }
+            Some(AffineTok::Ident(name)) => {
+                self.pos += 1;
+                match self.env.get(name) {
+                    Some(e) => Ok(e.clone()),
+                    None => Err(format!("Unbound affine symbol '{}'", name)),
+                }
+            }
+            other => Err(format!("Unexpected affine token: {:?}", other)),
+        }
+    }
+}
+
+fn strip_enclosing_tuple_parens(s: &str) -> &str {
+    let t = s.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        return t;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in t.char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 && idx + 1 < t.len() {
+                return t;
+            }
+        }
+    }
+    t[1..t.len() - 1].trim()
+}
+
+fn parse_paren_and_bracket_items(s: &str) -> (Vec<String>, Vec<String>) {
+    let mut parens = Vec::new();
+    let mut brackets = Vec::new();
+    if let (Some(op), Some(cp)) = (s.find('('), s.find(')')) {
+        if cp >= op {
+            for item in s[op + 1..cp].split(',') {
+                let it = item.trim();
+                if !it.is_empty() {
+                    parens.push(it.to_string());
+                }
+            }
+        }
+    }
+    if let (Some(ob), Some(cb)) = (s.find('['), s.find(']')) {
+        if cb >= ob {
+            for item in s[ob + 1..cb].split(',') {
+                let it = item.trim();
+                if !it.is_empty() {
+                    brackets.push(it.to_string());
+                }
+            }
+        }
+    }
+    (parens, brackets)
+}
+
+fn eval_affine_rhs(
+    rhs: &str,
+    b: &MlirCfgBuilder<'_>,
+    uses: &mut Vec<String>,
+) -> Result<SymExpr, String> {
+    let kind = if rhs.starts_with("affine.apply ") {
+        "apply"
+    } else if rhs.starts_with("affine.min ") {
+        "min"
+    } else if rhs.starts_with("affine.max ") {
+        "max"
+    } else {
+        return Err(format!("Unsupported affine operation: {}", rhs));
+    };
+    let map_pos = rhs
+        .find("affine_map<")
+        .ok_or_else(|| format!("Missing affine_map in '{}'", rhs))?;
+    let after_map = &rhs[map_pos + 11..];
+    let bytes = after_map.as_bytes();
+    let mut close_gt = None;
+    for idx in 0..bytes.len() {
+        if bytes[idx] == b'>' && (idx == 0 || bytes[idx - 1] != b'-') {
+            close_gt = Some(idx);
+            break;
+        }
+    }
+    let end_gt = close_gt.ok_or_else(|| format!("Unclosed affine_map in '{}'", rhs))?;
+    let map_spec = &after_map[..end_gt];
+    let call_tail = match after_map[end_gt + 1..].find(':') {
+        Some(c) => after_map[end_gt + 1..end_gt + 1 + c].trim(),
+        None => after_map[end_gt + 1..].trim(),
+    };
+
+    let arrow_pos = map_spec
+        .find("->")
+        .ok_or_else(|| format!("Missing '->' in affine_map '{}'", map_spec))?;
+    let params_part = map_spec[..arrow_pos].trim();
+    let results_part = strip_enclosing_tuple_parens(&map_spec[arrow_pos + 2..]);
+
+    let (d_names, s_names) = parse_paren_and_bracket_items(params_part);
+    let (d_toks, s_toks) = parse_paren_and_bracket_items(call_tail);
+
+    let mut env = BTreeMap::new();
+    for (idx, dn) in d_names.iter().enumerate() {
+        if let Some(dt) = d_toks.get(idx) {
+            env.insert(dn.clone(), b.sym_tok(dt, uses));
+        }
+    }
+    for (idx, sn) in s_names.iter().enumerate() {
+        if let Some(st) = s_toks.get(idx) {
+            env.insert(sn.clone(), b.sym_tok(st, uses));
+        }
+    }
+
+    let expr_pieces = split_top_level_commas(results_part);
+    if expr_pieces.is_empty() {
+        return Err(format!("Empty affine_map result in '{}'", rhs));
+    }
+    let mut evaluated = Vec::with_capacity(expr_pieces.len());
+    for piece in &expr_pieces {
+        let toks = tokenize_affine_expr(piece)?;
+        let mut ap = AffineParser {
+            toks: &toks,
+            pos: 0,
+            env: &env,
+        };
+        let e = ap.parse_expr()?;
+        evaluated.push(e);
+    }
+
+    let mut iter = evaluated.into_iter();
+    let first = match iter.next() {
+        Some(f) => f,
+        None => return Err("Empty affine expressions".to_string()),
+    };
+    if kind == "apply" {
+        return Ok(first);
+    }
+    let mut acc = first;
+    for nxt in iter {
+        acc = match (&acc, &nxt) {
+            (SymExpr::Const(a), SymExpr::Const(c)) => {
+                if kind == "min" {
+                    SymExpr::Const((*a).min(*c))
+                } else {
+                    SymExpr::Const((*a).max(*c))
+                }
+            }
+            _ => {
+                let cmp_op = if kind == "min" { CmpOp::Le } else { CmpOp::Ge };
+                SymExpr::Ite {
+                    cond: Box::new(BoolExpr::Cmp {
+                        op: cmp_op,
+                        lhs: Box::new(acc.clone()),
+                        rhs: Box::new(nxt.clone()),
+                    }),
+                    then_val: Box::new(acc),
+                    else_val: Box::new(nxt),
+                }
+            }
+        };
+    }
+    Ok(acc)
+}
+
+pub fn parse_mlir_to_cfg(
+    text: &str,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+) -> Result<CfgProgram, String> {
+    let cleaned = strip_mlir_comments(text);
+    let trimmed = cleaned.trim_start();
+    if trimmed.starts_with("\"builtin.module\"") || trimmed.starts_with("\"func.func\"") {
+        return parse_generic_mlir_to_cfg(trimmed, contract, arch);
+    }
+
+    let lines = join_pretty_mlir_lines(&cleaned, &contract.kernel_name);
+    let mut b = MlirCfgBuilder::new(contract, arch);
+    let mut scopes: Vec<ScopeFrame> = Vec::new();
+    let mut init_tmp_counter = 0usize;
+    let mut in_func = false;
+
+    for ln in &lines {
+        if ln.starts_with("module") {
+            continue;
+        }
+        if let Some((fname, fargs)) = extract_pretty_func_header(ln) {
+            b.kernel_name = fname;
+            b.bind_func_arguments(&fargs);
+            in_func = true;
+            continue;
+        }
+        if !in_func {
+            continue;
+        }
+        if let Some(after_y) = ln.strip_prefix("scf.yield") {
+            let y_trim = after_y.trim();
+            if !y_trim.is_empty() {
+                let y_left = match y_trim.find(':') {
+                    Some(c) => y_trim[..c].trim(),
+                    None => y_trim,
+                };
+                if let Some(ScopeFrame::Loop { yield_regs, .. }) = scopes.last_mut() {
+                    *yield_regs = split_top_level_commas(y_left);
+                }
+            }
+            continue;
+        }
+        if ln.starts_with("return")
+            || ln.starts_with("annotation.mark")
+            || ln.starts_with("hivm.hir.set_mask_norm")
+            || ln.starts_with("hivm.hir.debug")
+            || ln.starts_with("hfusion.print")
+            || ln.starts_with("hivm.hir.sync_block_lock")
+            || ln.starts_with("hivm.hir.sync_block_unlock")
+        {
+            continue;
+        }
+
+        if ln.starts_with("} else {") {
+            if let Some(ScopeFrame::IfThen {
+                pred_bb,
+                cond_ssa,
+                then_bb,
+                merge_bb,
+            }) = scopes.pop()
+            {
+                let then_end = b.cur_bb;
+                b.blocks[then_end].term = Terminator::Jump(merge_bb);
+                let else_bb = b.new_block("if_else");
+                b.blocks[pred_bb].term = Terminator::Branch {
+                    cond_reg: Some(cond_ssa.clone()),
+                    cond_expr: BoolExpr::Var(cond_ssa),
+                    then_bb,
+                    else_bb,
+                };
+                b.cur_bb = else_bb;
+                scopes.push(ScopeFrame::IfElse { merge_bb });
+            }
+            continue;
+        }
+
+        if ln == "}" || ln.starts_with("} {") {
+            if let Some(frame) = scopes.pop() {
+                match frame {
+                    ScopeFrame::Loop {
+                        hdr_bb,
+                        exit_bb,
+                        start_blk,
+                        iv_name,
+                        lb,
+                        ub,
+                        step,
+                        parent_hdr,
+                        iter_arg_phis,
+                        yield_regs,
+                    } => {
+                        let latch_bb = b.cur_bb;
+                        for (p_idx, phi_dst) in iter_arg_phis.iter().enumerate() {
+                            if let Some(y_reg) = yield_regs.get(p_idx) {
+                                let y_clean = y_reg.trim().to_string();
+                                for phi in &mut b.blocks[hdr_bb].phis {
+                                    if &phi.dst == phi_dst {
+                                        phi.incoming.push((latch_bb, y_clean.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        b.blocks[latch_bb].term = Terminator::Jump(hdr_bb);
+                        let _ = b.active_loop_stack.pop();
+                        let mut body_set = BTreeSet::new();
+                        for bid in start_blk..=latch_bb {
+                            if bid != exit_bb {
+                                body_set.insert(bid);
+                            }
+                        }
+                        b.structured_loops.push(StructuredLoopHint {
+                            header: hdr_bb,
+                            body_blocks: body_set,
+                            iv_var: iv_name,
+                            lower_bound: lb,
+                            upper_bound: ub,
+                            step,
+                            parent_header: parent_hdr,
+                        });
+                        b.cur_bb = exit_bb;
+                    }
+                    ScopeFrame::IfThen { merge_bb, .. } | ScopeFrame::IfElse { merge_bb } => {
+                        let end_bb = b.cur_bb;
+                        b.blocks[end_bb].term = Terminator::Jump(merge_bb);
+                        b.cur_bb = merge_bb;
+                    }
+                }
+            } else {
+                in_func = false;
+            }
+            continue;
+        }
+
+        if let Some(for_pos) = ln.find("scf.for ") {
+            let after_for = ln[for_pos + 8..].trim_end_matches('{').trim();
+            if let (Some(eq_p), Some(to_p), Some(st_p)) = (
+                after_for.find('='),
+                after_for.find(" to "),
+                after_for.find(" step "),
+            ) {
+                let iv_ssa = after_for[..eq_p].trim().to_string();
+                let lb_tok = after_for[eq_p + 1..to_p].trim();
+                let ub_tok = after_for[to_p + 4..st_p].trim();
+                let rest_step = after_for[st_p + 6..].trim();
+                let st_tok = rest_step
+                    .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                    .next()
+                    .map_or("1", |v| v);
+
+                let mut uses = Vec::new();
+                let lb_e = b.sym_tok(lb_tok, &mut uses);
+                let ub_e = b.sym_tok(ub_tok, &mut uses);
+                let st_e = b.sym_tok(st_tok, &mut uses);
+                let st_val = match st_e {
+                    SymExpr::Const(v) if v > 0 => v,
+                    _ => {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!("Non-constant scf.for step in '{}'", ln),
+                        });
+                        continue;
+                    }
+                };
+
+                let mut iter_pairs: Vec<(String, String)> = Vec::new();
+                if let Some(ia_pos) = after_for.find("iter_args(") {
+                    let ia_after = &after_for[ia_pos + 10..];
+                    let mut p_depth = 1i32;
+                    let mut ia_end = None;
+                    for (c_idx, ch) in ia_after.char_indices() {
+                        if ch == '(' {
+                            p_depth += 1;
+                        } else if ch == ')' {
+                            p_depth -= 1;
+                            if p_depth == 0 {
+                                ia_end = Some(c_idx);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(end_idx) = ia_end {
+                        for piece in split_top_level_commas(&ia_after[..end_idx]) {
+                            if let Some(peq) = piece.find('=') {
+                                let p_dst = piece[..peq].trim().to_string();
+                                let p_init = piece[peq + 1..].trim().to_string();
+                                iter_pairs.push((p_dst, p_init));
+                            }
+                        }
+                    }
+                }
+
+                let pre_bb = b.cur_bb;
+                let mut resolved_iter_phis = Vec::new();
+                let mut hdr_phis = Vec::new();
+                for (p_dst, p_init) in iter_pairs {
+                    let init_reg = if p_init.starts_with('%') {
+                        p_init
+                    } else {
+                        init_tmp_counter += 1;
+                        let tmp_r = format!("%__for_init_{}", init_tmp_counter);
+                        let mut i_uses = Vec::new();
+                        let ie = b.sym_tok(&p_init, &mut i_uses);
+                        b.emit(CfgInst::AssignSym {
+                            dst: tmp_r.clone(),
+                            expr: ie,
+                            uses: i_uses,
+                        });
+                        tmp_r
+                    };
+                    resolved_iter_phis.push(p_dst.clone());
+                    hdr_phis.push(PhiNode {
+                        dst: p_dst,
+                        incoming: vec![(pre_bb, init_reg)],
+                    });
+                }
+
+                let depth = b.active_loop_stack.len();
+                let iv_name = if depth == 0 {
+                    "step".to_string()
+                } else {
+                    format!("step_{}", depth)
+                };
+                let parent_hdr = b.active_loop_stack.last().map(|(h, _)| *h);
+                let hdr_bb = b.new_block("for_hdr");
+                let body_bb = b.new_block("for_body");
+                let exit_bb = b.new_block("for_exit");
+
+                b.blocks[hdr_bb].phis = hdr_phis;
+                b.blocks[pre_bb].term = Terminator::Jump(hdr_bb);
+                let span = SymExpr::sub(ub_e.clone(), lb_e.clone());
+                let trip = if st_val == 1 {
+                    span
+                } else {
+                    SymExpr::CeilDiv(Box::new(span), st_val)
+                };
+                b.blocks[hdr_bb].term = Terminator::Branch {
+                    cond_reg: None,
+                    cond_expr: BoolExpr::Cmp {
+                        op: CmpOp::Lt,
+                        lhs: Box::new(SymExpr::Var(iv_name.clone())),
+                        rhs: Box::new(trip),
+                    },
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                };
+                b.cur_bb = body_bb;
+                if let Some((_, ty_tail)) = rest_step.rsplit_once(':') {
+                    if !ty_tail.contains(')') {
+                        if let Some(bits) = parse_narrow_mlir_int_bits(ty_tail) {
+                            b.narrow_int_env.insert(
+                                iv_ssa.clone(),
+                                (
+                                    SymExpr::Var(iv_ssa.clone()),
+                                    bits,
+                                    format!("mlir:scf.for:{}", iv_ssa),
+                                ),
+                            );
+                        }
+                    }
+                }
+                b.emit(CfgInst::AssignSym {
+                    dst: iv_ssa,
+                    expr: SymExpr::add(
+                        lb_e.clone(),
+                        SymExpr::mul(SymExpr::Var(iv_name.clone()), SymExpr::Const(st_val)),
+                    ),
+                    uses,
+                });
+                b.active_loop_stack.push((hdr_bb, iv_name.clone()));
+                scopes.push(ScopeFrame::Loop {
+                    hdr_bb,
+                    exit_bb,
+                    start_blk: hdr_bb,
+                    iv_name,
+                    lb: lb_e,
+                    ub: ub_e,
+                    step: st_val,
+                    parent_hdr,
+                    iter_arg_phis: resolved_iter_phis,
+                    yield_regs: Vec::new(),
+                });
+                continue;
+            }
+            b.emit(CfgInst::UnsupportedEffect {
+                reason: format!("Malformed scf.for: {}", ln),
+            });
+            continue;
+        }
+
+        if let Some(if_pos) = ln.find("scf.if ") {
+            let after_if = ln[if_pos + 7..].trim();
+            let cond_ssa = after_if
+                .split(|c: char| c.is_ascii_whitespace() || c == '{')
+                .next()
+                .map_or("", |v| v)
+                .to_string();
+            let pred_bb = b.cur_bb;
+            let then_bb = b.new_block("if_then");
+            let merge_bb = b.new_block("if_merge");
+            b.blocks[pred_bb].term = Terminator::Branch {
+                cond_reg: Some(cond_ssa.clone()),
+                cond_expr: BoolExpr::Var(cond_ssa.clone()),
+                then_bb,
+                else_bb: merge_bb,
+            };
+            b.cur_bb = then_bb;
+            scopes.push(ScopeFrame::IfThen {
+                pred_bb,
+                cond_ssa,
+                then_bb,
+                merge_bb,
+            });
+            continue;
+        }
+
+        if !ln.starts_with("hivm.hir.") {
+            if let Some(eq_pos) = ln.find('=') {
+                let lhs = ln[..eq_pos].trim().to_string();
+                let rhs = ln[eq_pos + 1..].trim();
+
+                if let Some(after_c) = rhs.strip_prefix("arith.constant ") {
+                    let val_tok = after_c
+                        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                        .next()
+                        .map_or("0", |v| v);
+                    if let Ok(iv) = val_tok.parse::<i64>() {
+                        b.const_env.insert(lhs.clone(), iv);
+                        b.emit(CfgInst::AssignSym {
+                            dst: lhs,
+                            expr: SymExpr::Const(iv),
+                            uses: Vec::new(),
+                        });
+                    } else {
+                        b.emit(CfgInst::OpaqueCompute {
+                            dst: Some(lhs),
+                            mnemonic: "arith.constant.fp".to_string(),
+                            uses: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+
+                if rhs.starts_with("tt.get_program_id") || rhs.starts_with("hivm.hir.get_block_idx")
+                {
+                    b.emit(CfgInst::AssignSym {
+                        dst: lhs,
+                        expr: SymExpr::Var("block_idx".to_string()),
+                        uses: Vec::new(),
+                    });
+                    continue;
+                }
+
+                if rhs.starts_with("hivm.hir.get_sub_block_idx") {
+                    b.emit(CfgInst::AssignSym {
+                        dst: lhs,
+                        expr: SymExpr::Var("sub_block_idx".to_string()),
+                        uses: Vec::new(),
+                    });
+                    continue;
+                }
+
+                if rhs.starts_with("hivm.hir.create_sync_block_lock") {
+                    continue;
+                }
+
+                if let Some(after_pc) = rhs.strip_prefix("hivm.hir.pointer_cast") {
+                    let (st_elems, eb, space) = match find_last_memref_type_info(rhs) {
+                        Some(info) => info,
+                        None => (Some(1024), 2, "ub".to_string()),
+                    };
+                    let nbytes = st_elems.map_or(1024, |v| v) * eb;
+                    let mut uses = Vec::new();
+                    let off_e = if let (Some(op), Some(cp)) = (after_pc.find('('), after_pc.find(')'))
+                    {
+                        if cp > op {
+                            let inner_tok = after_pc[op + 1..cp]
+                                .split(',')
+                                .next()
+                                .map_or("0", |v| v)
+                                .trim();
+                            b.sym_tok(inner_tok, &mut uses)
+                        } else {
+                            SymExpr::Const(0)
+                        }
+                    } else {
+                        SymExpr::Const(0)
+                    };
+                    b.mem_env.insert(
+                        lhs,
+                        MemRefDesc {
+                            space: space.clone(),
+                            buffer: format!("__sram_{}", space),
+                            byte_offset: off_e,
+                            byte_len: SymExpr::Const(nbytes),
+                            elem_bytes: eb,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
+                    continue;
+                }
+
+                if rhs.starts_with("affine.apply ")
+                    || rhs.starts_with("affine.min ")
+                    || rhs.starts_with("affine.max ")
+                {
+                    let mut uses = Vec::new();
+                    match eval_affine_rhs(rhs, &b, &mut uses) {
+                        Ok(expr) => {
+                            if let SymExpr::Const(cv) = expr {
+                                b.const_env.insert(lhs.clone(), cv);
+                            }
+                            b.emit(CfgInst::AssignSym {
+                                dst: lhs,
+                                expr,
+                                uses,
+                            });
+                        }
+                        Err(reason) => {
+                            b.emit(CfgInst::UnsupportedEffect { reason });
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(after_ic) = rhs.strip_prefix("arith.index_cast ") {
+                    let src_t = after_ic
+                        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                        .next()
+                        .map_or("", |v| v);
+                    let mut uses = Vec::new();
+                    let se = b.sym_tok(src_t, &mut uses);
+                    if after_ic.contains("i32 to index")
+                        || after_ic.contains("i16 to index")
+                        || after_ic.contains("i8 to index")
+                    {
+                        if let Some((raw_e, bits, site)) = b.narrow_int_env.get(src_t).cloned() {
+                            b.emit(CfgInst::CastCheck {
+                                site,
+                                expr: raw_e,
+                                bits,
+                                signed: true,
+                                inst_guard: BoolExpr::Lit(true),
+                                uses: uses.clone(),
+                            });
+                        }
+                    }
+                    if let SymExpr::Const(cv) = se {
+                        b.const_env.insert(lhs.clone(), cv);
+                    }
+                    b.emit(CfgInst::AssignSym {
+                        dst: lhs,
+                        expr: se,
+                        uses,
+                    });
+                    continue;
+                }
+
+                if rhs.starts_with("arith.extsi ")
+                    || rhs.starts_with("arith.extui ")
+                    || rhs.starts_with("arith.trunci ")
+                {
+                    let is_trunc = rhs.starts_with("arith.trunci ");
+                    let signed = rhs.starts_with("arith.extsi ");
+                    if let Some(colon) = rhs.find(':') {
+                        let left_part = rhs[..colon].trim();
+                        let ty_part = rhs[colon + 1..].trim();
+                        let src_t = left_part.split_whitespace().last().map_or("", |v| v);
+                        if let Some(to_pos) = ty_part.find(" to ") {
+                            let from_ty = ty_part[..to_pos].trim();
+                            let to_ty = ty_part[to_pos + 4..].trim();
+                            let check_ty = if is_trunc { to_ty } else { from_ty };
+                            let bits = check_ty
+                                .trim_start_matches('i')
+                                .parse::<u32>()
+                                .map_or(32, |v| v);
+                            let mut uses = Vec::new();
+                            let se = b.sym_tok(src_t, &mut uses);
+                            b.emit(CfgInst::CastCheck {
+                                site: format!("mlir:cast:{}", lhs),
+                                expr: se.clone(),
+                                bits,
+                                signed: if is_trunc { false } else { signed },
+                                inst_guard: BoolExpr::Lit(true),
+                                uses: uses.clone(),
+                            });
+                            b.emit(CfgInst::AssignSym {
+                                dst: lhs,
+                                expr: se,
+                                uses,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                if rhs.starts_with("arith.addf ")
+                    || rhs.starts_with("arith.subf ")
+                    || rhs.starts_with("arith.mulf ")
+                    || rhs.starts_with("arith.divf ")
+                    || rhs.starts_with("arith.maximumf ")
+                    || rhs.starts_with("arith.minimumf ")
+                    || rhs.starts_with("arith.maxnumf ")
+                    || rhs.starts_with("arith.minnumf ")
+                    || rhs.starts_with("arith.sitofp ")
+                    || rhs.starts_with("arith.uitofp ")
+                    || rhs.starts_with("arith.fptosi ")
+                    || rhs.starts_with("arith.fptoui ")
+                    || rhs.starts_with("arith.extf ")
+                    || rhs.starts_with("arith.truncf ")
+                    || rhs.starts_with("math.")
+                {
+                    let mut uses = Vec::new();
+                    for tk in rhs.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ':') {
+                        if tk.starts_with('%') {
+                            uses.push(tk.to_string());
+                        }
+                    }
+                    b.emit(CfgInst::OpaqueCompute {
+                        dst: Some(lhs),
+                        mnemonic: rhs.split_whitespace().next().map_or("fp", |v| v).to_string(),
+                        uses,
+                    });
+                    continue;
+                }
+
+                let arith_int_ops = [
+                    "arith.addi ",
+                    "arith.subi ",
+                    "arith.muli ",
+                    "arith.divsi ",
+                    "arith.divui ",
+                    "arith.ceildivsi ",
+                    "arith.remsi ",
+                    "arith.remui ",
+                    "arith.andi ",
+                    "arith.ori ",
+                    "arith.xori ",
+                    "arith.maxsi ",
+                    "arith.maxui ",
+                    "arith.minsi ",
+                    "arith.minui ",
+                    "arith.shli ",
+                    "arith.shrsi ",
+                    "arith.shrui ",
+                ];
+                if arith_int_ops.iter().any(|p| rhs.starts_with(p)) {
+                    let (left_no_ty, ty_suffix) = match rhs.find(':') {
+                        Some(c) => (rhs[..c].trim(), rhs[c + 1..].trim()),
+                        None => (rhs, ""),
+                    };
+                    let mut sp = left_no_ty.splitn(2, char::is_whitespace);
+                    let op_full = sp.next().map_or("", |v| v);
+                    let args_str = sp.next().map_or("", |v| v);
+                    let parts = split_top_level_commas(args_str);
+                    if parts.len() >= 2 {
+                        let is_bool_i1 = (op_full == "arith.andi"
+                            || op_full == "arith.ori"
+                            || op_full == "arith.xori")
+                            && ty_suffix == "i1";
+                        if is_bool_i1 {
+                            let a_tok = parts[0].trim();
+                            let b_tok = parts[1].trim();
+                            let mut uses = Vec::new();
+                            if a_tok.starts_with('%') {
+                                uses.push(a_tok.to_string());
+                            }
+                            if b_tok.starts_with('%') && !uses.contains(&b_tok.to_string()) {
+                                uses.push(b_tok.to_string());
+                            }
+                            let ba = BoolExpr::Var(a_tok.to_string());
+                            let bb = BoolExpr::Var(b_tok.to_string());
+                            let bexpr = match op_full {
+                                "arith.andi" => BoolExpr::And(Box::new(ba), Box::new(bb)),
+                                "arith.ori" => BoolExpr::Or(Box::new(ba), Box::new(bb)),
+                                _ => BoolExpr::Xor(Box::new(ba), Box::new(bb)),
+                            };
+                            b.emit(CfgInst::AssignBool {
+                                dst: lhs,
+                                expr: bexpr,
+                                uses,
+                            });
+                            continue;
+                        }
+                        let mut uses = Vec::new();
+                        let ea = b.sym_tok(&parts[0], &mut uses);
+                        let eb = b.sym_tok(&parts[1], &mut uses);
+                        let expr = match op_full {
+                            "arith.addi" => SymExpr::add(ea, eb),
+                            "arith.subi" => SymExpr::sub(ea, eb),
+                            "arith.muli" => SymExpr::mul(ea, eb),
+                            "arith.andi" => SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
+                            "arith.xori" => SymExpr::BitXor(Box::new(ea), Box::new(eb)),
+                            "arith.maxsi" | "arith.maxui" => SymExpr::Ite {
+                                cond: Box::new(BoolExpr::Cmp {
+                                    op: CmpOp::Ge,
+                                    lhs: Box::new(ea.clone()),
+                                    rhs: Box::new(eb.clone()),
+                                }),
+                                then_val: Box::new(ea),
+                                else_val: Box::new(eb),
+                            },
+                            "arith.minsi" | "arith.minui" => SymExpr::Ite {
+                                cond: Box::new(BoolExpr::Cmp {
+                                    op: CmpOp::Le,
+                                    lhs: Box::new(ea.clone()),
+                                    rhs: Box::new(eb.clone()),
+                                }),
+                                then_val: Box::new(ea),
+                                else_val: Box::new(eb),
+                            },
+                            "arith.shli" => match eb {
+                                SymExpr::Const(sh) if sh >= 0 && sh < 63 => {
+                                    SymExpr::mul(ea, SymExpr::Const(1i64 << sh))
+                                }
+                                _ => SymExpr::UnknownVal(ln.clone()),
+                            },
+                            "arith.shrsi" | "arith.shrui" => match eb {
+                                SymExpr::Const(sh) if sh >= 0 && sh < 63 => {
+                                    SymExpr::FloorDiv(Box::new(ea), 1i64 << sh)
+                                }
+                                _ => SymExpr::UnknownVal(ln.clone()),
+                            },
+                            "arith.divsi" | "arith.divui" => match (&ea, &eb) {
+                                (_, SymExpr::Const(1)) => ea,
+                                (SymExpr::Const(a), SymExpr::Const(d)) if *a >= 0 && *d > 0 => {
+                                    SymExpr::Const(*a / *d)
+                                }
+                                (_, SymExpr::Const(d)) if *d > 0 => {
+                                    SymExpr::FloorDiv(Box::new(ea), *d)
+                                }
+                                _ => SymExpr::SymDiv(Box::new(ea), Box::new(eb)),
+                            },
+                            "arith.ceildivsi" => match (&ea, &eb) {
+                                (_, SymExpr::Const(1)) => ea,
+                                (SymExpr::Const(a), SymExpr::Const(d)) if *a >= 0 && *d > 0 => {
+                                    SymExpr::Const((*a + *d - 1) / *d)
+                                }
+                                (_, SymExpr::Const(d)) if *d > 0 => {
+                                    SymExpr::CeilDiv(Box::new(ea), *d)
+                                }
+                                _ => {
+                                    let adj = SymExpr::sub(
+                                        SymExpr::add(ea, eb.clone()),
+                                        SymExpr::Const(1),
+                                    );
+                                    SymExpr::SymDiv(Box::new(adj), Box::new(eb))
+                                }
+                            },
+                            "arith.remsi" | "arith.remui" => match (&ea, &eb) {
+                                (_, SymExpr::Const(1)) => SymExpr::Const(0),
+                                (SymExpr::Const(a), SymExpr::Const(d)) if *a >= 0 && *d > 0 => {
+                                    SymExpr::Const(*a % *d)
+                                }
+                                (_, SymExpr::Const(d)) if *d > 0 => SymExpr::Mod(Box::new(ea), *d),
+                                _ => SymExpr::SymMod(Box::new(ea), Box::new(eb)),
+                            },
+                            _ => SymExpr::UnknownVal(ln.clone()),
+                        };
+                        if let Some(bits) = parse_narrow_mlir_int_bits(ty_suffix) {
+                            if op_full == "arith.muli"
+                                || op_full == "arith.addi"
+                                || op_full == "arith.shli"
+                            {
+                                b.narrow_int_env.insert(
+                                    lhs.clone(),
+                                    (expr.clone(), bits, format!("mlir:{}:{}", op_full, lhs)),
+                                );
+                            }
+                        }
+                        if let SymExpr::Const(cv) = expr {
+                            b.const_env.insert(lhs.clone(), cv);
+                        }
+                        b.emit(CfgInst::AssignSym {
+                            dst: lhs,
+                            expr,
+                            uses,
+                        });
+                    }
+                    continue;
+                }
+
+                if let Some(after_cmp) = rhs.strip_prefix("arith.cmpi ") {
+                    let left_no_ty = match after_cmp.find(':') {
+                        Some(c) => after_cmp[..c].trim(),
+                        None => after_cmp,
+                    };
+                    let parts = split_top_level_commas(left_no_ty);
+                    if parts.len() >= 3 {
+                        let mut uses = Vec::new();
+                        let ea = b.sym_tok(&parts[1], &mut uses);
+                        let eb = b.sym_tok(&parts[2], &mut uses);
+                        let bexpr = match CmpOp::from_token(&parts[0]) {
+                            Ok(op) => BoolExpr::Cmp {
+                                op,
+                                lhs: Box::new(ea),
+                                rhs: Box::new(eb),
+                            },
+                            Err(_) => BoolExpr::UnknownPred(ln.clone()),
+                        };
+                        b.emit(CfgInst::AssignBool {
+                            dst: lhs,
+                            expr: bexpr,
+                            uses,
+                        });
+                    }
+                    continue;
+                }
+
+                if let Some(after_sel) = rhs.strip_prefix("arith.select ") {
+                    let left_no_ty = match after_sel.find(':') {
+                        Some(c) => after_sel[..c].trim(),
+                        None => after_sel,
+                    };
+                    let parts = split_top_level_commas(left_no_ty);
+                    if parts.len() >= 3 {
+                        let mut uses = Vec::new();
+                        let c_tok = parts[0].trim();
+                        if c_tok.starts_with('%') {
+                            uses.push(c_tok.to_string());
+                        }
+                        let te = b.sym_tok(&parts[1], &mut uses);
+                        let fe = b.sym_tok(&parts[2], &mut uses);
+                        b.emit(CfgInst::AssignSym {
+                            dst: lhs,
+                            expr: SymExpr::Ite {
+                                cond: Box::new(BoolExpr::Var(c_tok.to_string())),
+                                then_val: Box::new(te),
+                                else_val: Box::new(fe),
+                            },
+                            uses,
+                        });
+                    }
+                    continue;
+                }
+
+                if rhs.starts_with("memref.alloc") {
+                    let (st_elems, eb, space) = match find_last_memref_type_info(rhs) {
+                        Some(info) => info,
+                        None => (Some(1024), 2, "ub".to_string()),
+                    };
+                    let nbytes = st_elems.map_or(1024, |v| v) * eb;
+                    let mut uses = Vec::new();
+                    let off_e = if let Some(off_pos) = rhs.find("offset") {
+                        let after_o = &rhs[off_pos..];
+                        if let Some(eq_o) = after_o.find('=') {
+                            let v_part = after_o[eq_o + 1..].trim();
+                            let end_o = v_part
+                                .find(|c: char| c.is_ascii_whitespace() || c == '}' || c == ',')
+                                .map_or(v_part.len(), |v| v);
+                            b.sym_tok(&v_part[..end_o], &mut uses)
+                        } else {
+                            SymExpr::Const(0)
+                        }
+                    } else {
+                        SymExpr::Const(0)
+                    };
+                    b.mem_env.insert(
+                        lhs.clone(),
+                        MemRefDesc {
+                            space,
+                            buffer: lhs.trim_start_matches('%').to_string(),
+                            byte_offset: off_e,
+                            byte_len: SymExpr::Const(nbytes),
+                            elem_bytes: eb,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
+                    continue;
+                }
+
+                if let Some(after_mc) = rhs.strip_prefix("memref.cast ") {
+                    let src_ssa = after_mc
+                        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                        .next()
+                        .map_or("", |v| v);
+                    if let Some(mv) = b.mem_env.get(src_ssa).cloned() {
+                        b.mem_env.insert(lhs, mv);
+                    }
+                    continue;
+                }
+
+                if let Some(after_cs) = rhs.strip_prefix("memref.collapse_shape ") {
+                    let src_ssa = after_cs
+                        .split(|c: char| c.is_ascii_whitespace() || c == '[' || c == ':')
+                        .next()
+                        .map_or("", |v| v);
+                    if let Some(mv) = b.mem_env.get(src_ssa).cloned() {
+                        b.mem_env.insert(lhs, mv);
+                    }
+                    continue;
+                }
+
+                if rhs.starts_with("memref.reinterpret_cast ") {
+                    let mut sp = rhs.split_whitespace();
+                    let _ = sp.next();
+                    let src_ssa = sp.next().map_or("", |v| v);
+                    let base_v = match b.mem_env.get(src_ssa).cloned() {
+                        Some(m) => m,
+                        None => MemRefDesc {
+                            space: "gm".to_string(),
+                            buffer: "unknown".to_string(),
+                            byte_offset: SymExpr::Const(0),
+                            byte_len: SymExpr::Const(32),
+                            elem_bytes: 2,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    };
+                    let mut uses = Vec::new();
+                    let elem_off = if let Some(olist) = extract_bracket_list(rhs, "offset") {
+                        let first_o = olist.split(',').next().map_or("0", |v| v).trim();
+                        b.sym_tok(first_o, &mut uses)
+                    } else {
+                        SymExpr::Const(0)
+                    };
+                    let (st_elems, eb, _) = match find_last_memref_type_info(rhs) {
+                        Some(info) => info,
+                        None => (Some(16), base_v.elem_bytes, base_v.space.clone()),
+                    };
+                    let size_exprs: Vec<SymExpr> = match extract_bracket_list(rhs, "sizes") {
+                        Some(slist) => slist
+                            .split(',')
+                            .map(|seg| seg.trim())
+                            .filter(|seg| !seg.is_empty())
+                            .map(|seg| b.sym_tok(seg, &mut uses))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    let stride_exprs: Vec<SymExpr> = match extract_bracket_list(rhs, "strides") {
+                        Some(stlist) => stlist
+                            .split(',')
+                            .map(|seg| seg.trim())
+                            .filter(|seg| !seg.is_empty())
+                            .map(|seg| b.sym_tok(seg, &mut uses))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+
+                    let (byte_len_e, row_cnt, row_str) = if base_v.space == "gm"
+                        && size_exprs.len() == 2
+                        && stride_exprs.len() == 2
+                        && stride_exprs[1] == SymExpr::Const(1)
+                    {
+                        (
+                            SymExpr::mul(size_exprs[1].clone(), SymExpr::Const(eb)),
+                            Some(size_exprs[0].clone()),
+                            Some(stride_exprs[0].clone()),
+                        )
+                    } else if !size_exprs.is_empty() {
+                        let mut prod = size_exprs[0].clone();
+                        for s_it in &size_exprs[1..] {
+                            prod = SymExpr::mul(prod, s_it.clone());
+                        }
+                        (SymExpr::mul(prod, SymExpr::Const(eb)), None, None)
+                    } else {
+                        (SymExpr::Const(st_elems.map_or(16, |v| v) * eb), None, None)
+                    };
+
+                    b.mem_env.insert(
+                        lhs,
+                        MemRefDesc {
+                            space: base_v.space,
+                            buffer: base_v.buffer,
+                            byte_offset: SymExpr::add(
+                                base_v.byte_offset,
+                                SymExpr::mul(elem_off, SymExpr::Const(eb)),
+                            ),
+                            byte_len: byte_len_e,
+                            elem_bytes: eb,
+                            row_count: row_cnt,
+                            row_stride_elems: row_str,
+                        },
+                    );
+                    continue;
+                }
+
+                if rhs.starts_with("memref.collapse_shape ")
+                    || rhs.starts_with("memref.expand_shape ")
+                {
+                    let mut sp = rhs.split_whitespace();
+                    let _ = sp.next();
+                    let src_ssa = sp.next().map_or("", |v| v);
+                    if let Some(mut mv) = b.mem_env.get(src_ssa).cloned() {
+                        if let Some((_, eb, _)) = find_last_memref_type_info(rhs) {
+                            mv.elem_bytes = eb;
+                        }
+                        b.mem_env.insert(lhs, mv);
+                    }
+                    continue;
+                }
+
+                if rhs.starts_with("memref.subview ") {
+                    let mut sp = rhs.split_whitespace();
+                    let _ = sp.next();
+                    let src_raw = sp.next().map_or("", |v| v);
+                    let src_ssa = match src_raw.find('[') {
+                        Some(b_idx) => &src_raw[..b_idx],
+                        None => src_raw,
+                    };
+                    let base_v = match b.mem_env.get(src_ssa).cloned() {
+                        Some(m) => m,
+                        None => MemRefDesc {
+                            space: "gm".to_string(),
+                            buffer: "unknown".to_string(),
+                            byte_offset: SymExpr::Const(0),
+                            byte_len: SymExpr::Const(32),
+                            elem_bytes: 2,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    };
+                    let (_, eb, _) = match find_last_memref_type_info(rhs) {
+                        Some(info) => info,
+                        None => (None, base_v.elem_bytes, base_v.space.clone()),
+                    };
+                    let mut uses = Vec::new();
+                    let groups = extract_positional_brackets(rhs);
+                    let off_exprs: Vec<SymExpr> = match groups.first() {
+                        Some(g0) => g0.iter().map(|s| b.sym_tok(s, &mut uses)).collect(),
+                        None => Vec::new(),
+                    };
+                    let size_exprs: Vec<SymExpr> = match groups.get(1) {
+                        Some(g1) => g1.iter().map(|s| b.sym_tok(s, &mut uses)).collect(),
+                        None => Vec::new(),
+                    };
+
+                    if base_v.space == "gm" && size_exprs.len() == 2 {
+                        let o0 = off_exprs
+                            .first()
+                            .cloned()
+                            .unwrap_or(SymExpr::Const(0));
+                        let o1 = off_exprs
+                            .get(1)
+                            .cloned()
+                            .unwrap_or(SymExpr::Const(0));
+                        let r_stride = base_v
+                            .row_stride_elems
+                            .clone()
+                            .unwrap_or_else(|| size_exprs[1].clone());
+                        let add_elems = SymExpr::add(SymExpr::mul(o0, r_stride.clone()), o1);
+                        b.mem_env.insert(
+                            lhs,
+                            MemRefDesc {
+                                space: base_v.space,
+                                buffer: base_v.buffer,
+                                byte_offset: SymExpr::add(
+                                    base_v.byte_offset,
+                                    SymExpr::mul(add_elems, SymExpr::Const(eb)),
+                                ),
+                                byte_len: SymExpr::mul(size_exprs[1].clone(), SymExpr::Const(eb)),
+                                elem_bytes: eb,
+                                row_count: Some(size_exprs[0].clone()),
+                                row_stride_elems: Some(r_stride),
+                            },
+                        );
+                    } else if base_v.space != "gm"
+                        && size_exprs.len() >= 2
+                        && off_exprs.iter().all(|o| *o == SymExpr::Const(0))
+                        && matches!(base_v.byte_len, SymExpr::Const(_))
+                    {
+                        b.mem_env.insert(lhs, base_v);
+                    } else {
+                        let elem_off = if off_exprs.len() == 2 && size_exprs.len() == 2 {
+                            SymExpr::add(
+                                SymExpr::mul(off_exprs[0].clone(), size_exprs[1].clone()),
+                                off_exprs[1].clone(),
+                            )
+                        } else {
+                            off_exprs
+                                .first()
+                                .cloned()
+                                .unwrap_or(SymExpr::Const(0))
+                        };
+                        let elem_cnt = if !size_exprs.is_empty() {
+                            let mut prod = size_exprs[0].clone();
+                            for s_it in &size_exprs[1..] {
+                                prod = SymExpr::mul(prod, s_it.clone());
+                            }
+                            prod
+                        } else {
+                            SymExpr::Const(16)
+                        };
+                        b.mem_env.insert(
+                            lhs,
+                            MemRefDesc {
+                                space: base_v.space,
+                                buffer: base_v.buffer,
+                                byte_offset: SymExpr::add(
+                                    base_v.byte_offset,
+                                    SymExpr::mul(elem_off, SymExpr::Const(eb)),
+                                ),
+                                byte_len: SymExpr::mul(elem_cnt, SymExpr::Const(eb)),
+                                elem_bytes: eb,
+                                row_count: None,
+                                row_stride_elems: None,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
+                if let Some(after_bt) = rhs.strip_prefix("bufferization.to_tensor ") {
+                    let src_s = after_bt.split_whitespace().next().map_or("", |v| v);
+                    if let Some(mv) = b.mem_env.get(src_s).cloned() {
+                        b.emit(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::Input {
+                                tensor: mv.buffer,
+                                byte_offset: mv.byte_offset,
+                            },
+                            uses: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+
+                if let Some(after_ml) = rhs.strip_prefix("memref.load ") {
+                    if let (Some(ob), Some(cb)) = (after_ml.find('['), after_ml.find(']')) {
+                        let base_s = after_ml[..ob].trim();
+                        let idx_s = after_ml[ob + 1..cb].trim();
+                        if let Some(mv) = b.mem_env.get(base_s).cloned() {
+                            let mut uses = Vec::new();
+                            let mut idx_e = SymExpr::Const(0);
+                            for sub_idx in idx_s.split(',') {
+                                let st = sub_idx.trim();
+                                if !st.is_empty() {
+                                    idx_e = SymExpr::add(idx_e, b.sym_tok(st, &mut uses));
+                                }
+                            }
+                            let origin_key = format!("{:?}", mv.byte_offset);
+                            let boff = SymExpr::add(
+                                mv.byte_offset,
+                                SymExpr::mul(idx_e, SymExpr::Const(mv.elem_bytes)),
+                            );
+                            let mut tset = BTreeSet::new();
+                            kverify_ir::expr::collect_sym_vars(&boff, &mut tset);
+                            for v in tset {
+                                if v.starts_with('%') && !uses.contains(&v) {
+                                    uses.push(v);
+                                }
+                            }
+                            b.units_used.insert("PIPE_S".to_string());
+                            b.op_counter += 1;
+                            let op_id = b.op_counter;
+                            let dcci = b.dcci_active;
+                            b.emit(CfgInst::MemAccess {
+                                op_id,
+                                unit: "PIPE_S".to_string(),
+                                kind: MemKind::Read,
+                                space: mv.space,
+                                buffer: mv.buffer.clone(),
+                                logical_lo: boff.clone(),
+                                logical_hi: SymExpr::add(boff.clone(), SymExpr::Const(mv.elem_bytes)),
+                                physical_lo: boff.clone(),
+                                physical_hi: SymExpr::add(boff.clone(), SymExpr::Const(mv.elem_bytes)),
+                                alignment_req: mv.elem_bytes,
+                                inst_guard: BoolExpr::Lit(true),
+                                dcci_covered: dcci,
+                                proxy_fenced: false,
+                                value_expr: None,
+                                uses: uses.clone(),
+                                val_uses: Vec::new(),
+                            });
+                            let dom_tensor = if contract
+                                .tensors
+                                .get(&mv.buffer)
+                                .and_then(|t| t.index_domain.as_ref())
+                                .is_some()
+                            {
+                                Some(mv.buffer)
+                            } else {
+                                b.ub_origin.get(&origin_key).and_then(|ot| {
+                                    if contract
+                                        .tensors
+                                        .get(ot)
+                                        .and_then(|t| t.index_domain.as_ref())
+                                        .is_some()
+                                    {
+                                        Some(ot.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if let Some(tname) = dom_tensor {
+                                b.emit(CfgInst::AssignSym {
+                                    dst: lhs,
+                                    expr: SymExpr::UninterpretedLoad {
+                                        tensor: tname,
+                                        index: Box::new(boff),
+                                    },
+                                    uses,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if let Some(after_ms) = ln.strip_prefix("memref.store ") {
+            if let Some(comma) = after_ms.find(',') {
+                let target_part = after_ms[comma + 1..].trim();
+                if let (Some(ob), Some(cb)) = (target_part.find('['), target_part.find(']')) {
+                    let base_s = target_part[..ob].trim();
+                    let idx_s = target_part[ob + 1..cb].trim();
+                    if let Some(mv) = b.mem_env.get(base_s).cloned() {
+                        let mut uses = Vec::new();
+                        let mut idx_e = SymExpr::Const(0);
+                        for sub_idx in idx_s.split(',') {
+                            let st = sub_idx.trim();
+                            if !st.is_empty() {
+                                idx_e = SymExpr::add(idx_e, b.sym_tok(st, &mut uses));
+                            }
+                        }
+                        let boff = SymExpr::add(
+                            mv.byte_offset,
+                            SymExpr::mul(idx_e, SymExpr::Const(mv.elem_bytes)),
+                        );
+                        let mut tset = BTreeSet::new();
+                        kverify_ir::expr::collect_sym_vars(&boff, &mut tset);
+                        for v in tset {
+                            if v.starts_with('%') && !uses.contains(&v) {
+                                uses.push(v);
+                            }
+                        }
+                        b.units_used.insert("PIPE_S".to_string());
+                        b.op_counter += 1;
+                        let op_id = b.op_counter;
+                        let dcci = b.dcci_active;
+                        b.emit(CfgInst::MemAccess {
+                            op_id,
+                            unit: "PIPE_S".to_string(),
+                            kind: MemKind::Write,
+                            space: mv.space,
+                            buffer: mv.buffer,
+                            logical_lo: boff.clone(),
+                            logical_hi: SymExpr::add(boff.clone(), SymExpr::Const(mv.elem_bytes)),
+                            physical_lo: boff.clone(),
+                            physical_hi: SymExpr::add(boff, SymExpr::Const(mv.elem_bytes)),
+                            alignment_req: mv.elem_bytes,
+                            inst_guard: BoolExpr::Lit(true),
+                            dcci_covered: dcci,
+                            proxy_fenced: false,
+                            value_expr: None,
+                            uses,
+                            val_uses: Vec::new(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(after_cp) = ln.strip_prefix("memref.copy ") {
+            let left_no_ty = match after_cp.find(':') {
+                Some(c) => after_cp[..c].trim(),
+                None => after_cp,
+            };
+            let parts = split_top_level_commas(left_no_ty);
+            if parts.len() >= 2 {
+                if let (Some(sv), Some(dv)) = (
+                    b.mem_env.get(parts[0].trim()).cloned(),
+                    b.mem_env.get(parts[1].trim()).cloned(),
+                ) {
+                    let pipe = if sv.space == "gm" {
+                        "PIPE_MTE2"
+                    } else if dv.space == "gm" {
+                        "PIPE_MTE3"
+                    } else {
+                        "PIPE_MTE1"
+                    };
+                    b.emit_dma_pair(&sv, &dv, pipe, false, false);
+                }
+            }
+            continue;
+        }
+
+        if let Some(after_mat) = ln.strip_prefix("bufferization.materialize_in_destination ") {
+            let toks: Vec<&str> = after_mat.split_whitespace().collect();
+            if toks.len() >= 4 && toks[1] == "in" && toks[2] == "writable" {
+                let val_s = toks[0];
+                let dst_s = toks[3].trim_end_matches(':');
+                if let Some(dv) = b.mem_env.get(dst_s).cloned() {
+                    b.units_used.insert("PIPE_MTE3".to_string());
+                    let gran = b.arch.dma_min_granularity_bytes;
+                    let phys_len = if dv.space == "gm" {
+                        SymExpr::align_up(dv.byte_len.clone(), gran)
+                    } else {
+                        dv.byte_len.clone()
+                    };
+                    let mut uses = Vec::new();
+                    if val_s.starts_with('%') {
+                        uses.push(val_s.to_string());
+                    }
+                    let mut tset = BTreeSet::new();
+                    kverify_ir::expr::collect_sym_vars(&dv.byte_offset, &mut tset);
+                    for v in tset {
+                        if v.starts_with('%') && !uses.contains(&v) {
+                            uses.push(v);
+                        }
+                    }
+                    b.op_counter += 1;
+                    let op_id = b.op_counter;
+                    let dcci = b.dcci_active;
+                    b.emit(CfgInst::MemAccess {
+                        op_id,
+                        unit: "PIPE_MTE3".to_string(),
+                        kind: MemKind::Write,
+                        space: dv.space,
+                        buffer: dv.buffer,
+                        logical_lo: dv.byte_offset.clone(),
+                        logical_hi: SymExpr::add(dv.byte_offset.clone(), dv.byte_len),
+                        physical_lo: dv.byte_offset.clone(),
+                        physical_hi: SymExpr::add(dv.byte_offset, phys_len),
+                        alignment_req: dv.elem_bytes,
+                        inst_guard: BoolExpr::Lit(true),
+                        dcci_covered: dcci,
+                        proxy_fenced: false,
+                        value_expr: Some(ValueExpr::Var(val_s.to_string())),
+                        uses: uses.iter().filter(|u| u.as_str() != val_s).cloned().collect(),
+                        val_uses: if val_s.starts_with('%') { vec![val_s.to_string()] } else { Vec::new() },
+                    });
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.copy ") {
+            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
+                if let Some(in0) = in_regs.first() {
+                    if let (Some(sv), Some(dv)) = (
+                        b.mem_env.get(in0).cloned(),
+                        b.mem_env.get(&out_reg).cloned(),
+                    ) {
+                        if sv.space == "gm" || dv.space == "gm" {
+                            let pipe = if sv.space == "gm" { "PIPE_MTE2" } else { "PIPE_MTE3" };
+                            b.emit_dma_pair(&sv, &dv, pipe, ln.contains("pad_mode"), ln.contains("atomic ="));
+                        } else {
+                            b.emit_hivm_compute("hivm.hir.copy", &in_regs, &out_reg);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.load ") || ln.starts_with("hivm.hir.store ") {
+            let is_load = ln.starts_with("hivm.hir.load ");
+            let padded = ln.contains("pad_mode");
+            let is_atomic = ln.contains("atomic =");
+            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
+                if let Some(in0) = in_regs.first() {
+                    if let (Some(sv), Some(dv)) = (
+                        b.mem_env.get(in0).cloned(),
+                        b.mem_env.get(&out_reg).cloned(),
+                    ) {
+                        let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
+                        b.emit_dma_pair(&sv, &dv, pipe, padded, is_atomic);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.nd2nz") {
+            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
+                if let Some(in0) = in_regs.first() {
+                    if let (Some(sv), Some(dv)) = (
+                        b.mem_env.get(in0).cloned(),
+                        b.mem_env.get(&out_reg).cloned(),
+                    ) {
+                        b.emit_dma_pair(&sv, &dv, "PIPE_MTE2", true, false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.fixpipe") {
+            let padded = ln.contains("pad_mode");
+            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
+                if let Some(in0) = in_regs.first() {
+                    if let (Some(sv), Some(dv)) = (
+                        b.mem_env.get(in0).cloned(),
+                        b.mem_env.get(&out_reg).cloned(),
+                    ) {
+                        b.emit_dma_pair(&sv, &dv, "PIPE_FIX", padded, false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.mmadL1") {
+            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
+                let sync_ev = extract_sync_related_args(ln, &b.const_env);
+                b.emit_mmad_l1(&in_regs, &out_reg, sync_ev);
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.v")
+            || ln.starts_with("hivm.hir.mmad")
+            || ln.starts_with("hivm.hir.matmul")
+        {
+            let op_name = ln.split_whitespace().next().map_or("hivm.hir.vop", |v| v);
+            if let Some((in_regs, out_reg)) = extract_ins_outs(ln) {
+                b.emit_hivm_compute(op_name, &in_regs, &out_reg);
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.set_flag") || ln.starts_with("hivm.hir.wait_flag") {
+            let is_sig = ln.starts_with("hivm.hir.set_flag");
+            let pipes = extract_pipe_tokens(ln);
+            if pipes.len() >= 2 {
+                let src_p = pipes[0].clone();
+                let dst_p = pipes[1].clone();
+                let ev_id = extract_event_id(ln);
+                let lag = if ln.contains("lag_stage") { -1 } else { 0 };
+                b.op_counter += 1;
+                let op_id = b.op_counter;
+                b.emit(CfgInst::SyncEvent {
+                    op_id,
+                    kind: if is_sig {
+                        SyncKind::Signal
+                    } else {
+                        SyncKind::Wait
+                    },
+                    src_unit: src_p.clone(),
+                    dst_unit: dst_p.clone(),
+                    channel: format!("{}_{}_ev{}", src_p, dst_p, ev_id),
+                    slot_index: None,
+                    sem_class: "hard_event".to_string(),
+                    flag_id: ev_id,
+                    mode_id: 0,
+                    explicit_lag: lag,
+                    inst_guard: BoolExpr::Lit(true),
+                    uses: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.pipe_barrier") {
+            let pipes = extract_pipe_tokens(ln);
+            if let Some(p_name) = pipes.first() {
+                b.op_counter += 1;
+                let op_id = b.op_counter;
+                if p_name == "PIPE_ALL" {
+                    let all_u = b.arch.units.clone();
+                    for ua in &all_u {
+                        for ub in &all_u {
+                            b.emit(CfgInst::SyncEvent {
+                                op_id,
+                                kind: SyncKind::Barrier,
+                                src_unit: ua.clone(),
+                                dst_unit: ub.clone(),
+                                channel: "PIPE_ALL".to_string(),
+                                slot_index: None,
+                                sem_class: "hard_event".to_string(),
+                                flag_id: 0,
+                                mode_id: 0,
+                                explicit_lag: 0,
+                                inst_guard: BoolExpr::Lit(true),
+                                uses: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    b.emit(CfgInst::SyncEvent {
+                        op_id,
+                        kind: SyncKind::Barrier,
+                        src_unit: p_name.clone(),
+                        dst_unit: p_name.clone(),
+                        channel: format!("bar_{}", p_name),
+                        slot_index: None,
+                        sem_class: "hard_event".to_string(),
+                        flag_id: 0,
+                        mode_id: 0,
+                        explicit_lag: 0,
+                        inst_guard: BoolExpr::Lit(true),
+                        uses: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.sync_block_set") || ln.starts_with("hivm.hir.sync_block_wait")
+        {
+            let is_sig = ln.starts_with("hivm.hir.sync_block_set");
+            if let (Some(ob), Some(cb)) = (ln.find('['), ln.find(']')) {
+                let inner = &ln[ob + 1..cb];
+                let segs = split_top_level_commas(inner);
+                if segs.len() >= 3 {
+                    let mode_v = segs[0]
+                        .trim_matches(|c: char| !c.is_ascii_digit())
+                        .parse::<i64>()
+                        .map_or(0, |v| v);
+                    let pipe_v = segs[1]
+                        .trim_matches(|c: char| c == '<' || c == '>')
+                        .trim()
+                        .to_string();
+                    let flag_v = segs[2].trim().parse::<i64>().map_or(0, |v| v);
+                    b.op_counter += 1;
+                    let op_id = b.op_counter;
+                    b.emit(CfgInst::SyncEvent {
+                        op_id,
+                        kind: if is_sig {
+                            SyncKind::Signal
+                        } else {
+                            SyncKind::Wait
+                        },
+                        src_unit: if is_sig {
+                            pipe_v.clone()
+                        } else {
+                            "CROSSCORE".to_string()
+                        },
+                        dst_unit: if is_sig {
+                            "CROSSCORE".to_string()
+                        } else {
+                            pipe_v
+                        },
+                        channel: format!("cc_m{}_f{}", mode_v, flag_v),
+                        slot_index: None,
+                        sem_class: "crosscore_flag".to_string(),
+                        flag_id: flag_v,
+                        mode_id: mode_v,
+                        explicit_lag: 0,
+                        inst_guard: BoolExpr::Lit(true),
+                        uses: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.sync_all") {
+            b.emit(CfgInst::GlobalBarrier);
+            continue;
+        }
+
+        if ln.starts_with("hivm.hir.dcci") {
+            b.dcci_active = true;
+            b.op_counter += 1;
+            let op_id = b.op_counter;
+            b.emit(CfgInst::SyncEvent {
+                op_id,
+                kind: SyncKind::Dcci,
+                src_unit: "PIPE_S".to_string(),
+                dst_unit: "PIPE_MTE2".to_string(),
+                channel: "dcci".to_string(),
+                slot_index: None,
+                sem_class: "hard_event".to_string(),
+                flag_id: 0,
+                mode_id: 0,
+                explicit_lag: 0,
+                inst_guard: BoolExpr::Lit(true),
+                uses: Vec::new(),
+            });
+            continue;
+        }
+
+        b.emit(CfgInst::UnsupportedEffect {
+            reason: format!("Unrecognized MLIR statement: {}", ln),
+        });
+    }
+
+    Ok(b.finish())
+}

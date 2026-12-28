@@ -1,0 +1,117 @@
+{
+  "kernel_name": "_ZN5flash32prepare_varlen_num_blocks_kernelILi1ELb0EEEviiiPKiS2_S2_S2_S2_S2_iiiiiN7cutlass10FastDivmodES4_PiS5_S5_S5_S5_bbbi",
+  "block_dim_expr": "1",
+  "threads_per_block": 32,
+  "dims": {
+    "B": {
+      "min": 1,
+      "max": 31,
+      "divisible_by": 1
+    },
+    "Sq": {
+      "min": 1,
+      "max": 4096,
+      "divisible_by": 1
+    },
+    "Sk": {
+      "min": 1,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "param_0": "Sq",
+    "param_1": "Sk",
+    "param_2": "0",
+    "param_9": "B",
+    "param_10": "8",
+    "param_11": "1",
+    "param_12": "132",
+    "param_13": "2",
+    "param_14+0": "64",
+    "param_15+0": "64",
+    "param_21": "0",
+    "param_22": "0",
+    "param_23": "0",
+    "param_24": "512"
+  },
+  "tensors": {
+    "cu_seqlens_q": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B + 1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "cu_seqlens_k": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B + 1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "cu_seqlens_k_new": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B + 1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "seqused_q": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "seqused_k": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "leftpad_k": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "tile_count_sem": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "num_m_blocks": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "num_splits_dyn": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "varlen_batch_idx": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "num_nheads_in_l2": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

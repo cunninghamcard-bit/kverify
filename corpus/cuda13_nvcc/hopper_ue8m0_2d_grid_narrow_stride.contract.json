@@ -1,0 +1,57 @@
+{
+  "kernel_name": "_ZN9deep_gemm20pack_fp32_into_ue8m0ILj1ELj512ELj128ELj16ELb1ELb0EEEvPfPjS2_jjjjj",
+  "block_dim_expr": "cdiv(MN, 128) * cdiv(cdiv(SFK, 4), 16)",
+  "launch_grid": {
+    "x": {
+      "expr": "cdiv(MN, 128)",
+      "abi_type": "u31"
+    },
+    "y": {
+      "expr": "cdiv(cdiv(SFK, 4), 16)",
+      "abi_type": "u16"
+    }
+  },
+  "threads_per_block": 512,
+  "dims": {
+    "MN": {
+      "min": 128,
+      "max": 16777216,
+      "divisible_by": 4
+    },
+    "SFK": {
+      "min": 16,
+      "max": 4096,
+      "divisible_by": 4
+    }
+  },
+  "scalar_bindings": {
+    "param_3": "MN",
+    "param_4": "SFK",
+    "param_5": "cdiv(SFK, 4)",
+    "param_6": "128",
+    "param_7": "4"
+  },
+  "tensors": {
+    "sf": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "SFK * MN",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "cdiv(SFK, 4) * MN",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "grouped_layout": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "16",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

@@ -1,0 +1,816 @@
+#![deny(warnings)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use kverify_core::contract::Verdict;
+use kverify_prover::engine::{synthesize_only_file, verify_equivalence_files, verify_ir_file};
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    match manifest_dir.parent().and_then(|p| p.parent()) {
+        Some(root) => root.to_path_buf(),
+        None => panic!("Failed resolving workspace root"),
+    }
+}
+
+fn has_rule(rules: &[String], target: &str) -> bool {
+    rules.iter().any(|r| r == target)
+}
+
+#[test]
+fn verify_cuda13_nvcc_authentic_corpus() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cdir = root.join("corpus").join("cuda13_nvcc");
+
+    let cases: Vec<(&str, &str, &str, Verdict, Option<&str>)> = vec![
+        (
+            "real_cuda_cpasync.ptx",
+            "real_cuda_cpasync.contract.json",
+            "cuda_sm80",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "real_cuda_cpasync_nowait.ptx",
+            "real_cuda_cpasync.contract.json",
+            "cuda_sm80",
+            Verdict::Refuted,
+            Some("PIPELINE_WRAP_RACE"),
+        ),
+        (
+            "real_cuda_rmsnorm_clean.ptx",
+            "real_cuda_rmsnorm.contract.json",
+            "cuda_sm80",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "real_cuda_rmsnorm_nobar.ptx",
+            "real_cuda_rmsnorm.contract.json",
+            "cuda_sm80",
+            Verdict::Refuted,
+            Some("INTRA_CTA_SHARED_RACE"),
+        ),
+        (
+            "real_cuda_int32_overflow.ptx",
+            "real_cuda_strided.contract.json",
+            "cuda_sm90a",
+            Verdict::Refuted,
+            Some("NARROW_INTEGER_OVERFLOW"),
+        ),
+        (
+            "real_cuda_int64_safe.ptx",
+            "real_cuda_strided.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "real_hopper_tma.ptx",
+            "real_hopper_tma.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "real_hopper_tma_clean.ptx",
+            "real_hopper_tma.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "real_hopper_tma_s2g_nofence.ptx",
+            "real_hopper_tma_s2g.contract.json",
+            "cuda_sm90a",
+            Verdict::Refuted,
+            Some("MISSING_DATAPATH_COHERENCE"),
+        ),
+        (
+            "real_hopper_tma_s2g_fenced.ptx",
+            "real_hopper_tma_s2g.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "real_flashinfer_rmsnorm.ptx",
+            "real_flashinfer_rmsnorm.contract.json",
+            "cuda_sm90a",
+            Verdict::Refuted,
+            Some("NARROW_INTEGER_OVERFLOW"),
+        ),
+        (
+            "real_flashinfer_rmsnorm_fixed64.ptx",
+            "real_flashinfer_rmsnorm.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+    ];
+
+    for (ir_file, contract_file, arch_id, expected_verdict, expected_rule) in cases {
+        let rep = verify_ir_file(
+            &cdir.join(ir_file),
+            &cdir.join(contract_file),
+            arch_id,
+            Some(&archs_dir),
+            None,
+        )
+        .expect("cuda13 verification run");
+
+        assert_eq!(
+            rep.verdict, expected_verdict,
+            "Unexpected verdict on {}: {:?}",
+            ir_file, rep.findings
+        );
+        assert_eq!(rep.exit_code, expected_verdict.exit_code());
+        assert_eq!(rep.frontend, "ptx");
+
+        let rules: Vec<String> = rep.findings.iter().map(|f| f.rule_id.clone()).collect();
+        match expected_rule {
+            None => {
+                assert!(rep.findings.is_empty());
+                assert!(!rep.critical_shapes.is_empty());
+            }
+            Some(rule) => {
+                assert!(
+                    has_rule(&rules, rule),
+                    "Expected rule {} on {}, got {:?}",
+                    rule,
+                    ir_file,
+                    rules
+                );
+                assert!(rep.findings.iter().any(|f| !f.witness.is_empty()));
+            }
+        }
+
+        if ir_file == "real_flashinfer_rmsnorm.ptx" {
+            let f = rep
+                .findings
+                .iter()
+                .find(|x| x.rule_id == "NARROW_INTEGER_OVERFLOW")
+                .expect("flashinfer overflow finding");
+            let bx = *f.witness.get("block_idx").expect("block_idx witness");
+            let d = *f.witness.get("d").expect("d witness");
+            assert!(bx * d > (u32::MAX as i64));
+        }
+    }
+}
+
+#[test]
+fn verify_cann91_bishengir_hivm_authentic_corpus() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cdir = root.join("corpus").join("cann91_bishengir");
+
+    let cases: Vec<(&str, &str, Verdict, Option<&str>)> = vec![
+        (
+            "vadd_hivm_sync_before.mlir",
+            "vadd_hivm.contract.json",
+            Verdict::Refuted,
+            Some("CROSS_UNIT_VISIBILITY_RACE"),
+        ),
+        (
+            "vadd_hivm_sync_after.mlir",
+            "vadd_hivm.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "vadd_unaligned_hivm_after.mlir",
+            "vadd_unaligned_hivm.contract.json",
+            Verdict::Refuted,
+            Some("GM_OUT_OF_BOUNDS"),
+        ),
+        (
+            "mm_hivm_sync_before.mlir",
+            "mm_hivm.contract.json",
+            Verdict::Refuted,
+            Some("PIPELINE_WRAP_RACE"),
+        ),
+        (
+            "mm_hivm_sync_after.mlir",
+            "mm_hivm.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "matmul_hivm_sync_before.mlir",
+            "matmul_aligned_mn.contract.json",
+            Verdict::Refuted,
+            Some("PIPELINE_WRAP_RACE"),
+        ),
+        (
+            "matmul_hivm_sync_after.mlir",
+            "matmul_aligned_mn.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "matmul_hivm_sync_after.mlir",
+            "matmul_hivm.contract.json",
+            Verdict::Refuted,
+            Some("GM_OUT_OF_BOUNDS"),
+        ),
+        (
+            "matmul_masked_hivm_sync_before.mlir",
+            "matmul_hivm.contract.json",
+            Verdict::Refuted,
+            Some("PIPELINE_WRAP_RACE"),
+        ),
+        (
+            "matmul_masked_hivm_sync_after.mlir",
+            "matmul_hivm.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+    ];
+
+    for (ir_file, contract_file, expected_verdict, expected_rule) in cases {
+        let rep = verify_ir_file(
+            &cdir.join(ir_file),
+            &cdir.join(contract_file),
+            "ascend_dav_c220",
+            Some(&archs_dir),
+            None,
+        )
+        .expect("bishengir hivm verification run");
+
+        assert_eq!(
+            rep.verdict, expected_verdict,
+            "Unexpected verdict on {} with {}: {:?}",
+            ir_file, contract_file, rep.findings
+        );
+        assert_eq!(rep.exit_code, expected_verdict.exit_code());
+        assert_eq!(rep.frontend, "hivm_mlir");
+
+        let rules: Vec<String> = rep.findings.iter().map(|f| f.rule_id.clone()).collect();
+        match expected_rule {
+            None => {
+                assert!(rep.findings.is_empty());
+                assert!(!rep.critical_shapes.is_empty());
+            }
+            Some(rule) => {
+                assert!(
+                    has_rule(&rules, rule),
+                    "Expected rule {} on {} ({}), got {:?}",
+                    rule,
+                    ir_file,
+                    contract_file,
+                    rules
+                );
+                assert!(rep.findings.iter().any(|f| !f.witness.is_empty()));
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_cann91_bisheng_llvm15_authentic_corpus_and_equiv() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cdir = root.join("corpus").join("cann91_bisheng_llvm");
+
+    let cases: Vec<(&str, &str, Verdict, Option<&str>)> = vec![
+        (
+            "bisheng_cce_dcci_missing.ll",
+            "bisheng_cce_dcci.contract.json",
+            Verdict::Refuted,
+            Some("MISSING_DATAPATH_COHERENCE"),
+        ),
+        (
+            "bisheng_cce_dcci_fenced.ll",
+            "bisheng_cce_dcci.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "bisheng_cce_syncall_overwave.ll",
+            "bisheng_cce_2arg.contract.json",
+            Verdict::Refuted,
+            Some("GLOBAL_BARRIER_RESIDENCY_DEADLOCK"),
+        ),
+        (
+            "bisheng_cce_ub_reserved_overflow.ll",
+            "bisheng_cce_2arg.contract.json",
+            Verdict::Refuted,
+            Some("SRAM_BOUNDS_OR_ALIGNMENT_VIOLATION"),
+        ),
+        (
+            "bisheng_cce_vadd_baseline.ll",
+            "bisheng_cce_vadd.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+    ];
+
+    for (ir_file, contract_file, expected_verdict, expected_rule) in cases {
+        let rep = verify_ir_file(
+            &cdir.join(ir_file),
+            &cdir.join(contract_file),
+            "ascend_dav_c220",
+            Some(&archs_dir),
+            None,
+        )
+        .expect("bisheng llvm15 verification run");
+
+        assert_eq!(
+            rep.verdict, expected_verdict,
+            "Unexpected verdict on {}: {:?}",
+            ir_file, rep.findings
+        );
+        assert_eq!(rep.exit_code, expected_verdict.exit_code());
+        assert_eq!(rep.frontend, "ascend_llvm");
+
+        let rules: Vec<String> = rep.findings.iter().map(|f| f.rule_id.clone()).collect();
+        match expected_rule {
+            None => {
+                assert!(rep.findings.is_empty());
+                assert!(!rep.critical_shapes.is_empty());
+            }
+            Some(rule) => {
+                assert!(
+                    has_rule(&rules, rule),
+                    "Expected rule {} on {}, got {:?}",
+                    rule,
+                    ir_file,
+                    rules
+                );
+            }
+        }
+    }
+
+    let eq_rep = verify_equivalence_files(
+        &cdir.join("bisheng_cce_vadd_baseline.ll"),
+        &cdir.join("bisheng_cce_vadd_commuted.ll"),
+        &cdir.join("bisheng_cce_vadd.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+    )
+    .expect("bisheng llvm15 equivalence run");
+    assert_eq!(eq_rep.verdict, Verdict::Proved);
+    assert_eq!(eq_rep.exit_code, 0);
+    assert!(eq_rep.findings.is_empty());
+}
+
+#[test]
+fn verify_cli_exit_codes_shape_synthesis_and_offline_z3_certificate_replay() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cuda_dir = root.join("corpus").join("cuda13_nvcc");
+    let hivm_dir = root.join("corpus").join("cann91_bishengir");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+
+    let (_, _, shapes) = synthesize_only_file(
+        &hivm_dir.join("vadd_hivm_sync_after.mlir"),
+        &hivm_dir.join("vadd_hivm.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+    )
+    .expect("synthesize_only_file");
+    assert!(shapes.len() >= 4);
+
+    let tmp_cert = std::env::temp_dir().join("kverify_e2e_flashinfer_fixed64.smt2");
+    let _ = fs::remove_file(&tmp_cert);
+
+    let ok_out = Command::new(&bin)
+        .arg("check")
+        .arg(cuda_dir.join("real_flashinfer_rmsnorm_fixed64.ptx"))
+        .arg("--contract")
+        .arg(cuda_dir.join("real_flashinfer_rmsnorm.contract.json"))
+        .arg("--arch")
+        .arg("cuda_sm90a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&tmp_cert)
+        .output()
+        .expect("run kverify check proved");
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(tmp_cert.exists());
+
+    let z3_replay = Command::new("z3")
+        .arg(&tmp_cert)
+        .output()
+        .expect("independent z3 replay on exported certificate");
+    assert!(z3_replay.status.success());
+    let z3_stdout = String::from_utf8(z3_replay.stdout).expect("utf8 z3 stdout");
+    let z3_lines: Vec<&str> = z3_stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!z3_lines.is_empty());
+    for ln in &z3_lines {
+        assert_eq!(*ln, "unsat", "Certificate obligation did not replay unsat: {}", ln);
+    }
+    let _ = fs::remove_file(&tmp_cert);
+
+    let tmp_hivm_cert = std::env::temp_dir().join("kverify_e2e_hivm_matmul_masked.smt2");
+    let _ = fs::remove_file(&tmp_hivm_cert);
+    let hivm_ok = Command::new(&bin)
+        .arg("check")
+        .arg(hivm_dir.join("matmul_masked_hivm_sync_after.mlir"))
+        .arg("--contract")
+        .arg(hivm_dir.join("matmul_hivm.contract.json"))
+        .arg("--arch")
+        .arg("ascend_dav_c220")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&tmp_hivm_cert)
+        .output()
+        .expect("run kverify check hivm proved");
+    assert_eq!(hivm_ok.status.code(), Some(0));
+    assert!(tmp_hivm_cert.exists());
+    let z3_hivm_replay = Command::new("z3")
+        .arg(&tmp_hivm_cert)
+        .output()
+        .expect("independent z3 replay on hivm certificate");
+    assert!(z3_hivm_replay.status.success());
+    let z3_hivm_stdout = String::from_utf8(z3_hivm_replay.stdout).expect("utf8 z3 hivm stdout");
+    let z3_hivm_lines: Vec<&str> = z3_hivm_stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!z3_hivm_lines.is_empty());
+    for ln in &z3_hivm_lines {
+        assert_eq!(*ln, "unsat", "HIVM certificate obligation did not replay unsat: {}", ln);
+    }
+    let _ = fs::remove_file(&tmp_hivm_cert);
+
+    let ref_out = Command::new(&bin)
+        .arg("check")
+        .arg(cuda_dir.join("real_flashinfer_rmsnorm.ptx"))
+        .arg("--contract")
+        .arg(cuda_dir.join("real_flashinfer_rmsnorm.contract.json"))
+        .arg("--arch")
+        .arg("cuda_sm90a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .output()
+        .expect("run kverify check refuted");
+    assert_eq!(ref_out.status.code(), Some(1));
+
+    let bad_out = Command::new(&bin)
+        .arg("check")
+        .arg(cuda_dir.join("nonexistent_missing_ir.ptx"))
+        .arg("--contract")
+        .arg(cuda_dir.join("real_flashinfer_rmsnorm.contract.json"))
+        .arg("--arch")
+        .arg("cuda_sm90a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .output()
+        .expect("run kverify fail-closed exit 2");
+    assert_eq!(bad_out.status.code(), Some(2));
+}
+
+#[test]
+fn verify_multidimensional_grid_bitfield_abi_and_divisor_contracts() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cdir = root.join("corpus").join("cuda13_nvcc");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+
+    let cases: Vec<(&str, &str, &str, Verdict, Option<&str>)> = vec![
+        (
+            "hopper_ue8m0_2d_grid_narrow_stride.ptx",
+            "hopper_ue8m0_2d_grid_narrow_stride.contract.json",
+            "cuda_sm90a",
+            Verdict::Refuted,
+            Some("NARROW_INTEGER_OVERFLOW"),
+        ),
+        (
+            "blackwell_transpose_pack_bitmask.ptx",
+            "blackwell_transpose_pack_bitmask.contract.json",
+            "cuda_sm100a",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "hopper_varlen_scheduler_divzero.ptx",
+            "hopper_varlen_scheduler_divzero.contract.json",
+            "cuda_sm90a",
+            Verdict::Refuted,
+            Some("INTEGER_DIVIDE_BY_ZERO"),
+        ),
+        (
+            "cute_scheduler_idempotent_init.ptx",
+            "cute_scheduler_idempotent_init.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "triton_2d_grid_row_stride_narrow.ptx",
+            "triton_2d_grid_row_stride_narrow.contract.json",
+            "cuda_sm90a",
+            Verdict::Refuted,
+            Some("NARROW_INTEGER_OVERFLOW"),
+        ),
+        (
+            "triton_warp_butterfly_rmsnorm.ptx",
+            "triton_warp_butterfly_rmsnorm.contract.json",
+            "cuda_sm90a",
+            Verdict::Proved,
+            None,
+        ),
+    ];
+
+    for (ir_file, contract_file, arch_id, expected_verdict, expected_rule) in cases {
+        let rep = verify_ir_file(
+            &cdir.join(ir_file),
+            &cdir.join(contract_file),
+            arch_id,
+            Some(&archs_dir),
+            None,
+        )
+        .expect("domain contract cuda verification");
+
+        assert_eq!(
+            rep.verdict, expected_verdict,
+            "Unexpected verdict on {}: {:?}",
+            ir_file, rep.findings
+        );
+        assert_eq!(rep.exit_code, expected_verdict.exit_code());
+        let rules: Vec<String> = rep.findings.iter().map(|f| f.rule_id.clone()).collect();
+        match expected_rule {
+            None => assert!(rep.findings.is_empty()),
+            Some(rule) => {
+                assert!(has_rule(&rules, rule), "Missing rule {} in {:?}", rule, rules);
+                assert!(rep.findings.iter().any(|f| !f.witness.is_empty()));
+            }
+        }
+
+        if ir_file == "triton_2d_grid_row_stride_narrow.ptx" {
+            let f = rep
+                .findings
+                .iter()
+                .find(|x| x.rule_id == "NARROW_INTEGER_OVERFLOW")
+                .expect("2d grid narrow overflow finding");
+            let cy = *f.witness.get("ctaid_y").expect("ctaid_y witness");
+            assert!(cy * 256 > (i32::MAX as i64));
+        }
+    }
+
+    let tmp_cert = std::env::temp_dir().join("kverify_e2e_blackwell_transpose_pack.smt2");
+    let _ = fs::remove_file(&tmp_cert);
+    let cert_out = Command::new(&bin)
+        .arg("check")
+        .arg(cdir.join("blackwell_transpose_pack_bitmask.ptx"))
+        .arg("--contract")
+        .arg(cdir.join("blackwell_transpose_pack_bitmask.contract.json"))
+        .arg("--arch")
+        .arg("cuda_sm100a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&tmp_cert)
+        .output()
+        .expect("export blackwell smt2 certificate");
+    assert_eq!(cert_out.status.code(), Some(0));
+    let z3_out = Command::new("z3")
+        .arg(&tmp_cert)
+        .output()
+        .expect("z3 replay blackwell certificate");
+    assert!(z3_out.status.success());
+    let lines: Vec<String> = String::from_utf8(z3_out.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!lines.is_empty());
+    for ln in &lines {
+        assert_eq!(ln, "unsat");
+    }
+    let _ = fs::remove_file(&tmp_cert);
+}
+
+#[test]
+fn verify_persistent_hivm_grid_tail_and_narrow_index_cast_contracts() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cdir = root.join("corpus").join("cann91_bishengir");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+
+    let cases: Vec<(&str, &str, Verdict, Option<&str>)> = vec![
+        (
+            "persistent_group_norm_unguarded_tail.mlir",
+            "persistent_group_norm.contract.json",
+            Verdict::Refuted,
+            Some("GM_OUT_OF_BOUNDS"),
+        ),
+        (
+            "persistent_group_norm_guarded_tail.mlir",
+            "persistent_group_norm.contract.json",
+            Verdict::Proved,
+            None,
+        ),
+        (
+            "vector_distance_i32_row_stride.mlir",
+            "vector_distance_i32_row_stride.contract.json",
+            Verdict::Refuted,
+            Some("NARROW_INTEGER_OVERFLOW"),
+        ),
+        (
+            "indirect_embedding_gather_i32_stride.mlir",
+            "indirect_embedding_gather_i32_stride.contract.json",
+            Verdict::Refuted,
+            Some("NARROW_INTEGER_OVERFLOW"),
+        ),
+    ];
+
+    for (ir_file, contract_file, expected_verdict, expected_rule) in cases {
+        let rep = verify_ir_file(
+            &cdir.join(ir_file),
+            &cdir.join(contract_file),
+            "ascend_dav_c220",
+            Some(&archs_dir),
+            None,
+        )
+        .expect("hivm persistent/narrow verification");
+
+        assert_eq!(
+            rep.verdict, expected_verdict,
+            "Unexpected verdict on {}: {:?}",
+            ir_file, rep.findings
+        );
+        assert_eq!(rep.exit_code, expected_verdict.exit_code());
+        let rules: Vec<String> = rep.findings.iter().map(|f| f.rule_id.clone()).collect();
+        match expected_rule {
+            None => assert!(rep.findings.is_empty()),
+            Some(rule) => {
+                assert!(has_rule(&rules, rule), "Missing rule {} in {:?}", rule, rules);
+                assert!(rep.findings.iter().any(|f| !f.witness.is_empty()));
+            }
+        }
+
+        if ir_file == "persistent_group_norm_unguarded_tail.mlir" {
+            let f = rep
+                .findings
+                .iter()
+                .find(|x| x.rule_id == "GM_OUT_OF_BOUNDS")
+                .expect("persistent group norm oob finding");
+            let b_val = *f.witness.get("B").expect("B witness");
+            let bid = *f.witness.get("block_idx").expect("block_idx witness");
+            assert!(b_val >= 6);
+            assert!(bid < 40);
+            assert!((b_val * 8) % 40 != 0 || bid >= (b_val * 8) % 40);
+        }
+    }
+
+    let tmp_cert = std::env::temp_dir().join("kverify_e2e_hivm_group_norm_guarded.smt2");
+    let _ = fs::remove_file(&tmp_cert);
+    let cert_out = Command::new(&bin)
+        .arg("check")
+        .arg(cdir.join("persistent_group_norm_guarded_tail.mlir"))
+        .arg("--contract")
+        .arg(cdir.join("persistent_group_norm.contract.json"))
+        .arg("--arch")
+        .arg("ascend_dav_c220")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&tmp_cert)
+        .output()
+        .expect("export hivm group_norm smt2 certificate");
+    assert_eq!(cert_out.status.code(), Some(0));
+    let z3_out = Command::new("z3")
+        .arg(&tmp_cert)
+        .output()
+        .expect("z3 replay hivm group_norm certificate");
+    assert!(z3_out.status.success());
+    let lines: Vec<String> = String::from_utf8(z3_out.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!lines.is_empty());
+    for ln in &lines {
+        assert_eq!(ln, "unsat");
+    }
+    let _ = fs::remove_file(&tmp_cert);
+}
+
+#[test]
+fn verify_cross_ecosystem_launch_and_frame_abi_contracts() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let hivm_dir = root.join("corpus").join("cann91_bishengir");
+    let cuda_dir = root.join("corpus").join("cuda13_nvcc");
+    let llvm_dir = root.join("corpus").join("cann91_bisheng_llvm");
+    let u16_ceiling = i64::from(u16::MAX);
+    let i32_ceiling = i64::from(i32::MAX);
+
+    let rtsq_unclamped = verify_ir_file(
+        &hivm_dir.join("vadd_unaligned_hivm_after.mlir"),
+        &hivm_dir.join("rtsq_u16_launch_unclamped.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("rtsq u16 unclamped launch check");
+    assert_eq!(rtsq_unclamped.verdict, Verdict::Refuted);
+    let launch_f = rtsq_unclamped
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "LAUNCH_ABI_OVERFLOW")
+        .expect("expected LAUNCH_ABI_OVERFLOW on unclamped 1D u16 grid");
+    let b_w = *launch_f.witness.get("B").expect("B witness");
+    let s_w = *launch_f.witness.get("S").expect("S witness");
+    let gx_w = *launch_f
+        .witness
+        .get("launch_grid_x")
+        .expect("launch_grid_x witness");
+    assert_eq!(gx_w, b_w * s_w);
+    assert!(gx_w > u16_ceiling);
+
+    let hivm_entry_i32 = verify_ir_file(
+        &hivm_dir.join("flat_elementwise_entry_i32_abi.mlir"),
+        &hivm_dir.join("full64g_flat_elementwise.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("64g hivm i32 entry parameter check");
+    assert_eq!(hivm_entry_i32.verdict, Verdict::Refuted);
+    let entry_f = hivm_entry_i32
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "NARROW_INTEGER_OVERFLOW")
+        .expect("expected NARROW_INTEGER_OVERFLOW on 64g i32 entry parameter");
+    let b64 = *entry_f.witness.get("B").expect("B witness");
+    let s64 = *entry_f.witness.get("S").expect("S witness");
+    assert!(b64 * s64 * 4096 > i32_ceiling);
+
+    let hivm_entry_i64 = verify_ir_file(
+        &hivm_dir.join("flat_elementwise_entry_i64_abi.mlir"),
+        &hivm_dir.join("full64g_flat_elementwise.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("64g hivm i64 entry parameter check");
+    assert_eq!(hivm_entry_i64.verdict, Verdict::Proved);
+    assert!(hivm_entry_i64.findings.is_empty());
+
+    let cuda_grid_y = verify_ir_file(
+        &cuda_dir.join("blackwell_transpose_pack_bitmask.ptx"),
+        &cuda_dir.join("blackwell_transpose_pack_grid_y_overflow.contract.json"),
+        "cuda_sm100a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("cuda 2d grid_y u16 overflow check");
+    assert_eq!(cuda_grid_y.verdict, Verdict::Refuted);
+    let gy_f = cuda_grid_y
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "LAUNCH_ABI_OVERFLOW")
+        .expect("expected LAUNCH_ABI_OVERFLOW on cuda grid_y u16");
+    let g_w = *gy_f.witness.get("G").expect("G witness");
+    let gy_w = *gy_f
+        .witness
+        .get("launch_grid_y")
+        .expect("launch_grid_y witness");
+    assert_eq!(gy_w, g_w);
+    assert!(gy_w > u16_ceiling);
+
+    let cce_tiling_i32 = verify_ir_file(
+        &llvm_dir.join("bisheng_cce_vadd_baseline.ll"),
+        &llvm_dir.join("bisheng_cce_tiling_struct_i32.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("ascend c TilingData i32 overflow check");
+    assert_eq!(cce_tiling_i32.verdict, Verdict::Refuted);
+    let til_f = cce_tiling_i32
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "NARROW_INTEGER_OVERFLOW")
+        .expect("expected NARROW_INTEGER_OVERFLOW on TilingData i32 field");
+    let bt = *til_f.witness.get("B").expect("B witness");
+    let st = *til_f.witness.get("S").expect("S witness");
+    assert!(bt * st > i32_ceiling);
+
+    let cce_tiling_i64 = verify_ir_file(
+        &llvm_dir.join("bisheng_cce_vadd_baseline.ll"),
+        &llvm_dir.join("bisheng_cce_tiling_struct_i64.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("ascend c TilingData i64 safe check");
+    assert_eq!(cce_tiling_i64.verdict, Verdict::Proved);
+    assert!(cce_tiling_i64.findings.is_empty());
+}
+

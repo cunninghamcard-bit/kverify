@@ -1,0 +1,64 @@
+{
+  "kernel_name": "kernel_cutlass_kernel_flash_attncuteprepare_schedulerFlashPrepareScheduler_object_at_____tensorptri32_gmem_o_1_tensorptri32_gmem_o_1_None_None_None_None__70__FastDivmodDivisorV2divisor128_0",
+  "block_dim_expr": "cdiv(B, 992)",
+  "threads_per_block": 1024,
+  "dims": {
+    "B": {
+      "min": 1,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "param_2": "0",
+    "param_5": "B",
+    "param_6": "132",
+    "param_7": "4",
+    "param_9": "128",
+    "param_11": "128"
+  },
+  "tensors": {
+    "param_3+0": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B + 1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "param_4+0": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "B + 1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "param_12+0": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "1",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "param_13+0": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "param_14+0": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    },
+    "param_15+0": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "B",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null
+    }
+  }
+}

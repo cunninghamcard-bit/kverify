@@ -1,0 +1,46 @@
+{
+  "kernel_name": "bisheng_cce_vadd_kernel",
+  "block_dim_expr": "cdiv(B * S, 256)",
+  "launch_grid": {
+    "x": {
+      "expr": "cdiv(B * S, 256)",
+      "abi_type": "u32"
+    }
+  },
+  "threads_per_block": 1,
+  "dims": {
+    "B": {
+      "min": 1,
+      "max": 4096,
+      "divisible_by": 1
+    },
+    "S": {
+      "min": 256,
+      "max": 1048576,
+      "divisible_by": 256
+    }
+  },
+  "scalar_bindings": {
+    "tiling+0": {
+      "expr": "B * S",
+      "abi_type": "i32"
+    }
+  },
+  "tensors": {
+    "a": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "B * S"
+    },
+    "b": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "B * S"
+    },
+    "out": {
+      "access": "read_write",
+      "elem_bytes": 2,
+      "total_elements_expr": "B * S"
+    }
+  }
+}
