@@ -189,7 +189,7 @@ fn enforce_zero_hardcoded_launch_limits_in_prover_and_silicon_specs() {
 }
 
 #[test]
-fn verify_all_six_declarative_hardware_specs_load_strictly() {
+fn verify_all_declarative_hardware_specs_load_strictly() {
     let root = workspace_root();
     let arch_names = [
         "ascend_dav_c220",
@@ -198,6 +198,7 @@ fn verify_all_six_declarative_hardware_specs_load_strictly() {
         "cuda_sm80",
         "cuda_sm90a",
         "cuda_sm100a",
+        "cuda_sm120",
     ];
     for name in &arch_names {
         let path = root.join("archs").join(format!("{}.toml", name));
@@ -205,6 +206,50 @@ fn verify_all_six_declarative_hardware_specs_load_strictly() {
         assert_eq!(&spec.arch_id, name);
         assert!(!spec.sram_pools.is_empty());
         assert!(!spec.semaphores.is_empty());
+    }
+}
+
+#[test]
+fn enforce_zero_vendor_branching_and_in_process_solver_in_prover_tiers() {
+    let root = workspace_root();
+    let mut tier_files = Vec::new();
+    collect_files_with_ext(&root.join("crates/kverify-ir/src"), "rs", &mut tier_files);
+    collect_files_with_ext(
+        &root.join("crates/kverify-middle/src"),
+        "rs",
+        &mut tier_files,
+    );
+    collect_files_with_ext(
+        &root.join("crates/kverify-prover/src"),
+        "rs",
+        &mut tier_files,
+    );
+    assert!(tier_files.len() >= 10);
+
+    let forbidden_vendor_a = format!("\"{}\"", "ascend");
+    let forbidden_vendor_b = format!("\"{}\"", "cuda");
+    let forbidden_unit_a = format!("\"{}", "WARP_GROUP");
+    let forbidden_unit_b = format!("\"{}", "PIPE_");
+    let forbidden_unit_c = format!("\"{}\"", "TMA_ENGINE");
+    let forbidden_subproc = format!("{}::{}", "std", "process");
+
+    for tf in &tier_files {
+        let text = fs::read_to_string(tf).expect("read tier source");
+        for tok in [
+            &forbidden_vendor_a,
+            &forbidden_vendor_b,
+            &forbidden_unit_a,
+            &forbidden_unit_b,
+            &forbidden_unit_c,
+            &forbidden_subproc,
+        ] {
+            assert!(
+                !text.contains(tok),
+                "Forbidden vendor/unit/subprocess coupling '{}' in {}",
+                tok,
+                tf.display()
+            );
+        }
     }
 }
 

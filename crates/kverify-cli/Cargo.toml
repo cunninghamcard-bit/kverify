@@ -8,8 +8,10 @@ name = "kverify"
 path = "src/main.rs"
 
 [dependencies]
+clap = { workspace = true }
 kverify-core = { path = "../kverify-core" }
-kverify-ir = { path = "../kverify-ir" }
 kverify-frontends = { path = "../kverify-frontends" }
+kverify-ir = { path = "../kverify-ir" }
 kverify-middle = { path = "../kverify-middle" }
 kverify-prover = { path = "../kverify-prover" }
+serde_json = { workspace = true }

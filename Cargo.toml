@@ -8,3 +8,15 @@ members = [
     "crates/kverify-cli",
 ]
 resolver = "2"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+egg = "0.10"
+logos = "0.15"
+petgraph = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+toml = "1"
+winnow = "1.0"
+z3 = { version = "0.12", default-features = false }

@@ -2,12 +2,30 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::json_codec::{obj_check_keys, obj_get, obj_req, parse_json, JsonVal};
+use serde::{Deserialize, Serialize};
+use serde_json::Map;
+use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Error)]
+pub enum ContractError {
+    #[error("Failed reading contract '{path}': {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("JSON parse error in {ctx}: {message}")]
+    Json { ctx: String, message: String },
+    #[error("{0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
+    #[serde(rename = "PROVED")]
     Proved,
+    #[serde(rename = "REFUTED")]
     Refuted,
+    #[serde(rename = "UNKNOWN")]
     Unknown,
 }
 
@@ -139,7 +157,8 @@ pub struct SymDimBound {
     pub divisible_by: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexValueDomain {
     pub min_expr: String,
     pub max_exclusive_dim: String,
@@ -210,48 +229,113 @@ impl KernelContract {
     }
 }
 
-fn parse_launch_axis(val: &JsonVal, ctx: &str) -> Result<LaunchAxisSpec, String> {
-    match val {
-        JsonVal::Str(s) => {
-            if s.trim().is_empty() {
-                return Err(format!("Empty launch axis expression in {}", ctx));
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTypedLaunchAxis {
+    expr: String,
+    abi_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawLaunchAxis {
+    Expr(String),
+    Typed(RawTypedLaunchAxis),
+}
+
+impl RawLaunchAxis {
+    fn into_spec(self, ctx: &str) -> Result<LaunchAxisSpec, String> {
+        match self {
+            RawLaunchAxis::Expr(expr) => {
+                if expr.trim().is_empty() {
+                    return Err(format!("Empty launch axis expression in {}", ctx));
+                }
+                Ok(LaunchAxisSpec {
+                    expr,
+                    abi_type: None,
+                })
             }
-            Ok(LaunchAxisSpec {
-                expr: s.clone(),
-                abi_type: None,
-            })
-        }
-        JsonVal::Obj(entries) => {
-            obj_check_keys(entries, &["expr", "abi_type"], ctx)?;
-            let expr = obj_req(entries, "expr", ctx)?.as_str()?.to_string();
-            if expr.trim().is_empty() {
-                return Err(format!("Empty launch axis expression in {}", ctx));
+            RawLaunchAxis::Typed(t) => {
+                if t.expr.trim().is_empty() {
+                    return Err(format!("Empty launch axis expression in {}", ctx));
+                }
+                let abi_type = match t.abi_type {
+                    None => None,
+                    Some(s) => Some(AbiIntType::parse(&s, &format!("{}.abi_type", ctx))?),
+                };
+                Ok(LaunchAxisSpec {
+                    expr: t.expr,
+                    abi_type,
+                })
             }
-            let abi_type = match obj_get(entries, "abi_type") {
-                None | Some(JsonVal::Null) => None,
-                Some(v) => Some(AbiIntType::parse(
-                    v.as_str()?,
-                    &format!("{}.abi_type", ctx),
-                )?),
-            };
-            Ok(LaunchAxisSpec { expr, abi_type })
         }
-        _ => Err(format!(
-            "Launch axis in {} must be an expression string or typed axis object",
-            ctx
-        )),
     }
 }
 
-fn parse_opt_pos_int(
-    entries: &[(String, JsonVal)],
-    key: &str,
-    ctx: &str,
-) -> Result<Option<i64>, String> {
-    match obj_get(entries, key) {
-        None | Some(JsonVal::Null) => Ok(None),
-        Some(v) => {
-            let n = v.as_int()?;
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLaunchGrid {
+    x: RawLaunchAxis,
+    y: Option<RawLaunchAxis>,
+    z: Option<RawLaunchAxis>,
+    ntid_x: Option<i64>,
+    ntid_y: Option<i64>,
+    ntid_z: Option<i64>,
+    cluster_ctas: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDimBound {
+    min: i64,
+    max: i64,
+    divisible_by: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTypedScalarBinding {
+    expr: String,
+    abi_type: Option<String>,
+    value_domain: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawScalarBinding {
+    Expr(String),
+    Typed(RawTypedScalarBinding),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTensorBinding {
+    access: String,
+    elem_bytes: i64,
+    total_elements_expr: String,
+    logical_slice_bytes_per_block_expr: Option<String>,
+    updated_slice_bytes_expr: Option<String>,
+    must_read: Option<bool>,
+    index_domain: Option<IndexValueDomain>,
+    value_domain: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContract {
+    kernel_name: String,
+    dims: Map<String, serde_json::Value>,
+    scalar_bindings: Option<Map<String, serde_json::Value>>,
+    block_dim_expr: String,
+    launch_grid: Option<RawLaunchGrid>,
+    threads_per_block: i64,
+    tensors: Map<String, serde_json::Value>,
+}
+
+fn check_opt_pos_int(val: Option<i64>, key: &str, ctx: &str) -> Result<Option<i64>, String> {
+    match val {
+        None => Ok(None),
+        Some(n) => {
             if n < 1 {
                 return Err(format!("{} must be >= 1 in {}", key, ctx));
             }
@@ -268,61 +352,50 @@ fn is_reserved_launch_key(key: &str) -> bool {
 }
 
 pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, String> {
-    let root = parse_json(text)?;
-    let obj = root.as_obj()?;
-    obj_check_keys(
-        obj,
-        &[
-            "kernel_name",
-            "dims",
-            "scalar_bindings",
-            "block_dim_expr",
-            "launch_grid",
-            "threads_per_block",
-            "tensors",
-        ],
-        ctx,
-    )?;
+    let raw: RawContract = serde_json::from_str(text).map_err(|e| {
+        ContractError::Json {
+            ctx: ctx.to_string(),
+            message: e.to_string(),
+        }
+        .to_string()
+    })?;
 
-    let kernel_name = obj_req(obj, "kernel_name", ctx)?.as_str()?.to_string();
-    let block_dim_expr = obj_req(obj, "block_dim_expr", ctx)?.as_str()?.to_string();
-    if block_dim_expr.trim().is_empty() {
-        return Err(format!("block_dim_expr must not be empty in {}", ctx));
+    if raw.block_dim_expr.trim().is_empty() {
+        return Err(
+            ContractError::Validation(format!("block_dim_expr must not be empty in {}", ctx))
+                .to_string(),
+        );
     }
-    let threads_per_block = obj_req(obj, "threads_per_block", ctx)?.as_int()?;
-    if threads_per_block < 1 {
-        return Err(format!("threads_per_block must be >= 1 in {}", ctx));
+    if raw.threads_per_block < 1 {
+        return Err(
+            ContractError::Validation(format!("threads_per_block must be >= 1 in {}", ctx))
+                .to_string(),
+        );
     }
 
-    let launch_grid = match obj_get(obj, "launch_grid") {
-        None | Some(JsonVal::Null) => None,
-        Some(lg_val) => {
+    let launch_grid = match raw.launch_grid {
+        None => None,
+        Some(lg) => {
             let lg_ctx = format!("{}.launch_grid", ctx);
-            let lg_obj = lg_val.as_obj()?;
-            obj_check_keys(
-                lg_obj,
-                &["x", "y", "z", "ntid_x", "ntid_y", "ntid_z", "cluster_ctas"],
-                &lg_ctx,
-            )?;
-            let x = parse_launch_axis(obj_req(lg_obj, "x", &lg_ctx)?, &format!("{}.x", lg_ctx))?;
-            let y = match obj_get(lg_obj, "y") {
-                None | Some(JsonVal::Null) => None,
-                Some(yv) => Some(parse_launch_axis(yv, &format!("{}.y", lg_ctx))?),
+            let x = lg.x.into_spec(&format!("{}.x", lg_ctx))?;
+            let y = match lg.y {
+                None => None,
+                Some(yv) => Some(yv.into_spec(&format!("{}.y", lg_ctx))?),
             };
-            let z = match obj_get(lg_obj, "z") {
-                None | Some(JsonVal::Null) => None,
-                Some(zv) => Some(parse_launch_axis(zv, &format!("{}.z", lg_ctx))?),
+            let z = match lg.z {
+                None => None,
+                Some(zv) => Some(zv.into_spec(&format!("{}.z", lg_ctx))?),
             };
-            if y.is_none() && z.is_none() && x.expr.trim() != block_dim_expr.trim() {
+            if y.is_none() && z.is_none() && x.expr.trim() != raw.block_dim_expr.trim() {
                 return Err(format!(
                     "1D launch_grid.x ('{}') must match block_dim_expr ('{}') in {}",
-                    x.expr, block_dim_expr, lg_ctx
+                    x.expr, raw.block_dim_expr, lg_ctx
                 ));
             }
-            let ntid_x = parse_opt_pos_int(lg_obj, "ntid_x", &lg_ctx)?;
-            let ntid_y = parse_opt_pos_int(lg_obj, "ntid_y", &lg_ctx)?;
-            let ntid_z = parse_opt_pos_int(lg_obj, "ntid_z", &lg_ctx)?;
-            let cluster_ctas = parse_opt_pos_int(lg_obj, "cluster_ctas", &lg_ctx)?;
+            let ntid_x = check_opt_pos_int(lg.ntid_x, "ntid_x", &lg_ctx)?;
+            let ntid_y = check_opt_pos_int(lg.ntid_y, "ntid_y", &lg_ctx)?;
+            let ntid_z = check_opt_pos_int(lg.ntid_z, "ntid_z", &lg_ctx)?;
+            let cluster_ctas = check_opt_pos_int(lg.cluster_ctas, "cluster_ctas", &lg_ctx)?;
             if ntid_x.is_some() || ntid_y.is_some() || ntid_z.is_some() {
                 let nx = ntid_x.map_or(1, |v| v);
                 let ny = ntid_y.map_or(1, |v| v);
@@ -331,20 +404,20 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                     .checked_mul(ny)
                     .and_then(|p| p.checked_mul(nz))
                     .ok_or_else(|| format!("ntid product overflow in {}", lg_ctx))?;
-                if threads_per_block % prod != 0 {
+                if raw.threads_per_block % prod != 0 {
                     return Err(format!(
                         "threads_per_block ({}) is not divisible by launch_grid ntid product ({}) in {}",
-                        threads_per_block, prod, lg_ctx
+                        raw.threads_per_block, prod, lg_ctx
                     ));
                 }
                 if ntid_x.is_some()
                     && ntid_y.is_some()
                     && ntid_z.is_some()
-                    && prod != threads_per_block
+                    && prod != raw.threads_per_block
                 {
                     return Err(format!(
                         "Explicit 3D ntid product ({}) must equal threads_per_block ({}) in {}",
-                        prod, threads_per_block, lg_ctx
+                        prod, raw.threads_per_block, lg_ctx
                     ));
                 }
             }
@@ -360,206 +433,157 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
         }
     };
 
-    let dims_entries = obj_req(obj, "dims", ctx)?.as_obj()?;
-    let mut dim_order = Vec::with_capacity(dims_entries.len());
+    let mut dim_order = Vec::with_capacity(raw.dims.len());
     let mut dims = BTreeMap::new();
-    for (d_name, d_val) in dims_entries {
+    for (d_name, d_val) in raw.dims {
         let d_ctx = format!("{}.dims.{}", ctx, d_name);
-        let d_obj = d_val.as_obj()?;
-        obj_check_keys(d_obj, &["min", "max", "divisible_by"], &d_ctx)?;
-        let min_val = obj_req(d_obj, "min", &d_ctx)?.as_int()?;
-        let max_val = obj_req(d_obj, "max", &d_ctx)?.as_int()?;
-        let divisible_by = obj_req(d_obj, "divisible_by", &d_ctx)?.as_int()?;
-        if min_val < 0 || max_val < min_val || divisible_by < 1 {
+        let db: RawDimBound = serde_json::from_value(d_val).map_err(|e| {
+            ContractError::Json {
+                ctx: d_ctx.clone(),
+                message: e.to_string(),
+            }
+            .to_string()
+        })?;
+        if db.min < 0 || db.max < db.min || db.divisible_by < 1 {
             return Err(format!("Invalid dimension bound in {}", d_ctx));
         }
         dim_order.push(d_name.clone());
         dims.insert(
             d_name.clone(),
             SymDimBound {
-                name: d_name.clone(),
-                min_val,
-                max_val,
-                divisible_by,
+                name: d_name,
+                min_val: db.min,
+                max_val: db.max,
+                divisible_by: db.divisible_by,
             },
         );
     }
 
     let mut scalar_order = Vec::new();
     let mut scalar_bindings = BTreeMap::new();
-    if let Some(sb_val) = obj_get(obj, "scalar_bindings") {
-        if !matches!(sb_val, JsonVal::Null) {
-            for (s_name, s_val) in sb_val.as_obj()? {
-                if is_reserved_launch_key(s_name) {
-                    return Err(format!(
-                        "Launch geometry key '{}' in {} must be declared under launch_grid, not scalar_bindings",
-                        s_name, ctx
-                    ));
-                }
-                let s_ctx = format!("{}.scalar_bindings.{}", ctx, s_name);
-                let binding = match s_val {
-                    JsonVal::Str(s) => {
-                        if s.trim().is_empty() {
-                            return Err(format!("Empty scalar binding expression in {}", s_ctx));
-                        }
-                        ScalarBinding {
-                            name: s_name.clone(),
-                            expr: s.clone(),
-                            abi_type: None,
-                            value_domain: None,
-                        }
-                    }
-                    JsonVal::Obj(s_obj) => {
-                        obj_check_keys(s_obj, &["expr", "abi_type", "value_domain"], &s_ctx)?;
-                        let expr = obj_req(s_obj, "expr", &s_ctx)?.as_str()?.to_string();
-                        if expr.trim().is_empty() {
-                            return Err(format!("Empty scalar binding expression in {}", s_ctx));
-                        }
-                        let abi_type = match obj_get(s_obj, "abi_type") {
-                            None | Some(JsonVal::Null) => None,
-                            Some(v) => Some(AbiIntType::parse(
-                                v.as_str()?,
-                                &format!("{}.abi_type", s_ctx),
-                            )?),
-                        };
-                        let value_domain = match obj_get(s_obj, "value_domain") {
-                            None | Some(JsonVal::Null) => None,
-                            Some(v) => Some(FloatValueDomain::parse(
-                                v.as_str()?,
-                                &format!("{}.value_domain", s_ctx),
-                            )?),
-                        };
-                        ScalarBinding {
-                            name: s_name.clone(),
-                            expr,
-                            abi_type,
-                            value_domain,
-                        }
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Scalar binding '{}' in {} must be an expression string or typed binding object",
-                            s_name, ctx
-                        ));
-                    }
-                };
-                scalar_order.push(s_name.clone());
-                scalar_bindings.insert(s_name.clone(), binding);
+    if let Some(sb_map) = raw.scalar_bindings {
+        for (s_name, s_val) in sb_map {
+            if is_reserved_launch_key(&s_name) {
+                return Err(format!(
+                    "Launch geometry key '{}' in {} must be declared under launch_grid, not scalar_bindings",
+                    s_name, ctx
+                ));
             }
+            let s_ctx = format!("{}.scalar_bindings.{}", ctx, s_name);
+            let parsed_sb: RawScalarBinding = serde_json::from_value(s_val).map_err(|e| {
+                ContractError::Json {
+                    ctx: s_ctx.clone(),
+                    message: e.to_string(),
+                }
+                .to_string()
+            })?;
+            let binding = match parsed_sb {
+                RawScalarBinding::Expr(expr) => {
+                    if expr.trim().is_empty() {
+                        return Err(format!("Empty scalar binding expression in {}", s_ctx));
+                    }
+                    ScalarBinding {
+                        name: s_name.clone(),
+                        expr,
+                        abi_type: None,
+                        value_domain: None,
+                    }
+                }
+                RawScalarBinding::Typed(t) => {
+                    if t.expr.trim().is_empty() {
+                        return Err(format!("Empty scalar binding expression in {}", s_ctx));
+                    }
+                    let abi_type = match t.abi_type {
+                        None => None,
+                        Some(s) => Some(AbiIntType::parse(&s, &format!("{}.abi_type", s_ctx))?),
+                    };
+                    let value_domain = match t.value_domain {
+                        None => None,
+                        Some(s) => Some(FloatValueDomain::parse(
+                            &s,
+                            &format!("{}.value_domain", s_ctx),
+                        )?),
+                    };
+                    ScalarBinding {
+                        name: s_name.clone(),
+                        expr: t.expr,
+                        abi_type,
+                        value_domain,
+                    }
+                }
+            };
+            scalar_order.push(s_name.clone());
+            scalar_bindings.insert(s_name, binding);
         }
     }
 
-    let tensors_entries = obj_req(obj, "tensors", ctx)?.as_obj()?;
-    let mut tensor_order = Vec::with_capacity(tensors_entries.len());
+    let mut tensor_order = Vec::with_capacity(raw.tensors.len());
     let mut tensors = BTreeMap::new();
-    for (t_name, t_val) in tensors_entries {
+    for (t_name, t_val) in raw.tensors {
         let t_ctx = format!("{}.tensors.{}", ctx, t_name);
-        let t_obj = t_val.as_obj()?;
-        obj_check_keys(
-            t_obj,
-            &[
-                "access",
-                "elem_bytes",
-                "total_elements_expr",
-                "logical_slice_bytes_per_block_expr",
-                "updated_slice_bytes_expr",
-                "must_read",
-                "index_domain",
-                "value_domain",
-            ],
-            &t_ctx,
-        )?;
-        let access = obj_req(t_obj, "access", &t_ctx)?.as_str()?.to_string();
-        if access != "read_only" && access != "write_only" && access != "read_write" {
-            return Err(format!("Invalid tensor access '{}' in {}", access, t_ctx));
+        let rt: RawTensorBinding = serde_json::from_value(t_val).map_err(|e| {
+            ContractError::Json {
+                ctx: t_ctx.clone(),
+                message: e.to_string(),
+            }
+            .to_string()
+        })?;
+        if rt.access != "read_only" && rt.access != "write_only" && rt.access != "read_write" {
+            return Err(format!("Invalid tensor access '{}' in {}", rt.access, t_ctx));
         }
-        let elem_bytes = obj_req(t_obj, "elem_bytes", &t_ctx)?.as_int()?;
-        if elem_bytes < 1 {
+        if rt.elem_bytes < 1 {
             return Err(format!("Invalid elem_bytes in {}", t_ctx));
         }
-        let total_elements_expr = obj_req(t_obj, "total_elements_expr", &t_ctx)?
-            .as_str()?
-            .to_string();
-
-        let logical_slice_bytes_per_block_expr =
-            match obj_get(t_obj, "logical_slice_bytes_per_block_expr") {
-                None | Some(JsonVal::Null) => None,
-                Some(v) => Some(v.as_str()?.to_string()),
-            };
-
-        let updated_slice_bytes_expr = match obj_get(t_obj, "updated_slice_bytes_expr") {
-            None | Some(JsonVal::Null) => None,
-            Some(v) => {
-                let s = v.as_str()?.to_string();
-                if s.trim().is_empty() {
-                    return Err(format!("Empty updated_slice_bytes_expr in {}", t_ctx));
-                }
-                Some(s)
+        if let Some(ref u) = rt.updated_slice_bytes_expr {
+            if u.trim().is_empty() {
+                return Err(format!("Empty updated_slice_bytes_expr in {}", t_ctx));
             }
-        };
-
-        let must_read = match obj_get(t_obj, "must_read") {
-            None | Some(JsonVal::Null) => None,
-            Some(JsonVal::Bool(b)) => Some(*b),
-            Some(_) => return Err(format!("must_read must be a boolean in {}", t_ctx)),
-        };
-
-        let index_domain = match obj_get(t_obj, "index_domain") {
-            None | Some(JsonVal::Null) => None,
-            Some(dom_v) => {
-                let dom_ctx = format!("{}.index_domain", t_ctx);
-                let dom_obj = dom_v.as_obj()?;
-                obj_check_keys(dom_obj, &["min_expr", "max_exclusive_dim"], &dom_ctx)?;
-                Some(IndexValueDomain {
-                    min_expr: obj_req(dom_obj, "min_expr", &dom_ctx)?.as_str()?.to_string(),
-                    max_exclusive_dim: obj_req(dom_obj, "max_exclusive_dim", &dom_ctx)?
-                        .as_str()?
-                        .to_string(),
-                })
-            }
-        };
-
-        let value_domain = match obj_get(t_obj, "value_domain") {
-            None | Some(JsonVal::Null) => None,
-            Some(vd) => Some(FloatValueDomain::parse(
-                vd.as_str()?,
+        }
+        let value_domain = match rt.value_domain {
+            None => None,
+            Some(s) => Some(FloatValueDomain::parse(
+                &s,
                 &format!("{}.value_domain", t_ctx),
             )?),
         };
-
         tensor_order.push(t_name.clone());
         tensors.insert(
             t_name.clone(),
             TensorBinding {
-                name: t_name.clone(),
-                access,
-                elem_bytes,
-                total_elements_expr,
-                logical_slice_bytes_per_block_expr,
-                updated_slice_bytes_expr,
-                must_read,
-                index_domain,
+                name: t_name,
+                access: rt.access,
+                elem_bytes: rt.elem_bytes,
+                total_elements_expr: rt.total_elements_expr,
+                logical_slice_bytes_per_block_expr: rt.logical_slice_bytes_per_block_expr,
+                updated_slice_bytes_expr: rt.updated_slice_bytes_expr,
+                must_read: rt.must_read,
+                index_domain: rt.index_domain,
                 value_domain,
             },
         );
     }
 
     Ok(KernelContract {
-        kernel_name,
+        kernel_name: raw.kernel_name,
         dim_order,
         dims,
         scalar_order,
         scalar_bindings,
-        block_dim_expr,
+        block_dim_expr: raw.block_dim_expr,
         launch_grid,
-        threads_per_block,
+        threads_per_block: raw.threads_per_block,
         tensor_order,
         tensors,
     })
 }
 
 pub fn load_contract(path: &Path) -> Result<KernelContract, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("Failed reading contract '{}': {}", path.display(), e))?;
+    let text = fs::read_to_string(path).map_err(|e| {
+        ContractError::Io {
+            path: path.display().to_string(),
+            source: e,
+        }
+        .to_string()
+    })?;
     parse_contract_str(&text, &path.display().to_string())
 }

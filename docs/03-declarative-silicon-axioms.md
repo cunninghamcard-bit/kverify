@@ -4,8 +4,8 @@
 
 Both modern GPUs and decoupled NPUs execute instructions across concurrent asynchronous engines sharing partitioned on-chip SRAM arenas and global memory:
 
-- NVIDIA Ampere, Hopper, and Blackwell architectures couple warp groups with asynchronous copy and tensor-memory engines coordinated through shared-memory transaction barriers, group wait primitives, named barriers, and asynchronous proxy fences.
-- Huawei Ascend DaVinci architectures decouple scalar, vector, cube matrix, DMA load, DMA store, L1-to-L0 transfer, and accumulator fixpipe queues coordinated through bounded-capacity hardware event flags, cross-core flags, and explicit data-cache clean-and-invalidate instructions.
+- NVIDIA Ampere, Hopper, datacenter Blackwell, and workstation Blackwell architectures couple thread-parallel warp groups with asynchronous copy engines—and, on datacenter Blackwell exclusively, dynamic tensor-memory accumulator arenas—coordinated through shared-memory transaction barriers, group wait primitives, named barriers, and asynchronous proxy fences.
+- Huawei Ascend DaVinci architectures decouple scalar, vector, cube matrix, DMA load, DMA store, L1-to-L0 transfer, and accumulator fixpipe queues under explicit core-ratio execution models coordinated through bounded-capacity hardware event flags, cross-core flags, and cache-line-granular scalar data-cache clean-and-invalidate instructions.
 
 ## Physical Footprint versus Logical View
 

@@ -6,3 +6,5 @@ edition = "2021"
 [dependencies]
 kverify-core = { path = "../kverify-core" }
 kverify-ir = { path = "../kverify-ir" }
+logos = { workspace = true }
+winnow = { workspace = true }

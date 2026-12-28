@@ -6,6 +6,8 @@ use kverify_core::report::Finding;
 use kverify_ir::cfg::{LifecycleKind, MemKind, SyncKind};
 use kverify_ir::expr::{parse_contract_expr, subst_bool, subst_sym, SymExpr};
 use kverify_middle::model::{AnalyzedKernel, LoweredLifecycleOp, LoweredSyncOp, PhaseTag};
+use petgraph::algo::tarjan_scc;
+use petgraph::graphmap::DiGraphMap;
 
 use crate::smt::{smt_int, SatOutcome, SmtContext, Z3Process};
 
@@ -18,27 +20,6 @@ fn merge_loop_indices(a: &[usize], b: &[usize]) -> Vec<usize> {
         set.insert(y);
     }
     set.into_iter().collect()
-}
-
-fn has_cycle_dfs(
-    node: usize,
-    adj: &BTreeMap<usize, BTreeSet<usize>>,
-    visiting: &mut BTreeSet<usize>,
-    visited: &mut BTreeSet<usize>,
-) -> bool {
-    visiting.insert(node);
-    if let Some(neighbors) = adj.get(&node) {
-        for &nxt in neighbors {
-            if visiting.contains(&nxt)
-                || (!visited.contains(&nxt) && has_cycle_dfs(nxt, adj, visiting, visited))
-            {
-                return true;
-            }
-        }
-    }
-    visiting.remove(&node);
-    visited.insert(node);
-    false
 }
 
 pub fn verify_synchronization(
@@ -712,7 +693,8 @@ pub fn verify_synchronization(
         };
 
         for (s_op, w_op) in pairs {
-            if arch.vendor == "ascend" && s_op.phase == w_op.phase {
+            if arch.execution_model.requires_same_phase_guard_symmetry() && s_op.phase == w_op.phase
+            {
                 let mut guard_diverged = false;
                 let res_g: Result<(), String> = (|| {
                     let mut ctx = SmtContext::new(contract)?;
@@ -848,17 +830,27 @@ pub fn verify_synchronization(
             .insert(w_eid);
     }
 
-    let mut visiting = BTreeSet::new();
-    let mut visited = BTreeSet::new();
+    let mut ev_graph = DiGraphMap::<usize, ()>::new();
     for &eid in &all_ev_ids {
-        if !visited.contains(&eid) && has_cycle_dfs(eid, &ev_adj, &mut visiting, &mut visited) {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "SYNC_DEADLOCK_CYCLE".to_string(),
-                message: format!("Event-level happens-before cycle detected at op_id={}", eid),
-                witness: BTreeMap::new(),
-            });
-            break;
+        ev_graph.add_node(eid);
+    }
+    for (&src, dsts) in &ev_adj {
+        for &dst in dsts {
+            ev_graph.add_edge(src, dst, ());
+        }
+    }
+    for scc in tarjan_scc(&ev_graph) {
+        let is_cycle = scc.len() > 1 || (scc.len() == 1 && ev_graph.contains_edge(scc[0], scc[0]));
+        if is_cycle {
+            if let Some(&eid) = scc.iter().min() {
+                findings.push(Finding {
+                    category: "sync".to_string(),
+                    rule_id: "SYNC_DEADLOCK_CYCLE".to_string(),
+                    message: format!("Event-level happens-before cycle detected at op_id={}", eid),
+                    witness: BTreeMap::new(),
+                });
+                break;
+            }
         }
     }
 
@@ -1003,7 +995,7 @@ pub fn verify_synchronization(
             if contract.threads_per_block > 1
                 && arch.sram_pools.contains_key(&e1.space)
                 && e1.unit == e2.unit
-                && e1.unit.starts_with("WARP_GROUP")
+                && arch.is_thread_parallel_unit(&e1.unit)
             {
                 let has_bar = match barrier_ids_by_unit.get(&e1.unit) {
                     Some(bids) => bids.iter().any(|&bid| e1.op_id < bid && bid < e2.op_id),
@@ -1309,21 +1301,21 @@ pub fn verify_synchronization(
                             || (s.kind == SyncKind::Barrier && s.sem_class == "named_barrier"))
                             && !s.active_loops.is_empty()
                     });
-                    let is_s2g_raw = e1.unit.starts_with("WARP_GROUP")
+                    let is_s2g_raw = arch.is_thread_parallel_unit(&e1.unit)
                         && e1.kind == MemKind::Write
-                        && e2.unit == "TMA_ENGINE"
+                        && arch.is_async_dma_unit(&e2.unit)
                         && e2.kind == MemKind::Read;
                     let is_loop_war_proxy_hazard = req_prim == "proxy_fence"
                         && !e1.active_loops.is_empty()
                         && !e2.active_loops.is_empty()
                         && !has_loop_proxy_or_bar
-                        && ((e1.unit.starts_with("WARP_GROUP")
+                        && ((arch.is_thread_parallel_unit(&e1.unit)
                             && e1.kind == MemKind::Read
-                            && e2.unit == "TMA_ENGINE"
+                            && arch.is_async_dma_unit(&e2.unit)
                             && e2.kind == MemKind::Write)
-                            || (e2.unit.starts_with("WARP_GROUP")
+                            || (arch.is_thread_parallel_unit(&e2.unit)
                                 && e2.kind == MemKind::Read
-                                && e1.unit == "TMA_ENGINE"
+                                && arch.is_async_dma_unit(&e1.unit)
                                 && e1.kind == MemKind::Write));
                     let requires_check = if req_prim == "proxy_fence" {
                         is_s2g_raw || is_loop_war_proxy_hazard
@@ -1370,26 +1362,43 @@ pub fn verify_synchronization(
                                 smt_int(contract.threads_per_block)
                             ));
 
-                            let lo1_e = subst_sym(
+                            let mut lo1_e = subst_sym(
                                 &e1.physical_lo,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             );
-                            let hi1_e = subst_sym(
+                            let mut hi1_e = subst_sym(
                                 &e1.physical_hi,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             );
-                            let lo2_e = subst_sym(
+                            let mut lo2_e = subst_sym(
                                 &e2.physical_lo,
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             );
-                            let hi2_e = subst_sym(
+                            let mut hi2_e = subst_sym(
                                 &e2.physical_hi,
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             );
+                            if req_prim == "dcci" && arch.dcache_line_bytes > 1 {
+                                let line = arch.dcache_line_bytes;
+                                if !arch.is_async_dma_unit(&e1.unit) {
+                                    lo1_e = SymExpr::mul(
+                                        SymExpr::FloorDiv(Box::new(lo1_e), line),
+                                        SymExpr::Const(line),
+                                    );
+                                    hi1_e = SymExpr::AlignUp(Box::new(hi1_e), line);
+                                }
+                                if !arch.is_async_dma_unit(&e2.unit) {
+                                    lo2_e = SymExpr::mul(
+                                        SymExpr::FloorDiv(Box::new(lo2_e), line),
+                                        SymExpr::Const(line),
+                                    );
+                                    hi2_e = SymExpr::AlignUp(Box::new(hi2_e), line);
+                                }
+                            }
                             if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
                                 return Ok(());
                             }

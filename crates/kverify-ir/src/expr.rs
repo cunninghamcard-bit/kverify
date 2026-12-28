@@ -71,7 +71,10 @@ pub enum SymExpr {
     SymMod(Box<SymExpr>, Box<SymExpr>),
     AlignUp(Box<SymExpr>, i64),
     BitAnd(Box<SymExpr>, Box<SymExpr>),
+    BitOr(Box<SymExpr>, Box<SymExpr>),
     BitXor(Box<SymExpr>, Box<SymExpr>),
+    BitShl(Box<SymExpr>, Box<SymExpr>),
+    BitShr(Box<SymExpr>, Box<SymExpr>),
     NarrowCast {
         expr: Box<SymExpr>,
         bits: u32,
@@ -185,7 +188,10 @@ impl SymExpr {
             | SymExpr::SymDiv(l, r)
             | SymExpr::SymMod(l, r)
             | SymExpr::BitAnd(l, r)
-            | SymExpr::BitXor(l, r) => l.first_unknown().or_else(|| r.first_unknown()),
+            | SymExpr::BitOr(l, r)
+            | SymExpr::BitXor(l, r)
+            | SymExpr::BitShl(l, r)
+            | SymExpr::BitShr(l, r) => l.first_unknown().or_else(|| r.first_unknown()),
             SymExpr::FloorDiv(n, _) | SymExpr::CeilDiv(n, _) | SymExpr::Mod(n, _) | SymExpr::AlignUp(n, _) => {
                 n.first_unknown()
             }
@@ -286,7 +292,10 @@ pub fn collect_unknowns_sym(expr: &SymExpr, out: &mut Vec<String>) {
         | SymExpr::SymDiv(l, r)
         | SymExpr::SymMod(l, r)
         | SymExpr::BitAnd(l, r)
-        | SymExpr::BitXor(l, r) => {
+        | SymExpr::BitOr(l, r)
+        | SymExpr::BitXor(l, r)
+        | SymExpr::BitShl(l, r)
+        | SymExpr::BitShr(l, r) => {
             collect_unknowns_sym(l, out);
             collect_unknowns_sym(r, out);
         }
@@ -392,7 +401,19 @@ pub fn subst_sym(expr: &SymExpr, target: &str, replacement: &SymExpr) -> SymExpr
             Box::new(subst_sym(l, target, replacement)),
             Box::new(subst_sym(r, target, replacement)),
         ),
+        SymExpr::BitOr(l, r) => SymExpr::BitOr(
+            Box::new(subst_sym(l, target, replacement)),
+            Box::new(subst_sym(r, target, replacement)),
+        ),
         SymExpr::BitXor(l, r) => SymExpr::BitXor(
+            Box::new(subst_sym(l, target, replacement)),
+            Box::new(subst_sym(r, target, replacement)),
+        ),
+        SymExpr::BitShl(l, r) => SymExpr::BitShl(
+            Box::new(subst_sym(l, target, replacement)),
+            Box::new(subst_sym(r, target, replacement)),
+        ),
+        SymExpr::BitShr(l, r) => SymExpr::BitShr(
             Box::new(subst_sym(l, target, replacement)),
             Box::new(subst_sym(r, target, replacement)),
         ),
@@ -462,7 +483,10 @@ pub fn collect_sym_vars(expr: &SymExpr, out: &mut BTreeSet<String>) {
         | SymExpr::SymDiv(l, r)
         | SymExpr::SymMod(l, r)
         | SymExpr::BitAnd(l, r)
-        | SymExpr::BitXor(l, r) => {
+        | SymExpr::BitOr(l, r)
+        | SymExpr::BitXor(l, r)
+        | SymExpr::BitShl(l, r)
+        | SymExpr::BitShr(l, r) => {
             collect_sym_vars(l, out);
             collect_sym_vars(r, out);
         }
@@ -522,7 +546,10 @@ pub fn collect_sym_divisors(expr: &SymExpr, out: &mut BTreeSet<i64>) {
         | SymExpr::SymDiv(l, r)
         | SymExpr::SymMod(l, r)
         | SymExpr::BitAnd(l, r)
-        | SymExpr::BitXor(l, r) => {
+        | SymExpr::BitOr(l, r)
+        | SymExpr::BitXor(l, r)
+        | SymExpr::BitShl(l, r)
+        | SymExpr::BitShr(l, r) => {
             collect_sym_divisors(l, out);
             collect_sym_divisors(r, out);
         }
@@ -590,7 +617,28 @@ pub fn eval_const_sym(expr: &SymExpr) -> Option<i64> {
             Some(if rem == 0 { v } else { v + (*a - rem) })
         }
         SymExpr::BitAnd(l, r) => Some(eval_const_sym(l)? & eval_const_sym(r)?),
+        SymExpr::BitOr(l, r) => Some(eval_const_sym(l)? | eval_const_sym(r)?),
         SymExpr::BitXor(l, r) => Some(eval_const_sym(l)? ^ eval_const_sym(r)?),
+        SymExpr::BitShl(l, r) => {
+            let lv = eval_const_sym(l)?;
+            let rv = eval_const_sym(r)?;
+            if !(0..63).contains(&rv) {
+                Some(0)
+            } else {
+                Some(lv.wrapping_shl(rv as u32))
+            }
+        }
+        SymExpr::BitShr(l, r) => {
+            let lv = eval_const_sym(l)?;
+            let rv = eval_const_sym(r)?;
+            if !(0..63).contains(&rv) {
+                Some(0)
+            } else if lv >= 0 {
+                Some(lv >> (rv as u32))
+            } else {
+                None
+            }
+        }
         SymExpr::NarrowCast { expr: inner, .. } => eval_const_sym(inner),
         SymExpr::Ite {
             cond,

@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use petgraph::algo::dominators::simple_fast;
+use petgraph::graphmap::DiGraphMap;
+use petgraph::visit::DfsPostOrder;
+
 use crate::cfg::{BlockId, CfgProgram};
 
 #[derive(Debug, Clone)]
@@ -14,7 +18,8 @@ pub struct DominatorTree {
 
 impl DominatorTree {
     pub fn dominates(&self, a: BlockId, b: BlockId) -> bool {
-        if !self.reachable[a] || !self.reachable[b] {
+        if a >= self.num_blocks || b >= self.num_blocks || !self.reachable[a] || !self.reachable[b]
+        {
             return false;
         }
         let mut cur = Some(b);
@@ -32,87 +37,41 @@ impl DominatorTree {
     }
 }
 
-fn dfs_postorder(
-    u: BlockId,
-    adj: &[Vec<BlockId>],
-    visited: &mut [bool],
-    post: &mut Vec<BlockId>,
-) {
-    visited[u] = true;
-    for &v in &adj[u] {
-        if !visited[v] {
-            dfs_postorder(v, adj, visited, post);
-        }
-    }
-    post.push(u);
-}
-
-fn intersect_dom(
-    mut b1: BlockId,
-    mut b2: BlockId,
-    idom: &[Option<BlockId>],
-    rpo_pos: &[usize],
-) -> BlockId {
-    while b1 != b2 {
-        while rpo_pos[b1] > rpo_pos[b2] {
-            match idom[b1] {
-                Some(p) => b1 = p,
-                None => break,
-            }
-        }
-        while rpo_pos[b2] > rpo_pos[b1] {
-            match idom[b2] {
-                Some(p) => b2 = p,
-                None => break,
-            }
-        }
-    }
-    b1
-}
-
 pub fn compute_dominators_from_adj(
     num_blocks: usize,
     entry: BlockId,
     succs: &[Vec<BlockId>],
     preds: &[Vec<BlockId>],
 ) -> DominatorTree {
-    let mut visited = vec![false; num_blocks];
+    let mut graph = DiGraphMap::<BlockId, ()>::new();
+    for u in 0..num_blocks {
+        graph.add_node(u);
+        for &v in &succs[u] {
+            if v < num_blocks {
+                graph.add_edge(u, v, ());
+            }
+        }
+    }
+
+    let mut reachable = vec![false; num_blocks];
     let mut post = Vec::new();
     if entry < num_blocks {
-        dfs_postorder(entry, succs, &mut visited, &mut post);
+        let mut dfs = DfsPostOrder::new(&graph, entry);
+        while let Some(nx) = dfs.next(&graph) {
+            reachable[nx] = true;
+            post.push(nx);
+        }
     }
     let mut rpo = post;
     rpo.reverse();
 
-    let mut rpo_pos = vec![usize::MAX; num_blocks];
-    for (idx, &b) in rpo.iter().enumerate() {
-        rpo_pos[b] = idx;
-    }
-
     let mut idom: Vec<Option<BlockId>> = vec![None; num_blocks];
     if entry < num_blocks {
+        let doms = simple_fast(&graph, entry);
         idom[entry] = Some(entry);
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
         for &b in &rpo {
-            if b == entry {
-                continue;
-            }
-            let mut new_idom: Option<BlockId> = None;
-            for &p in &preds[b] {
-                if idom[p].is_some() {
-                    new_idom = Some(match new_idom {
-                        None => p,
-                        Some(cur) => intersect_dom(p, cur, &idom, &rpo_pos),
-                    });
-                }
-            }
-            if idom[b] != new_idom {
-                idom[b] = new_idom;
-                changed = true;
+            if b != entry {
+                idom[b] = doms.immediate_dominator(b);
             }
         }
     }
@@ -130,12 +89,12 @@ pub fn compute_dominators_from_adj(
 
     let mut frontier = vec![BTreeSet::new(); num_blocks];
     for b in 0..num_blocks {
-        if !visited[b] || preds[b].len() < 2 {
+        if !reachable[b] || preds[b].len() < 2 {
             continue;
         }
         let target_idom = idom[b];
         for &p in &preds[b] {
-            if !visited[p] {
+            if p >= num_blocks || !reachable[p] {
                 continue;
             }
             let mut runner = Some(p);
@@ -155,7 +114,7 @@ pub fn compute_dominators_from_adj(
 
     DominatorTree {
         num_blocks,
-        reachable: visited,
+        reachable,
         rpo,
         idom,
         children,

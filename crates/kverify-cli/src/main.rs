@@ -1,61 +1,81 @@
 #![deny(warnings)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 
+use clap::{Parser, Subcommand};
 use kverify_core::contract::Verdict;
-use kverify_core::json_codec::{to_json_pretty, JsonVal};
+use kverify_core::report::format_critical_shapes_json;
 use kverify_prover::engine::{synthesize_only_file, verify_equivalence_files, verify_ir_file};
 
-fn run_args(args: &[String]) -> Result<i32, String> {
-    if args.len() < 2 {
-        return Err(
-            "Usage: kverify <check|synthesize-shapes|verify-equiv> <ir_path> ...".to_string(),
-        );
-    }
-    let subcmd = args[1].as_str();
-    match subcmd {
-        "check" => {
-            if args.len() < 3 {
-                return Err("Missing <ir_path> for 'kverify check'".to_string());
-            }
-            let ir_path = PathBuf::from(&args[2]);
-            let mut contract_path: Option<PathBuf> = None;
-            let mut arch_spec: Option<String> = None;
-            let mut archs_dir: Option<PathBuf> = None;
-            let mut out_report: Option<PathBuf> = None;
-            let mut out_shapes: Option<PathBuf> = None;
-            let mut dump_smt2: Option<PathBuf> = None;
+#[derive(Debug, Parser)]
+#[command(name = "kverify", disable_help_subcommand = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
 
-            let mut idx = 3usize;
-            while idx < args.len() {
-                let flag = args[idx].as_str();
-                if idx + 1 >= args.len() {
-                    return Err(format!("Missing argument value for flag '{}'", flag));
-                }
-                let val = &args[idx + 1];
-                match flag {
-                    "--contract" => contract_path = Some(PathBuf::from(val)),
-                    "--arch" => arch_spec = Some(val.clone()),
-                    "--archs-dir" => archs_dir = Some(PathBuf::from(val)),
-                    "--out-report" => out_report = Some(PathBuf::from(val)),
-                    "--out-shapes" => out_shapes = Some(PathBuf::from(val)),
-                    "--dump-smt2" => dump_smt2 = Some(PathBuf::from(val)),
-                    _ => return Err(format!("Unknown CLI flag '{}'", flag)),
-                }
-                idx += 2;
-            }
+#[derive(Debug, Subcommand)]
+enum Commands {
+    Check {
+        ir_path: PathBuf,
+        #[arg(long = "contract")]
+        contract_path: PathBuf,
+        #[arg(long = "arch")]
+        arch_spec: String,
+        #[arg(long = "archs-dir")]
+        archs_dir: Option<PathBuf>,
+        #[arg(long = "out-report")]
+        out_report: Option<PathBuf>,
+        #[arg(long = "out-shapes")]
+        out_shapes: Option<PathBuf>,
+        #[arg(long = "dump-smt2")]
+        dump_smt2: Option<PathBuf>,
+    },
+    #[command(name = "synthesize-shapes")]
+    SynthesizeShapes {
+        ir_path: PathBuf,
+        #[arg(long = "contract")]
+        contract_path: PathBuf,
+        #[arg(long = "arch")]
+        arch_spec: String,
+        #[arg(long = "archs-dir")]
+        archs_dir: Option<PathBuf>,
+        #[arg(long = "out-shapes")]
+        out_shapes: Option<PathBuf>,
+    },
+    #[command(name = "verify-equiv")]
+    VerifyEquiv {
+        baseline_ir: PathBuf,
+        candidate_ir: PathBuf,
+        #[arg(long = "contract")]
+        contract_path: PathBuf,
+        #[arg(long = "arch")]
+        arch_spec: String,
+        #[arg(long = "archs-dir")]
+        archs_dir: Option<PathBuf>,
+        #[arg(long = "out-report")]
+        out_report: Option<PathBuf>,
+    },
+}
 
-            let c_path = contract_path
-                .ok_or_else(|| "Missing required '--contract <path>'".to_string())?;
-            let a_spec =
-                arch_spec.ok_or_else(|| "Missing required '--arch <arch_id>'".to_string())?;
-
+fn run_cli() -> Result<i32, String> {
+    let cli = Cli::try_parse().map_err(|e| e.to_string())?;
+    match cli.command {
+        Commands::Check {
+            ir_path,
+            contract_path,
+            arch_spec,
+            archs_dir,
+            out_report,
+            out_shapes,
+            dump_smt2,
+        } => {
             let rep = verify_ir_file(
                 &ir_path,
-                &c_path,
-                &a_spec,
+                &contract_path,
+                &arch_spec,
                 archs_dir.as_deref(),
                 dump_smt2.as_deref(),
             )?;
@@ -72,62 +92,20 @@ fn run_args(args: &[String]) -> Result<i32, String> {
             println!("{}", json_str);
             Ok(rep.exit_code)
         }
-        "synthesize-shapes" => {
-            if args.len() < 3 {
-                return Err("Missing <ir_path> for 'kverify synthesize-shapes'".to_string());
-            }
-            let ir_path = PathBuf::from(&args[2]);
-            let mut contract_path: Option<PathBuf> = None;
-            let mut arch_spec: Option<String> = None;
-            let mut archs_dir: Option<PathBuf> = None;
-            let mut out_shapes: Option<PathBuf> = None;
-
-            let mut idx = 3usize;
-            while idx < args.len() {
-                let flag = args[idx].as_str();
-                if idx + 1 >= args.len() {
-                    return Err(format!("Missing argument value for flag '{}'", flag));
-                }
-                let val = &args[idx + 1];
-                match flag {
-                    "--contract" => contract_path = Some(PathBuf::from(val)),
-                    "--arch" => arch_spec = Some(val.clone()),
-                    "--archs-dir" => archs_dir = Some(PathBuf::from(val)),
-                    "--out-shapes" => out_shapes = Some(PathBuf::from(val)),
-                    _ => return Err(format!("Unknown CLI flag '{}'", flag)),
-                }
-                idx += 2;
-            }
-
-            let c_path = contract_path
-                .ok_or_else(|| "Missing required '--contract <path>'".to_string())?;
-            let a_spec =
-                arch_spec.ok_or_else(|| "Missing required '--arch <arch_id>'".to_string())?;
-            let (k_name, a_id, shapes) =
-                synthesize_only_file(&ir_path, &c_path, &a_spec, archs_dir.as_deref())?;
-            let arr: Vec<JsonVal> = shapes
-                .iter()
-                .map(|cs| {
-                    let d_entries: Vec<(String, JsonVal)> = cs
-                        .dims
-                        .iter()
-                        .map(|(k, v)| (k.clone(), JsonVal::Int(*v)))
-                        .collect();
-                    JsonVal::Obj(vec![
-                        ("bucket".to_string(), JsonVal::Str(cs.bucket.clone())),
-                        ("rationale".to_string(), JsonVal::Str(cs.rationale.clone())),
-                        ("dims".to_string(), JsonVal::Obj(d_entries)),
-                    ])
-                })
-                .collect();
-            let payload = to_json_pretty(
-                &JsonVal::Obj(vec![
-                    ("kernel_name".to_string(), JsonVal::Str(k_name)),
-                    ("arch_id".to_string(), JsonVal::Str(a_id)),
-                    ("critical_shapes".to_string(), JsonVal::Arr(arr)),
-                ]),
-                0,
-            );
+        Commands::SynthesizeShapes {
+            ir_path,
+            contract_path,
+            arch_spec,
+            archs_dir,
+            out_shapes,
+        } => {
+            let (k_name, a_id, shapes) = synthesize_only_file(
+                &ir_path,
+                &contract_path,
+                &arch_spec,
+                archs_dir.as_deref(),
+            )?;
+            let payload = format_critical_shapes_json(&k_name, &a_id, &shapes);
             if let Some(sp) = out_shapes {
                 fs::write(&sp, format!("{}\n", payload))
                     .map_err(|e| format!("Failed writing shapes '{}': {}", sp.display(), e))?;
@@ -135,46 +113,19 @@ fn run_args(args: &[String]) -> Result<i32, String> {
             println!("{}", payload);
             Ok(0)
         }
-        "verify-equiv" => {
-            if args.len() < 4 {
-                return Err(
-                    "Missing <baseline_ir> <candidate_ir> for 'kverify verify-equiv'".to_string(),
-                );
-            }
-            let base_path = Path::new(&args[2]);
-            let cand_path = Path::new(&args[3]);
-            let mut contract_path: Option<PathBuf> = None;
-            let mut arch_spec: Option<String> = None;
-            let mut archs_dir: Option<PathBuf> = None;
-            let mut out_report: Option<PathBuf> = None;
-
-            let mut idx = 4usize;
-            while idx < args.len() {
-                let flag = args[idx].as_str();
-                if idx + 1 >= args.len() {
-                    return Err(format!("Missing argument value for flag '{}'", flag));
-                }
-                let val = &args[idx + 1];
-                match flag {
-                    "--contract" => contract_path = Some(PathBuf::from(val)),
-                    "--arch" => arch_spec = Some(val.clone()),
-                    "--archs-dir" => archs_dir = Some(PathBuf::from(val)),
-                    "--out-report" => out_report = Some(PathBuf::from(val)),
-                    _ => return Err(format!("Unknown CLI flag '{}'", flag)),
-                }
-                idx += 2;
-            }
-
-            let c_path = contract_path
-                .ok_or_else(|| "Missing required '--contract <path>'".to_string())?;
-            let a_spec =
-                arch_spec.ok_or_else(|| "Missing required '--arch <arch_id>'".to_string())?;
-
+        Commands::VerifyEquiv {
+            baseline_ir,
+            candidate_ir,
+            contract_path,
+            arch_spec,
+            archs_dir,
+            out_report,
+        } => {
             let rep = verify_equivalence_files(
-                base_path,
-                cand_path,
-                &c_path,
-                &a_spec,
+                &baseline_ir,
+                &candidate_ir,
+                &contract_path,
+                &arch_spec,
                 archs_dir.as_deref(),
             )?;
             let json_str = rep.to_json_string();
@@ -185,13 +136,11 @@ fn run_args(args: &[String]) -> Result<i32, String> {
             println!("{}", json_str);
             Ok(rep.exit_code)
         }
-        other => Err(format!("Unknown subcommand '{}'", other)),
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    match run_args(&args) {
+    match run_cli() {
         Ok(code) => process::exit(code),
         Err(err) => {
             eprintln!("kverify error: {}", err);

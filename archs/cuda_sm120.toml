@@ -1,0 +1,40 @@
+arch_id = "cuda_sm120"
+vendor = "cuda"
+execution_model = "simt_warp_specialized"
+physical_cores = 188
+sub_cores_per_core = 1
+warp_threads = 32
+vector_repeat_bytes = 0
+dma_min_granularity_bytes = 1
+dcache_line_bytes = 128
+units = ["WARP_GROUP_0", "WARP_GROUP_1", "TMA_ENGINE", "CP_ASYNC_ENGINE"]
+thread_parallel_units = ["WARP_GROUP_0", "WARP_GROUP_1"]
+async_dma_units = ["TMA_ENGINE", "CP_ASYNC_ENGINE"]
+reserved_crosscore_flags = []
+max_crosscore_flag_id = 0
+max_repeat_times = 0
+max_cluster_ctas = 2
+
+[sram.smem]
+physical_bytes = 101376
+user_allocatable_bytes = 100352
+alignment_bytes = 16
+dynamic_lifecycle = false
+
+[semaphores.mbarrier]
+max_capacity = 1048575
+max_id = 63
+
+[semaphores.named_barrier]
+max_capacity = 1
+max_id = 15
+
+[semaphores.cluster_barrier]
+max_capacity = 1
+max_id = 0
+
+[[coherence_rules]]
+space = "smem"
+unit_a = "WARP_GROUP_0"
+unit_b = "TMA_ENGINE"
+required_primitive = "proxy_fence"

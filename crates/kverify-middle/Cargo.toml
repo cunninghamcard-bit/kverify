@@ -4,5 +4,7 @@ version = "1.0.0"
 edition = "2021"
 
 [dependencies]
+egg = { workspace = true }
 kverify-core = { path = "../kverify-core" }
 kverify-ir = { path = "../kverify-ir" }
+petgraph = { workspace = true }

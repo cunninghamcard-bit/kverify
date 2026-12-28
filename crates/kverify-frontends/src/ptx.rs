@@ -12,102 +12,7 @@ use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
 use crate::ssa_builder::{build_cytron_ssa, RawBlock, RawStmt, RawTerm};
 
 fn strip_ptx_comments_and_flatten(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut cleaned = String::with_capacity(bytes.len());
-    let mut i = 0usize;
-    let mut in_block_comment = false;
-    let mut in_line_comment = false;
-
-    while i < bytes.len() {
-        if in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_block_comment = false;
-                cleaned.push(' ');
-                i += 2;
-            } else {
-                if bytes[i] == b'\n' {
-                    cleaned.push('\n');
-                }
-                i += 1;
-            }
-        } else if in_line_comment {
-            if bytes[i] == b'\n' {
-                in_line_comment = false;
-                cleaned.push('\n');
-            }
-            i += 1;
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            in_block_comment = true;
-            i += 2;
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            in_line_comment = true;
-            i += 2;
-        } else {
-            cleaned.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-
-    let mut pre_lines = Vec::new();
-    for raw_ln in cleaned.lines() {
-        let line = raw_ln.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if (line.starts_with('{') || line.ends_with('}')) && line.contains(';') {
-            if line.starts_with('{') {
-                pre_lines.push("{".to_string());
-            }
-            let inner = line.trim_matches(|c| c == '{' || c == '}').trim();
-            for part in inner.split(';') {
-                let p = part.trim();
-                if !p.is_empty() {
-                    pre_lines.push(format!("{};", p));
-                }
-            }
-            if line.ends_with('}') {
-                pre_lines.push("}".to_string());
-            }
-        } else {
-            pre_lines.push(line.to_string());
-        }
-    }
-
-    let mut raw_lines = Vec::new();
-    let mut join_depth = 0i32;
-    let mut pending_stmt = String::new();
-    for ln in pre_lines {
-        if !pending_stmt.is_empty() {
-            pending_stmt.push(' ');
-            pending_stmt.push_str(&ln);
-            if ln.ends_with(';') || ln.contains('}') {
-                raw_lines.push(pending_stmt.clone());
-                pending_stmt.clear();
-            }
-            let opens = ln.chars().filter(|&c| c == '{').count() as i32;
-            let closes = ln.chars().filter(|&c| c == '}').count() as i32;
-            join_depth = (join_depth + opens - closes).max(0);
-            continue;
-        }
-        let opens = ln.chars().filter(|&c| c == '{').count() as i32;
-        let closes = ln.chars().filter(|&c| c == '}').count() as i32;
-        let is_label = ln.ends_with(':') && !ln.contains(' ');
-        let is_brace = ln == "{" || ln == "}" || opens != closes;
-        if join_depth >= 1
-            && !is_label
-            && !is_brace
-            && !ln.ends_with(';')
-            && !ln.starts_with('.')
-        {
-            pending_stmt.push_str(&ln);
-        } else {
-            raw_lines.push(ln);
-        }
-        join_depth = (join_depth + opens - closes).max(0);
-    }
-    if !pending_stmt.is_empty() {
-        raw_lines.push(pending_stmt);
-    }
+    let mut raw_lines = crate::ptx_lexer::lex_and_group_ptx_statements(text);
 
     let mut brace_depth = 0i32;
     let mut scope_counter = 0usize;
@@ -1377,6 +1282,56 @@ fn resolve_mem_operand(
     None
 }
 
+fn resolve_mem_operand_in_space(
+    tok: &str,
+    use_map: &BTreeMap<String, String>,
+    ptr_env: &BTreeMap<String, PtrInfo>,
+    shared_buffers: &BTreeSet<String>,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    explicit_space: Option<&str>,
+) -> Option<PtrInfo> {
+    if let Some(pi) = resolve_mem_operand(tok, use_map, ptr_env, shared_buffers, contract, arch) {
+        return Some(pi);
+    }
+    if explicit_space == Some("smem") && shared_buffers.len() == 1 {
+        let primary_buf = match shared_buffers.iter().next() {
+            Some(b) => b.clone(),
+            None => return None,
+        };
+        let inner = tok.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let off_expr = if let Some(idx) = inner.find('+') {
+            let b = inner[..idx].trim();
+            let o = inner[idx + 1..].trim();
+            SymExpr::add(
+                parse_atom_sym(b, use_map, contract, arch),
+                parse_atom_sym(o, use_map, contract, arch),
+            )
+        } else if let Some(idx) = inner.rfind('-') {
+            if idx > 0 {
+                let b = inner[..idx].trim();
+                let o = inner[idx..].trim();
+                SymExpr::add(
+                    parse_atom_sym(b, use_map, contract, arch),
+                    parse_atom_sym(o, use_map, contract, arch),
+                )
+            } else {
+                parse_atom_sym(inner, use_map, contract, arch)
+            }
+        } else {
+            parse_atom_sym(inner, use_map, contract, arch)
+        };
+        return Some(PtrInfo {
+            space: "smem".to_string(),
+            buffer: primary_buf,
+            byte_offset: off_expr,
+            byte_len: None,
+            elem_bytes: 1,
+        });
+    }
+    None
+}
+
 fn resolve_mbar_channel_and_slot(
     ops: &[String],
     use_map: &BTreeMap<String, String>,
@@ -1392,7 +1347,15 @@ fn resolve_mbar_channel_and_slot(
             None => "mbar_0",
         },
     };
-    if let Some(p) = resolve_mem_operand(br_op, use_map, ptr_env, shared_buffers, contract, arch) {
+    if let Some(p) = resolve_mem_operand_in_space(
+        br_op,
+        use_map,
+        ptr_env,
+        shared_buffers,
+        contract,
+        arch,
+        Some("smem"),
+    ) {
         let slot = match p.byte_offset {
             SymExpr::Const(0) => None,
             other => Some(SymExpr::FloorDiv(Box::new(other), 8)),
@@ -1856,6 +1819,156 @@ pub fn parse_ptx_to_cfg(
     let mut op_counter = 0usize;
     let mut fp_pred_guards: BTreeMap<String, String> = BTreeMap::new();
 
+    for _fp_round in 0..4 {
+        let mut changed = false;
+        for &bb in &dom.rpo {
+            for phi in &ssa_blocks[bb].phis {
+                if ptr_env.contains_key(&phi.dst) {
+                    continue;
+                }
+                for (_, inc_r) in &phi.incoming {
+                    if let Some(p_inc) = ptr_env.get(inc_r).cloned() {
+                        ptr_env.insert(
+                            phi.dst.clone(),
+                            PtrInfo {
+                                space: p_inc.space,
+                                buffer: p_inc.buffer,
+                                byte_offset: SymExpr::Var(phi.dst.clone()),
+                                byte_len: p_inc.byte_len,
+                                elem_bytes: p_inc.elem_bytes,
+                            },
+                        );
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            for sst in &ssa_blocks[bb].stmts {
+                let p = &payloads[sst.payload_id];
+                let mn = p.mnemonic.as_str();
+                let ops = &p.ops;
+                if ops.is_empty() {
+                    continue;
+                }
+                let d0 = ops[0].trim();
+                let dst = match sst.def_map.get(d0) {
+                    Some(s) => s.clone(),
+                    None => continue,
+                };
+                if ptr_env.contains_key(&dst) {
+                    continue;
+                }
+                if mn.starts_with("ld.param") && ops.len() >= 2 && !d0.starts_with('{') {
+                    let inner_p = ops[1].trim().trim_start_matches('[').trim_end_matches(']').trim();
+                    let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
+                    let b_ssa = match sst.use_map.get(b_tok) {
+                        Some(s) => s.clone(),
+                        None => b_tok.to_string(),
+                    };
+                    let (canon_pk, total_off, raw_sym_opt) =
+                        if let Some((pk, poff)) = param_ptr_env.get(&b_ssa) {
+                            (Some(pk.clone()), poff + off_val, None)
+                        } else if let Some((pk, poff)) = extract_canonical_param(inner_p) {
+                            (Some(pk), poff, Some(b_tok.to_string()))
+                        } else {
+                            (None, off_val, Some(inner_p.to_string()))
+                        };
+                    let (cands, _, _) = resolve_param_scalar_sym(
+                        canon_pk.as_deref(),
+                        total_off,
+                        raw_sym_opt.as_deref(),
+                        inner_p,
+                        &param_map,
+                        contract,
+                    );
+                    if let Some(tkey) = cands.iter().find(|k| contract.tensors.contains_key(*k)) {
+                        let tb = &contract.tensors[tkey];
+                        ptr_env.insert(
+                            dst,
+                            PtrInfo {
+                                space: "gm".to_string(),
+                                buffer: tkey.clone(),
+                                byte_offset: SymExpr::Const(0),
+                                byte_len: None,
+                                elem_bytes: tb.elem_bytes,
+                            },
+                        );
+                        changed = true;
+                    }
+                } else if (mn.starts_with("mov.")
+                    || mn.starts_with("cvta.")
+                    || mn.starts_with("cvt.")
+                    || mn.starts_with("mapa."))
+                    && ops.len() >= 2
+                    && !mn.contains(".f")
+                {
+                    let src_raw = ops[1].trim();
+                    let src_ssa = match sst.use_map.get(src_raw) {
+                        Some(s) => s.clone(),
+                        None => src_raw.to_string(),
+                    };
+                    if let Some(pi) = ptr_env.get(&src_ssa).cloned() {
+                        ptr_env.insert(dst, pi);
+                        changed = true;
+                    } else if shared_buffers.contains(src_raw) {
+                        ptr_env.insert(
+                            dst,
+                            PtrInfo {
+                                space: "smem".to_string(),
+                                buffer: src_raw.to_string(),
+                                byte_offset: SymExpr::Const(0),
+                                byte_len: None,
+                                elem_bytes: 1,
+                            },
+                        );
+                        changed = true;
+                    }
+                } else if (mn.starts_with("add.")
+                    || mn.starts_with("or.")
+                    || mn.starts_with("sub.")
+                    || mn.starts_with("and.")
+                    || mn.starts_with("xor.")
+                    || mn.starts_with("selp."))
+                    && ops.len() >= 3
+                    && !mn.contains(".f")
+                {
+                    let a_ssa = match sst.use_map.get(ops[1].trim()) {
+                        Some(s) => s.clone(),
+                        None => ops[1].trim().to_string(),
+                    };
+                    let b_ssa = match sst.use_map.get(ops[2].trim()) {
+                        Some(s) => s.clone(),
+                        None => ops[2].trim().to_string(),
+                    };
+                    let base_pi = if mn.starts_with("sub.") {
+                        ptr_env.get(&a_ssa).cloned()
+                    } else {
+                        ptr_env
+                            .get(&a_ssa)
+                            .cloned()
+                            .or_else(|| ptr_env.get(&b_ssa).cloned())
+                    };
+                    if let Some(pi) = base_pi {
+                        ptr_env.insert(
+                            dst.clone(),
+                            PtrInfo {
+                                space: pi.space,
+                                buffer: pi.buffer,
+                                byte_offset: SymExpr::Var(dst),
+                                byte_len: pi.byte_len,
+                                elem_bytes: pi.elem_bytes,
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     for &bb in &dom.rpo {
         let mut proxy_fenced = match dom.idom[bb] {
             Some(p) if p != bb => proxy_fence_out[p],
@@ -2169,6 +2282,28 @@ pub fn parse_ptx_to_cfg(
                         ptr: pi,
                         uses: collect_uses(&pred_regs),
                     });
+                } else if mnem.starts_with("cvta.shared") && shared_buffers.len() == 1 {
+                    let se = wrap_pred_sym(
+                        &ops[0],
+                        parse_atom_sym(src_raw, &sst.use_map, contract, arch),
+                    );
+                    let primary_buf = match shared_buffers.iter().next() {
+                        Some(b) => b.clone(),
+                        None => "smem_0".to_string(),
+                    };
+                    let pi = PtrInfo {
+                        space: "smem".to_string(),
+                        buffer: primary_buf,
+                        byte_offset: se,
+                        byte_len: None,
+                        elem_bytes: 1,
+                    };
+                    ptr_env.insert(dst.clone(), pi.clone());
+                    bb_insts.push(CfgInst::AssignPtr {
+                        dst,
+                        ptr: pi,
+                        uses: collect_uses(&pred_regs),
+                    });
                 } else {
                     let se = wrap_pred_sym(&ops[0], parse_atom_sym(src_raw, &sst.use_map, contract, arch));
                     bb_insts.push(CfgInst::AssignSym {
@@ -2471,6 +2606,58 @@ pub fn parse_ptx_to_cfg(
                 } else {
                     BoolExpr::Var(p_ssa)
                 };
+                let pt_opt = t_ssa.as_ref().and_then(|s| ptr_env.get(s)).cloned();
+                let pf_opt = f_ssa.as_ref().and_then(|s| ptr_env.get(s)).cloned();
+                if let (Some(pt), Some(pf)) = (&pt_opt, &pf_opt) {
+                    if pt.space == pf.space && pt.buffer == pf.buffer {
+                        let merged_off = wrap_pred_sym(
+                            &ops[0],
+                            SymExpr::Ite {
+                                cond: Box::new(cond_e),
+                                then_val: Box::new(pt.byte_offset.clone()),
+                                else_val: Box::new(pf.byte_offset.clone()),
+                            },
+                        );
+                        let np = PtrInfo {
+                            space: pt.space.clone(),
+                            buffer: pt.buffer.clone(),
+                            byte_offset: merged_off,
+                            byte_len: pt.byte_len.clone(),
+                            elem_bytes: pt.elem_bytes,
+                        };
+                        ptr_env.insert(dst.clone(), np.clone());
+                        bb_insts.push(CfgInst::AssignPtr {
+                            dst,
+                            ptr: np,
+                            uses: collect_uses(&pred_regs),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(p_single) = pt_opt.or(pf_opt) {
+                    let merged_off = wrap_pred_sym(
+                        &ops[0],
+                        SymExpr::Ite {
+                            cond: Box::new(cond_e),
+                            then_val: Box::new(tv),
+                            else_val: Box::new(fv),
+                        },
+                    );
+                    let np = PtrInfo {
+                        space: p_single.space,
+                        buffer: p_single.buffer,
+                        byte_offset: merged_off,
+                        byte_len: p_single.byte_len,
+                        elem_bytes: p_single.elem_bytes,
+                    };
+                    ptr_env.insert(dst.clone(), np.clone());
+                    bb_insts.push(CfgInst::AssignPtr {
+                        dst,
+                        ptr: np,
+                        uses: collect_uses(&pred_regs),
+                    });
+                    continue;
+                }
                 let expr = wrap_pred_sym(
                     &ops[0],
                     SymExpr::Ite {
@@ -2701,10 +2888,15 @@ pub fn parse_ptx_to_cfg(
                 }
                 if let Some(pa) = ptr_env.get(&a_ssa).cloned() {
                     let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                    let new_off = if mnem.starts_with("or.") {
+                        SymExpr::BitOr(Box::new(pa.byte_offset), Box::new(eb))
+                    } else {
+                        SymExpr::add(pa.byte_offset, eb)
+                    };
                     let np = PtrInfo {
                         space: pa.space,
                         buffer: pa.buffer,
-                        byte_offset: SymExpr::add(pa.byte_offset, eb),
+                        byte_offset: new_off,
                         byte_len: pa.byte_len,
                         elem_bytes: pa.elem_bytes,
                     };
@@ -2716,10 +2908,15 @@ pub fn parse_ptx_to_cfg(
                     });
                 } else if let Some(pb) = ptr_env.get(&b_ssa).cloned() {
                     let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                    let new_off = if mnem.starts_with("or.") {
+                        SymExpr::BitOr(Box::new(pb.byte_offset), Box::new(ea))
+                    } else {
+                        SymExpr::add(pb.byte_offset, ea)
+                    };
                     let np = PtrInfo {
                         space: pb.space,
                         buffer: pb.buffer,
-                        byte_offset: SymExpr::add(pb.byte_offset, ea),
+                        byte_offset: new_off,
                         byte_len: pb.byte_len,
                         elem_bytes: pb.elem_bytes,
                     };
@@ -2732,7 +2929,11 @@ pub fn parse_ptx_to_cfg(
                 } else {
                     let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                     let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                    let sum_raw = SymExpr::add(ea, eb);
+                    let sum_raw = if mnem.starts_with("or.") {
+                        SymExpr::BitOr(Box::new(ea), Box::new(eb))
+                    } else {
+                        SymExpr::add(ea, eb)
+                    };
                     let expr = wrap_pred_sym(&ops[0], if mnem.contains(".s32") {
                         let site = format!("ptx:{}:{}", mnem, dst);
                         if sst.pred_reg.is_none() {
@@ -2759,8 +2960,28 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("sub.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let a_ssa = match sst.use_map.get(ops[1].trim()) {
+                    Some(s) => s.clone(),
+                    None => ops[1].trim().to_string(),
+                };
                 let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                if let Some(pa) = ptr_env.get(&a_ssa).cloned() {
+                    let np = PtrInfo {
+                        space: pa.space,
+                        buffer: pa.buffer,
+                        byte_offset: wrap_pred_sym(&ops[0], SymExpr::sub(pa.byte_offset, eb)),
+                        byte_len: pa.byte_len,
+                        elem_bytes: pa.elem_bytes,
+                    };
+                    ptr_env.insert(dst.clone(), np.clone());
+                    bb_insts.push(CfgInst::AssignPtr {
+                        dst,
+                        ptr: np,
+                        uses: collect_uses(&pred_regs),
+                    });
+                    continue;
+                }
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let expr = wrap_pred_sym(&ops[0], SymExpr::sub(ea, eb));
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
@@ -3044,10 +3265,18 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("shl.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
-                let sh_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                if let SymExpr::Const(sh) = sh_e {
-                    if sh >= 0 && sh < 63 {
-                        let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let sh_raw = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                let sh_e = match &sh_raw {
+                    SymExpr::Var(vn) => match sym_preview.get(vn) {
+                        Some(prev) => prev.clone(),
+                        None => sh_raw.clone(),
+                    },
+                    _ => sh_raw.clone(),
+                };
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                if let SymExpr::Const(sh) = sh_e.strip_narrow() {
+                    let sh = *sh;
+                    if (0..63).contains(&sh) {
                         let is_w64 = mnem.contains(".b64")
                             || mnem.contains(".u64")
                             || mnem.contains(".s64");
@@ -3093,10 +3322,15 @@ pub fn parse_ptx_to_cfg(
                         continue;
                     }
                 }
+                let dyn_shl = wrap_pred_sym(
+                    &ops[0],
+                    SymExpr::BitShl(Box::new(ea), Box::new(sh_raw)),
+                );
+                sym_preview.insert(dst.clone(), dyn_shl.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
-                    expr: SymExpr::UnknownVal(p.raw_text.clone()),
-                    uses: collect_uses(&[]),
+                    expr: dyn_shl,
+                    uses: collect_uses(&pred_regs),
                 });
                 continue;
             }
@@ -3206,12 +3440,17 @@ pub fn parse_ptx_to_cfg(
                         continue;
                     }
                 }
-                let dyn_shr = wrap_pred_sym(&ops[0], SymExpr::Var(format!("__f2i_shr_{}", dst)));
+                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let sh_raw = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                let dyn_shr = wrap_pred_sym(
+                    &ops[0],
+                    SymExpr::BitShr(Box::new(ea), Box::new(sh_raw)),
+                );
                 sym_preview.insert(dst.clone(), dyn_shr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
                     expr: dyn_shr,
-                    uses: pred_regs.clone(),
+                    uses: collect_uses(&pred_regs),
                 });
                 continue;
             }
@@ -3366,26 +3605,118 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("and.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
+                let a_ssa = match sst.use_map.get(ops[1].trim()) {
+                    Some(s) => s.clone(),
+                    None => ops[1].trim().to_string(),
+                };
+                let b_ssa = match sst.use_map.get(ops[2].trim()) {
+                    Some(s) => s.clone(),
+                    None => ops[2].trim().to_string(),
+                };
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                let expr = SymExpr::BitAnd(Box::new(ea), Box::new(eb));
+                let eb_prev = match &eb {
+                    SymExpr::Var(vn) => sym_preview.get(vn).cloned().or_else(|| Some(eb.clone())),
+                    _ => Some(eb.clone()),
+                };
+                let is_high_align_mask = match eb_prev.as_ref().map(|e| e.strip_narrow()) {
+                    Some(SymExpr::Const(m)) => {
+                        *m < 0 || (*m >= 0x8000_0000 && (*m & 0xFFFF_0000) != 0)
+                    }
+                    _ => false,
+                };
+                if is_high_align_mask {
+                    if let Some(pa) = ptr_env.get(&a_ssa).cloned() {
+                        let np = PtrInfo {
+                            space: pa.space,
+                            buffer: pa.buffer,
+                            byte_offset: wrap_pred_sym(
+                                &ops[0],
+                                SymExpr::BitAnd(Box::new(pa.byte_offset), Box::new(eb)),
+                            ),
+                            byte_len: pa.byte_len,
+                            elem_bytes: pa.elem_bytes,
+                        };
+                        ptr_env.insert(dst.clone(), np.clone());
+                        bb_insts.push(CfgInst::AssignPtr {
+                            dst,
+                            ptr: np,
+                            uses: collect_uses(&pred_regs),
+                        });
+                        continue;
+                    }
+                }
+                let _ = b_ssa;
+                let expr = wrap_pred_sym(&ops[0], SymExpr::BitAnd(Box::new(ea), Box::new(eb)));
+                sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
                     expr,
-                    uses: collect_uses(&[]),
+                    uses: collect_uses(&pred_regs),
                 });
                 continue;
             }
 
             if mnem.starts_with("xor.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
+                let a_ssa = match sst.use_map.get(ops[1].trim()) {
+                    Some(s) => s.clone(),
+                    None => ops[1].trim().to_string(),
+                };
+                let b_ssa = match sst.use_map.get(ops[2].trim()) {
+                    Some(s) => s.clone(),
+                    None => ops[2].trim().to_string(),
+                };
+                let pa_opt = ptr_env.get(&a_ssa).cloned();
+                let pb_opt = ptr_env.get(&b_ssa).cloned();
+                if let (Some(pa), None) = (&pa_opt, &pb_opt) {
+                    let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                    let np = PtrInfo {
+                        space: pa.space.clone(),
+                        buffer: pa.buffer.clone(),
+                        byte_offset: wrap_pred_sym(
+                            &ops[0],
+                            SymExpr::BitXor(Box::new(pa.byte_offset.clone()), Box::new(eb)),
+                        ),
+                        byte_len: pa.byte_len.clone(),
+                        elem_bytes: pa.elem_bytes,
+                    };
+                    ptr_env.insert(dst.clone(), np.clone());
+                    bb_insts.push(CfgInst::AssignPtr {
+                        dst,
+                        ptr: np,
+                        uses: collect_uses(&pred_regs),
+                    });
+                    continue;
+                }
+                if let (None, Some(pb)) = (&pa_opt, &pb_opt) {
+                    let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                    let np = PtrInfo {
+                        space: pb.space.clone(),
+                        buffer: pb.buffer.clone(),
+                        byte_offset: wrap_pred_sym(
+                            &ops[0],
+                            SymExpr::BitXor(Box::new(pb.byte_offset.clone()), Box::new(ea)),
+                        ),
+                        byte_len: pb.byte_len.clone(),
+                        elem_bytes: pb.elem_bytes,
+                    };
+                    ptr_env.insert(dst.clone(), np.clone());
+                    bb_insts.push(CfgInst::AssignPtr {
+                        dst,
+                        ptr: np,
+                        uses: collect_uses(&pred_regs),
+                    });
+                    continue;
+                }
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                let expr = SymExpr::BitXor(Box::new(ea), Box::new(eb));
+                let expr = wrap_pred_sym(&ops[0], SymExpr::BitXor(Box::new(ea), Box::new(eb)));
+                sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
                     expr,
-                    uses: collect_uses(&[]),
+                    uses: collect_uses(&pred_regs),
                 });
                 continue;
             }
@@ -4707,21 +5038,33 @@ pub fn parse_ptx_to_cfg(
                 || mnem.starts_with("cp.async.ca"))
                 && ops.len() >= 2
             {
-                let dst_ptr = resolve_mem_operand(
+                let dst_hint_space = if mnem.contains(".shared") && !mnem.starts_with("cp.async.bulk.global") && !mnem.starts_with("cp.async.bulk.tensor.1d.global") && !mnem.starts_with("cp.async.bulk.tensor.2d.global") && !mnem.starts_with("cp.async.bulk.tensor.3d.global") && !mnem.starts_with("cp.async.bulk.tensor.4d.global") && !mnem.starts_with("cp.async.bulk.tensor.5d.global") && !mnem.starts_with("cp.reduce.async.bulk.global") && !mnem.starts_with("cp.reduce.async.bulk.tensor") {
+                    Some("smem")
+                } else {
+                    None
+                };
+                let src_hint_space = if dst_hint_space.is_none() && mnem.contains(".shared") {
+                    Some("smem")
+                } else {
+                    None
+                };
+                let dst_ptr = resolve_mem_operand_in_space(
                     &ops[0],
                     &sst.use_map,
                     &ptr_env,
                     &shared_buffers,
                     contract,
                     arch,
+                    dst_hint_space,
                 );
-                let src_ptr = resolve_mem_operand(
+                let src_ptr = resolve_mem_operand_in_space(
                     &ops[1],
                     &sst.use_map,
                     &ptr_env,
                     &shared_buffers,
                     contract,
                     arch,
+                    src_hint_space,
                 );
                 let smem_align = arch
                     .sram_alignment("smem")
@@ -4731,8 +5074,9 @@ pub fn parse_ptx_to_cfg(
                 let mut expect_bytes_opt = pending_expect_tx
                     .as_ref()
                     .and_then(|(_, _, b_opt)| b_opt.clone());
-                if expect_bytes_opt.is_none()
-                    && mnem.contains("mbarrier::complete_tx")
+                let mut shared_mbar_consumers = 1usize;
+                let mut matched_later_expect = false;
+                if mnem.contains("mbarrier::complete_tx")
                     && ops.len() >= 3
                     && ops[2].contains('[')
                 {
@@ -4744,46 +5088,69 @@ pub fn parse_ptx_to_cfg(
                         contract,
                         arch,
                     );
-                    let mut fwd_sym = sym_preview.clone();
-                    for nxt in &ssa_blocks[bb].stmts[stmt_idx + 1..] {
-                        let np = &payloads[nxt.payload_id];
-                        let nmn = np.mnemonic.as_str();
-                        if nmn.starts_with("mov.") && np.ops.len() >= 2 {
-                            let ndst = match nxt.def_map.get(&np.ops[0]) {
-                                Some(s) => s.clone(),
-                                None => np.ops[0].clone(),
-                            };
-                            let nval = parse_atom_sym(&np.ops[1], &nxt.use_map, contract, arch);
-                            let nres = match &nval {
-                                SymExpr::Var(vn) => match fwd_sym.get(vn) {
-                                    Some(prev) => prev.clone(),
-                                    None => nval,
-                                },
-                                _ => nval,
-                            };
-                            fwd_sym.insert(ndst, nres);
-                        } else if nmn.starts_with("mbarrier.arrive") && nmn.contains("expect_tx") {
-                            let (nchan, nslot) = resolve_mbar_channel_and_slot(
-                                &np.ops,
-                                &nxt.use_map,
+                    shared_mbar_consumers = 0;
+                    for peer in &ssa_blocks[bb].stmts {
+                        let pp = &payloads[peer.payload_id];
+                        if pp.mnemonic.contains("mbarrier::complete_tx")
+                            && pp.ops.len() >= 3
+                            && pp.ops[2].contains('[')
+                        {
+                            let (pchan, pslot) = resolve_mbar_channel_and_slot(
+                                &pp.ops[2..3],
+                                &peer.use_map,
                                 &ptr_env,
                                 &shared_buffers,
                                 contract,
                                 arch,
                             );
-                            if nchan == target_chan && nslot == target_slot {
-                                if let Some(last_op) = np.ops.last().filter(|o| !o.contains('[')) {
-                                    let raw_tx = parse_atom_sym(last_op, &nxt.use_map, contract, arch);
-                                    let res_tx = match &raw_tx {
-                                        SymExpr::Var(vn) => match fwd_sym.get(vn) {
-                                            Some(prev) => prev.clone(),
-                                            None => raw_tx,
-                                        },
-                                        _ => raw_tx,
-                                    };
-                                    expect_bytes_opt = Some(res_tx);
+                            if pchan == target_chan && pslot == target_slot {
+                                shared_mbar_consumers += 1;
+                            }
+                        }
+                    }
+                    if expect_bytes_opt.is_none() {
+                        let mut fwd_sym = sym_preview.clone();
+                        for nxt in &ssa_blocks[bb].stmts[stmt_idx + 1..] {
+                            let np = &payloads[nxt.payload_id];
+                            let nmn = np.mnemonic.as_str();
+                            if nmn.starts_with("mov.") && np.ops.len() >= 2 {
+                                let ndst = match nxt.def_map.get(&np.ops[0]) {
+                                    Some(s) => s.clone(),
+                                    None => np.ops[0].clone(),
+                                };
+                                let nval = parse_atom_sym(&np.ops[1], &nxt.use_map, contract, arch);
+                                let nres = match &nval {
+                                    SymExpr::Var(vn) => match fwd_sym.get(vn) {
+                                        Some(prev) => prev.clone(),
+                                        None => nval,
+                                    },
+                                    _ => nval,
+                                };
+                                fwd_sym.insert(ndst, nres);
+                            } else if nmn.starts_with("mbarrier.arrive") && nmn.contains("expect_tx") {
+                                let (nchan, nslot) = resolve_mbar_channel_and_slot(
+                                    &np.ops,
+                                    &nxt.use_map,
+                                    &ptr_env,
+                                    &shared_buffers,
+                                    contract,
+                                    arch,
+                                );
+                                if nchan == target_chan && nslot == target_slot {
+                                    matched_later_expect = true;
+                                    if let Some(last_op) = np.ops.last().filter(|o| !o.contains('[')) {
+                                        let raw_tx = parse_atom_sym(last_op, &nxt.use_map, contract, arch);
+                                        let res_tx = match &raw_tx {
+                                            SymExpr::Var(vn) => match fwd_sym.get(vn) {
+                                                Some(prev) => prev.clone(),
+                                                None => raw_tx,
+                                            },
+                                            _ => raw_tx,
+                                        };
+                                        expect_bytes_opt = Some(res_tx);
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
@@ -4798,8 +5165,11 @@ pub fn parse_ptx_to_cfg(
                 let nbytes = if is_tensor_bulk {
                     if let Some(cs) = contract_slice_opt {
                         cs
-                    } else if let Some(eb) = expect_bytes_opt {
-                        eb
+                    } else if shared_mbar_consumers <= 1 {
+                        match expect_bytes_opt {
+                            Some(eb) => eb,
+                            None => SymExpr::Const(smem_align),
+                        }
                     } else {
                         SymExpr::Const(smem_align)
                     }
@@ -4927,7 +5297,42 @@ pub fn parse_ptx_to_cfg(
                     && ops.len() >= 3
                     && ops[2].contains('[')
                 {
-                    saw_inline_mbar_tx = true;
+                    if matched_later_expect {
+                        saw_inline_mbar_tx = true;
+                    } else {
+                        let (mbar_chan, mbar_slot) = resolve_mbar_channel_and_slot(
+                            &ops[2..3],
+                            &sst.use_map,
+                            &ptr_env,
+                            &shared_buffers,
+                            contract,
+                            arch,
+                        );
+                        op_counter += 1;
+                        let consumer_eng = if mbar_chan.contains("full") {
+                            if arch.units.iter().any(|u| u == "TCGEN05_ENGINE") {
+                                "TCGEN05_ENGINE".to_string()
+                            } else {
+                                "WGMMA_ENGINE".to_string()
+                            }
+                        } else {
+                            unit_hint.clone()
+                        };
+                        bb_insts.push(CfgInst::SyncEvent {
+                            op_id: op_counter,
+                            kind: SyncKind::Signal,
+                            src_unit: "TMA_ENGINE".to_string(),
+                            dst_unit: consumer_eng,
+                            channel: mbar_chan,
+                            slot_index: mbar_slot,
+                            sem_class: "mbarrier".to_string(),
+                            flag_id: 0,
+                            mode_id: 0,
+                            explicit_lag: 0,
+                            inst_guard: inst_guard.clone(),
+                            uses: collect_uses(&pred_regs),
+                        });
+                    }
                 }
                 if let Some((mbar_chan, mbar_slot, _)) = pending_expect_tx.take() {
                     op_counter += 1;
@@ -5051,13 +5456,19 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("ldmatrix.") && ops.len() >= 2 {
                 units_used.insert(unit_hint.clone());
-                if let Some(pi) = resolve_mem_operand(
+                let hint_sp = if mnem.contains(".shared") {
+                    Some("smem")
+                } else {
+                    None
+                };
+                if let Some(pi) = resolve_mem_operand_in_space(
                     &ops[1],
                     &sst.use_map,
                     &ptr_env,
                     &shared_buffers,
                     contract,
                     arch,
+                    hint_sp,
                 ) {
                     if pi.space != "local" {
                         let smem_align = arch
@@ -5099,13 +5510,14 @@ pub fn parse_ptx_to_cfg(
 
             if mnem.starts_with("stmatrix.") && mnem.contains(".shared") && ops.len() >= 2 {
                 units_used.insert(unit_hint.clone());
-                match resolve_mem_operand(
+                match resolve_mem_operand_in_space(
                     &ops[0],
                     &sst.use_map,
                     &ptr_env,
                     &shared_buffers,
                     contract,
                     arch,
+                    Some("smem"),
                 ) {
                     None => {
                         bb_insts.push(CfgInst::UnsupportedEffect {
@@ -5298,13 +5710,19 @@ pub fn parse_ptx_to_cfg(
 
                 let width = type_bytes(mnem);
                 units_used.insert(unit_hint.clone());
-                match resolve_mem_operand(
+                let ld_hint_sp = if mnem.contains(".shared") {
+                    Some("smem")
+                } else {
+                    None
+                };
+                match resolve_mem_operand_in_space(
                     &ops[1],
                     &sst.use_map,
                     &ptr_env,
                     &shared_buffers,
                     contract,
                     arch,
+                    ld_hint_sp,
                 ) {
                     None => {
                         bb_insts.push(CfgInst::UnsupportedEffect {
@@ -5465,13 +5883,19 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&pred_regs),
                     });
                 }
-                match resolve_mem_operand(
+                let st_hint_sp = if mnem.contains(".shared") {
+                    Some("smem")
+                } else {
+                    None
+                };
+                match resolve_mem_operand_in_space(
                     &ops[0],
                     &sst.use_map,
                     &ptr_env,
                     &shared_buffers,
                     contract,
                     arch,
+                    st_hint_sp,
                 ) {
                     None => {
                         bb_insts.push(CfgInst::UnsupportedEffect {

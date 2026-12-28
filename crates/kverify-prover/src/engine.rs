@@ -29,31 +29,7 @@ pub fn verify_ir_file(
     let raw_cfg = lift_ir_file(ir_path, &contract, &arch)?;
     let kernel = analyze_program(&raw_cfg, false);
 
-    if !kernel.unsupported_reasons.is_empty() {
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let findings: Vec<Finding> = kernel
-            .unsupported_reasons
-            .iter()
-            .map(|r| Finding {
-                category: "unsupported".to_string(),
-                rule_id: "UNSUPPORTED_IR_CONSTRUCT".to_string(),
-                message: r.clone(),
-                witness: BTreeMap::new(),
-            })
-            .collect();
-        return Ok(VerificationReport {
-            kernel_name: kernel.name,
-            arch_id: arch.arch_id,
-            frontend: kernel.frontend,
-            verdict: Verdict::Unknown,
-            exit_code: Verdict::Unknown.exit_code(),
-            elapsed_ms,
-            slice_stats: kernel.slice_stats,
-            findings,
-            critical_shapes: Vec::new(),
-        });
-    }
-
+    let has_unsupported = !kernel.unsupported_reasons.is_empty();
     let mut z3 = Z3Process::spawn(dump_smt2.is_some())?;
     let (mem_findings, mem_unknowns) = verify_memory_safety(&kernel, &contract, &arch, &mut z3);
     let (sync_findings, sync_unknowns) =
@@ -61,15 +37,44 @@ pub fn verify_ir_file(
     let (num_findings, num_unknowns) =
         verify_numerical_domain(&raw_cfg, &kernel, &contract, &arch, &mut z3);
 
+    let is_non_monotone_completeness_rule = |rule_id: &str| -> bool {
+        matches!(
+            rule_id,
+            "DEAD_CONTRACT_INPUT"
+                | "OUTPUT_COVERAGE_GAP"
+                | "UNPAIRED_SEMAPHORE_OPERATION"
+                | "POOL_LIFETIME_VIOLATION"
+                | "BARRIER_PHASE_IMBALANCE"
+        )
+    };
+
     let mut all_findings = Vec::new();
-    all_findings.extend(mem_findings);
-    all_findings.extend(sync_findings);
-    all_findings.extend(num_findings);
+    for f in mem_findings
+        .into_iter()
+        .chain(sync_findings.into_iter())
+        .chain(num_findings.into_iter())
+    {
+        if has_unsupported && is_non_monotone_completeness_rule(&f.rule_id) {
+            continue;
+        }
+        all_findings.push(f);
+    }
+
+    for r in &kernel.unsupported_reasons {
+        all_findings.push(Finding {
+            category: "unsupported".to_string(),
+            rule_id: "UNSUPPORTED_IR_CONSTRUCT".to_string(),
+            message: r.clone(),
+            witness: BTreeMap::new(),
+        });
+    }
 
     let mut all_unknowns = Vec::new();
-    all_unknowns.extend(mem_unknowns);
-    all_unknowns.extend(sync_unknowns);
-    all_unknowns.extend(num_unknowns);
+    if !has_unsupported {
+        all_unknowns.extend(mem_unknowns);
+        all_unknowns.extend(sync_unknowns);
+        all_unknowns.extend(num_unknowns);
+    }
 
     let mut dedup_unknowns: Vec<String> = Vec::new();
     for ur in &all_unknowns {
@@ -86,9 +91,13 @@ pub fn verify_ir_file(
         });
     }
 
-    let (verdict, shapes) = if all_findings.iter().any(|f| f.rule_id != "SOLVER_INCONCLUSIVE") {
+    let has_concrete_refutation = all_findings.iter().any(|f| {
+        f.rule_id != "SOLVER_INCONCLUSIVE" && f.rule_id != "UNSUPPORTED_IR_CONSTRUCT"
+    });
+
+    let (verdict, shapes) = if has_concrete_refutation {
         (Verdict::Refuted, Vec::new())
-    } else if !all_unknowns.is_empty() {
+    } else if has_unsupported || !all_unknowns.is_empty() {
         (Verdict::Unknown, Vec::new())
     } else {
         z3.record_transcript = false;
@@ -98,8 +107,13 @@ pub fn verify_ir_file(
 
     if let Some(cert_path) = dump_smt2 {
         let joined = z3.transcript.join("\n");
-        fs::write(cert_path, joined)
-            .map_err(|e| format!("Failed writing SMT2 certificate '{}': {}", cert_path.display(), e))?;
+        fs::write(cert_path, joined).map_err(|e| {
+            format!(
+                "Failed writing SMT2 certificate '{}': {}",
+                cert_path.display(),
+                e
+            )
+        })?;
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

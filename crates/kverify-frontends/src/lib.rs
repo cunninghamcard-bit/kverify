@@ -10,6 +10,7 @@ use kverify_ir::cfg::CfgProgram;
 pub mod llvm;
 pub mod mlir;
 pub mod ptx;
+pub mod ptx_lexer;
 pub mod ssa_builder;
 
 pub fn lift_ir_file(

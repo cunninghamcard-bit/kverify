@@ -2,7 +2,44 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::toml_parser::{parse_toml, TomlVal};
+use serde::Deserialize;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ArchSpecError {
+    #[error("Failed reading hardware spec '{path}': {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("TOML parse error in {ctx}: {message}")]
+    Toml { ctx: String, message: String },
+    #[error("{0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ExecutionModel {
+    #[serde(rename = "simt_warp_specialized")]
+    SimtWarpSpecialized,
+    #[serde(rename = "decoupled_aic_aiv_1to2")]
+    DecoupledAicAiv1To2,
+    #[serde(rename = "hybrid_simd_simt_1to2")]
+    HybridSimdSimt1To2,
+    #[serde(rename = "unified_core")]
+    UnifiedCore,
+}
+
+impl ExecutionModel {
+    pub fn requires_same_phase_guard_symmetry(&self) -> bool {
+        match self {
+            ExecutionModel::SimtWarpSpecialized => false,
+            ExecutionModel::DecoupledAicAiv1To2
+            | ExecutionModel::HybridSimdSimt1To2
+            | ExecutionModel::UnifiedCore => true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SramPoolSpec {
@@ -20,7 +57,8 @@ pub struct SemaphoreSpec {
     pub max_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CoherenceRule {
     pub space: String,
     pub unit_a: String,
@@ -32,7 +70,7 @@ pub struct CoherenceRule {
 pub struct HardwareSpec {
     pub arch_id: String,
     pub vendor: String,
-    pub execution_model: String,
+    pub execution_model: ExecutionModel,
     pub physical_cores: i64,
     pub sub_cores_per_core: i64,
     pub warp_threads: i64,
@@ -40,6 +78,8 @@ pub struct HardwareSpec {
     pub dma_min_granularity_bytes: i64,
     pub dcache_line_bytes: i64,
     pub units: Vec<String>,
+    pub thread_parallel_units: BTreeSet<String>,
+    pub async_dma_units: BTreeSet<String>,
     pub reserved_crosscore_flags: BTreeSet<i64>,
     pub max_crosscore_flag_id: i64,
     pub max_repeat_times: i64,
@@ -53,187 +93,177 @@ impl HardwareSpec {
     pub fn sram_alignment(&self, space: &str) -> Option<i64> {
         self.sram_pools.get(space).map(|p| p.alignment_bytes)
     }
-}
 
-fn req_key<'a>(
-    tbl: &'a BTreeMap<String, TomlVal>,
-    key: &str,
-    ctx: &str,
-) -> Result<&'a TomlVal, String> {
-    tbl.get(key)
-        .ok_or_else(|| format!("Missing required TOML key '{}' in {}", key, ctx))
-}
-
-fn check_allowed_keys(
-    tbl: &BTreeMap<String, TomlVal>,
-    allowed: &[&str],
-    ctx: &str,
-) -> Result<(), String> {
-    for k in tbl.keys() {
-        if !allowed.iter().any(|a| *a == k.as_str()) {
-            return Err(format!("Unknown TOML key '{}' in {}", k, ctx));
-        }
+    pub fn is_thread_parallel_unit(&self, unit: &str) -> bool {
+        self.thread_parallel_units.contains(unit)
     }
-    Ok(())
+
+    pub fn is_async_dma_unit(&self, unit: &str) -> bool {
+        self.async_dma_units.contains(unit)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSramPool {
+    physical_bytes: i64,
+    user_allocatable_bytes: i64,
+    alignment_bytes: i64,
+    dynamic_lifecycle: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSemaphore {
+    max_capacity: i64,
+    max_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHardwareSpec {
+    arch_id: String,
+    vendor: String,
+    execution_model: ExecutionModel,
+    physical_cores: i64,
+    sub_cores_per_core: i64,
+    warp_threads: i64,
+    vector_repeat_bytes: i64,
+    dma_min_granularity_bytes: i64,
+    dcache_line_bytes: i64,
+    units: Vec<String>,
+    thread_parallel_units: Vec<String>,
+    async_dma_units: Vec<String>,
+    reserved_crosscore_flags: Vec<i64>,
+    max_crosscore_flag_id: i64,
+    max_repeat_times: i64,
+    max_cluster_ctas: i64,
+    sram: BTreeMap<String, RawSramPool>,
+    semaphores: BTreeMap<String, RawSemaphore>,
+    coherence_rules: Option<Vec<CoherenceRule>>,
 }
 
 pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, String> {
-    let root = parse_toml(text)?;
-    check_allowed_keys(
-        &root,
-        &[
-            "arch_id",
-            "vendor",
-            "execution_model",
-            "physical_cores",
-            "sub_cores_per_core",
-            "warp_threads",
-            "vector_repeat_bytes",
-            "dma_min_granularity_bytes",
-            "dcache_line_bytes",
-            "units",
-            "reserved_crosscore_flags",
-            "max_crosscore_flag_id",
-            "max_repeat_times",
-            "max_cluster_ctas",
-            "sram",
-            "semaphores",
-            "coherence_rules",
-        ],
-        ctx,
-    )?;
+    let raw: RawHardwareSpec = toml::from_str(text)
+        .map_err(|e| ArchSpecError::Toml {
+            ctx: ctx.to_string(),
+            message: e.to_string(),
+        }.to_string())?;
 
-    let arch_id = req_key(&root, "arch_id", ctx)?.as_str()?.to_string();
-    let vendor = req_key(&root, "vendor", ctx)?.as_str()?.to_string();
-    if vendor != "ascend" && vendor != "cuda" {
-        return Err(format!("Unsupported vendor '{}' in {}", vendor, ctx));
+    if raw.vendor != "ascend" && raw.vendor != "cuda" {
+        return Err(ArchSpecError::Validation(format!(
+            "Unsupported vendor '{}' in {}",
+            raw.vendor, ctx
+        ))
+        .to_string());
     }
-    let execution_model = req_key(&root, "execution_model", ctx)?.as_str()?.to_string();
-    let physical_cores = req_key(&root, "physical_cores", ctx)?.as_int()?;
-    let sub_cores_per_core = req_key(&root, "sub_cores_per_core", ctx)?.as_int()?;
-    let warp_threads = req_key(&root, "warp_threads", ctx)?.as_int()?;
-    let vector_repeat_bytes = req_key(&root, "vector_repeat_bytes", ctx)?.as_int()?;
-    let dma_min_granularity_bytes = req_key(&root, "dma_min_granularity_bytes", ctx)?.as_int()?;
-    let dcache_line_bytes = req_key(&root, "dcache_line_bytes", ctx)?.as_int()?;
-    if physical_cores < 1
-        || sub_cores_per_core < 1
-        || warp_threads < 1
-        || vector_repeat_bytes < 0
-        || dma_min_granularity_bytes < 1
+    if raw.physical_cores < 1
+        || raw.sub_cores_per_core < 1
+        || raw.warp_threads < 1
+        || raw.vector_repeat_bytes < 0
+        || raw.dma_min_granularity_bytes < 1
+        || raw.dcache_line_bytes < 1
     {
-        return Err(format!("Invalid hardware numeric bounds in {}", ctx));
+        return Err(
+            ArchSpecError::Validation(format!("Invalid hardware numeric bounds in {}", ctx))
+                .to_string(),
+        );
+    }
+    if raw.max_cluster_ctas < 1 {
+        return Err(
+            ArchSpecError::Validation(format!("Invalid max_cluster_ctas in {}", ctx)).to_string(),
+        );
     }
 
-    let units_arr = req_key(&root, "units", ctx)?.as_arr()?;
-    let mut units = Vec::with_capacity(units_arr.len());
-    for u in units_arr {
-        units.push(u.as_str()?.to_string());
+    let mut thread_parallel_units = BTreeSet::new();
+    for u in raw.thread_parallel_units {
+        if !raw.units.contains(&u) {
+            return Err(ArchSpecError::Validation(format!(
+                "thread_parallel_unit '{}' not declared in units of {}",
+                u, ctx
+            ))
+            .to_string());
+        }
+        thread_parallel_units.insert(u);
     }
 
-    let flags_arr = req_key(&root, "reserved_crosscore_flags", ctx)?.as_arr()?;
-    let mut reserved_crosscore_flags = BTreeSet::new();
-    for f in flags_arr {
-        reserved_crosscore_flags.insert(f.as_int()?);
+    let mut async_dma_units = BTreeSet::new();
+    for u in raw.async_dma_units {
+        if !raw.units.contains(&u) {
+            return Err(ArchSpecError::Validation(format!(
+                "async_dma_unit '{}' not declared in units of {}",
+                u, ctx
+            ))
+            .to_string());
+        }
+        async_dma_units.insert(u);
     }
 
-    let max_crosscore_flag_id = req_key(&root, "max_crosscore_flag_id", ctx)?.as_int()?;
-    let max_repeat_times = req_key(&root, "max_repeat_times", ctx)?.as_int()?;
-    let max_cluster_ctas = req_key(&root, "max_cluster_ctas", ctx)?.as_int()?;
-    if max_cluster_ctas < 1 {
-        return Err(format!("Invalid max_cluster_ctas in {}", ctx));
-    }
+    let reserved_crosscore_flags: BTreeSet<i64> =
+        raw.reserved_crosscore_flags.into_iter().collect();
 
-    let sram_tbl = req_key(&root, "sram", ctx)?.as_table()?;
     let mut sram_pools = BTreeMap::new();
-    for (pool_name, pool_val) in sram_tbl {
-        let p_ctx = format!("{}.sram.{}", ctx, pool_name);
-        let pt = pool_val.as_table()?;
-        check_allowed_keys(
-            pt,
-            &[
-                "physical_bytes",
-                "user_allocatable_bytes",
-                "alignment_bytes",
-                "dynamic_lifecycle",
-            ],
-            &p_ctx,
-        )?;
-        let physical_bytes = req_key(pt, "physical_bytes", &p_ctx)?.as_int()?;
-        let user_allocatable_bytes = req_key(pt, "user_allocatable_bytes", &p_ctx)?.as_int()?;
-        let alignment_bytes = req_key(pt, "alignment_bytes", &p_ctx)?.as_int()?;
-        let dynamic_lifecycle = req_key(pt, "dynamic_lifecycle", &p_ctx)?.as_bool()?;
-        if user_allocatable_bytes > physical_bytes || alignment_bytes < 1 {
-            return Err(format!("Invalid SRAM pool specification in {}", p_ctx));
+    for (pool_name, pt) in raw.sram {
+        if pt.user_allocatable_bytes > pt.physical_bytes || pt.alignment_bytes < 1 {
+            return Err(ArchSpecError::Validation(format!(
+                "Invalid SRAM pool specification in {}.sram.{}",
+                ctx, pool_name
+            ))
+            .to_string());
         }
         sram_pools.insert(
             pool_name.clone(),
             SramPoolSpec {
-                name: pool_name.clone(),
-                physical_bytes,
-                user_allocatable_bytes,
-                alignment_bytes,
-                dynamic_lifecycle,
+                name: pool_name,
+                physical_bytes: pt.physical_bytes,
+                user_allocatable_bytes: pt.user_allocatable_bytes,
+                alignment_bytes: pt.alignment_bytes,
+                dynamic_lifecycle: pt.dynamic_lifecycle,
             },
         );
     }
 
-    let sem_tbl = req_key(&root, "semaphores", ctx)?.as_table()?;
     let mut semaphores = BTreeMap::new();
-    for (sem_name, sem_val) in sem_tbl {
-        let s_ctx = format!("{}.semaphores.{}", ctx, sem_name);
-        let st = sem_val.as_table()?;
-        check_allowed_keys(st, &["max_capacity", "max_id"], &s_ctx)?;
-        let max_capacity = req_key(st, "max_capacity", &s_ctx)?.as_int()?;
-        let max_id = req_key(st, "max_id", &s_ctx)?.as_int()?;
-        if max_capacity < 1 {
-            return Err(format!("Invalid semaphore capacity in {}", s_ctx));
+    for (sem_name, st) in raw.semaphores {
+        if st.max_capacity < 1 {
+            return Err(ArchSpecError::Validation(format!(
+                "Invalid semaphore capacity in {}.semaphores.{}",
+                ctx, sem_name
+            ))
+            .to_string());
         }
         semaphores.insert(
             sem_name.clone(),
             SemaphoreSpec {
-                name: sem_name.clone(),
-                max_capacity,
-                max_id,
+                name: sem_name,
+                max_capacity: st.max_capacity,
+                max_id: st.max_id,
             },
         );
     }
 
-    let mut coherence_rules = Vec::new();
-    if let Some(cr_val) = root.get("coherence_rules") {
-        for (idx, item) in cr_val.as_arr()?.iter().enumerate() {
-            let c_ctx = format!("{}.coherence_rules[{}]", ctx, idx);
-            let ct = item.as_table()?;
-            check_allowed_keys(
-                ct,
-                &["space", "unit_a", "unit_b", "required_primitive"],
-                &c_ctx,
-            )?;
-            coherence_rules.push(CoherenceRule {
-                space: req_key(ct, "space", &c_ctx)?.as_str()?.to_string(),
-                unit_a: req_key(ct, "unit_a", &c_ctx)?.as_str()?.to_string(),
-                unit_b: req_key(ct, "unit_b", &c_ctx)?.as_str()?.to_string(),
-                required_primitive: req_key(ct, "required_primitive", &c_ctx)?
-                    .as_str()?
-                    .to_string(),
-            });
-        }
-    }
+    let coherence_rules = match raw.coherence_rules {
+        Some(rules) => rules,
+        None => Vec::new(),
+    };
 
     Ok(HardwareSpec {
-        arch_id,
-        vendor,
-        execution_model,
-        physical_cores,
-        sub_cores_per_core,
-        warp_threads,
-        vector_repeat_bytes,
-        dma_min_granularity_bytes,
-        dcache_line_bytes,
-        units,
+        arch_id: raw.arch_id,
+        vendor: raw.vendor,
+        execution_model: raw.execution_model,
+        physical_cores: raw.physical_cores,
+        sub_cores_per_core: raw.sub_cores_per_core,
+        warp_threads: raw.warp_threads,
+        vector_repeat_bytes: raw.vector_repeat_bytes,
+        dma_min_granularity_bytes: raw.dma_min_granularity_bytes,
+        dcache_line_bytes: raw.dcache_line_bytes,
+        units: raw.units,
+        thread_parallel_units,
+        async_dma_units,
         reserved_crosscore_flags,
-        max_crosscore_flag_id,
-        max_repeat_times,
-        max_cluster_ctas,
+        max_crosscore_flag_id: raw.max_crosscore_flag_id,
+        max_repeat_times: raw.max_repeat_times,
+        max_cluster_ctas: raw.max_cluster_ctas,
         sram_pools,
         semaphores,
         coherence_rules,
@@ -241,8 +271,13 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
 }
 
 pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("Failed reading hardware spec '{}': {}", path.display(), e))?;
+    let text = fs::read_to_string(path).map_err(|e| {
+        ArchSpecError::Io {
+            path: path.display().to_string(),
+            source: e,
+        }
+        .to_string()
+    })?;
     parse_hardware_spec_str(&text, &path.display().to_string())
 }
 
