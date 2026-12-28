@@ -4,12 +4,210 @@ use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::KernelContract;
 use kverify_core::report::Finding;
 use kverify_ir::cfg::{LifecycleKind, MemKind, SyncKind};
-use kverify_ir::expr::{parse_contract_expr, subst_bool, subst_sym, SymExpr};
-use kverify_middle::model::{AnalyzedKernel, LoweredLifecycleOp, LoweredSyncOp, PhaseTag};
+use kverify_ir::expr::{
+    cancel_affine_difference, parse_contract_expr, split_affine_base_and_const, subst_bool,
+    subst_sym, SymExpr,
+};
+use kverify_middle::model::{
+    AnalyzedKernel, LoweredLifecycleOp, LoweredMemOp, LoweredSyncOp, PhaseTag,
+};
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::DiGraphMap;
 
 use crate::smt::{smt_int, SatOutcome, SmtContext, Z3Process};
+
+struct SyncMemFamily<'a> {
+    rep: &'a LoweredMemOp,
+    base_lo: SymExpr,
+    start_offset: i64,
+    stride: i64,
+    count: i64,
+    span_bytes: i64,
+    is_parametric_span: bool,
+    has_duplicate_static_op: bool,
+}
+
+impl<'a> SyncMemFamily<'a> {
+    fn instantiate(&self, ctx: &mut SmtContext<'_>, tag: &str) -> (SymExpr, SymExpr, Option<String>) {
+        if self.is_parametric_span {
+            return (
+                self.rep.physical_lo.clone(),
+                self.rep.physical_hi.clone(),
+                None,
+            );
+        }
+        if self.count <= 1 {
+            let lo = SymExpr::add(self.base_lo.clone(), SymExpr::Const(self.start_offset));
+            let hi = SymExpr::add(lo.clone(), SymExpr::Const(self.span_bytes));
+            return (lo, hi, None);
+        }
+        let uk = ctx.fresh_var(&format!("suk_{}", tag));
+        ctx.set_var_bounds(&uk, 0, self.count - 1);
+        ctx.assertions.push(format!("(>= {} 0)", uk));
+        ctx.assertions
+            .push(format!("(< {} {})", uk, smt_int(self.count)));
+        let lo = SymExpr::add(
+            SymExpr::add(self.base_lo.clone(), SymExpr::Const(self.start_offset)),
+            SymExpr::mul(SymExpr::Const(self.stride), SymExpr::Var(uk.clone())),
+        );
+        let hi = SymExpr::add(lo.clone(), SymExpr::Const(self.span_bytes));
+        (lo, hi, Some(uk))
+    }
+
+    fn sig_repr(&self) -> String {
+        if self.is_parametric_span {
+            format!("P:{:?}:{:?}", self.rep.physical_lo, self.rep.physical_hi)
+        } else {
+            format!(
+                "A:{:?}:{}:{}:{}:{}:{}",
+                self.base_lo,
+                self.start_offset,
+                self.stride,
+                self.count,
+                self.span_bytes,
+                self.has_duplicate_static_op
+            )
+        }
+    }
+}
+
+fn coalesce_mem_ops_by_epoch<'a>(
+    mem_ops: &'a [LoweredMemOp],
+    sync_op_ids: &[usize],
+) -> Vec<SyncMemFamily<'a>> {
+    let mut out = Vec::new();
+    let mut buckets: BTreeMap<
+        (
+            usize,
+            String,
+            String,
+            String,
+            String,
+            Vec<usize>,
+            String,
+            bool,
+            bool,
+            String,
+            i64,
+        ),
+        (SymExpr, Vec<(i64, &'a LoweredMemOp)>),
+    > = BTreeMap::new();
+
+    for mop in mem_ops {
+        let epoch = sync_op_ids.partition_point(|&sid| sid < mop.op_id);
+        let span_e = cancel_affine_difference(&mop.physical_hi, &mop.physical_lo);
+        let SymExpr::Const(span_b) = span_e else {
+            out.push(SyncMemFamily {
+                rep: mop,
+                base_lo: mop.physical_lo.clone(),
+                start_offset: 0,
+                stride: 0,
+                count: 1,
+                span_bytes: 0,
+                is_parametric_span: true,
+                has_duplicate_static_op: false,
+            });
+            continue;
+        };
+        if span_b <= 0 {
+            out.push(SyncMemFamily {
+                rep: mop,
+                base_lo: mop.physical_lo.clone(),
+                start_offset: 0,
+                stride: 0,
+                count: 1,
+                span_bytes: 0,
+                is_parametric_span: true,
+                has_duplicate_static_op: false,
+            });
+            continue;
+        }
+        let (base_lo, c_off) = split_affine_base_and_const(&mop.physical_lo);
+        let key = (
+            epoch,
+            mop.unit.clone(),
+            mop.space.clone(),
+            mop.buffer.clone(),
+            mop.kind.as_str().to_string(),
+            mop.active_loops.clone(),
+            format!("{:?}", mop.guard),
+            mop.proxy_fenced,
+            mop.dcci_covered,
+            format!("{:?}", base_lo),
+            span_b,
+        );
+        let entry = buckets.entry(key).or_insert_with(|| (base_lo, Vec::new()));
+        entry.1.push((c_off, mop));
+    }
+
+    for ((_, _, _, _, _, _, _, _, _, _, span_b), (base_lo, mut items)) in buckets {
+        items.sort_by_key(|(off, m)| (*off, m.op_id));
+        let mut unique: Vec<(i64, &'a LoweredMemOp, bool)> = Vec::with_capacity(items.len());
+        for (off, m) in items {
+            if let Some(last) = unique.last_mut() {
+                if last.0 == off {
+                    last.2 = true;
+                    continue;
+                }
+            }
+            unique.push((off, m, false));
+        }
+        let mut idx = 0usize;
+        while idx < unique.len() {
+            let (start_off, rep, dup0) = unique[idx];
+            if idx + 1 >= unique.len() {
+                out.push(SyncMemFamily {
+                    rep,
+                    base_lo: base_lo.clone(),
+                    start_offset: start_off,
+                    stride: 0,
+                    count: 1,
+                    span_bytes: span_b,
+                    is_parametric_span: false,
+                    has_duplicate_static_op: dup0,
+                });
+                break;
+            }
+            let stride = unique[idx + 1].0.saturating_sub(start_off);
+            if stride <= 0 {
+                out.push(SyncMemFamily {
+                    rep,
+                    base_lo: base_lo.clone(),
+                    start_offset: start_off,
+                    stride: 0,
+                    count: 1,
+                    span_bytes: span_b,
+                    is_parametric_span: false,
+                    has_duplicate_static_op: dup0,
+                });
+                idx += 1;
+                continue;
+            }
+            let mut has_dup = dup0 || unique[idx + 1].2;
+            let mut end = idx + 2;
+            while end < unique.len()
+                && unique[end].0.saturating_sub(unique[end - 1].0) == stride
+            {
+                has_dup = has_dup || unique[end].2;
+                end += 1;
+            }
+            let count = (end - idx) as i64;
+            out.push(SyncMemFamily {
+                rep,
+                base_lo: base_lo.clone(),
+                start_offset: start_off,
+                stride,
+                count,
+                span_bytes: span_b,
+                is_parametric_span: false,
+                has_duplicate_static_op: has_dup,
+            });
+            idx = end;
+        }
+    }
+    out.sort_by_key(|f| f.rep.op_id);
+    out
+}
 
 fn merge_loop_indices(a: &[usize], b: &[usize]) -> Vec<usize> {
     let mut set = BTreeSet::new();
@@ -966,12 +1164,12 @@ pub fn verify_synchronization(
                     return true;
                 }
             }
-            if let Some((diff_lo, _)) = ctx.infer_bounds(&SymExpr::sub(lo2.clone(), hi1.clone())) {
+            if let Some((diff_lo, _)) = ctx.infer_bounds(&cancel_affine_difference(lo2, hi1)) {
                 if diff_lo >= 0 {
                     return true;
                 }
             }
-            if let Some((diff_lo, _)) = ctx.infer_bounds(&SymExpr::sub(lo1.clone(), hi2.clone())) {
+            if let Some((diff_lo, _)) = ctx.infer_bounds(&cancel_affine_difference(lo1, hi2)) {
                 if diff_lo >= 0 {
                     return true;
                 }
@@ -979,10 +1177,17 @@ pub fn verify_synchronization(
             false
         };
 
-    for i in 0..kernel.mem_ops.len() {
-        for j in i..kernel.mem_ops.len() {
-            let e1 = &kernel.mem_ops[i];
-            let e2 = &kernel.mem_ops[j];
+    let mut sorted_sync_ids: Vec<usize> = kernel.sync_ops.iter().map(|s| s.op_id).collect();
+    sorted_sync_ids.sort_unstable();
+    sorted_sync_ids.dedup();
+    let sync_fams = coalesce_mem_ops_by_epoch(&kernel.mem_ops, &sorted_sync_ids);
+
+    for i in 0..sync_fams.len() {
+        for j in i..sync_fams.len() {
+            let f1 = &sync_fams[i];
+            let f2 = &sync_fams[j];
+            let e1 = f1.rep;
+            let e2 = f2.rep;
             if e1.space != e2.space || e1.buffer != e2.buffer {
                 continue;
             }
@@ -1039,23 +1244,26 @@ pub fn verify_synchronization(
                         ));
                         ctx.assertions.push(format!("(not (= {} {}))", tid_a, tid_b));
 
+                        let (raw_lo1, raw_hi1, uk_a) = f1.instantiate(&mut ctx, "ia");
+                        let (raw_lo2, raw_hi2, uk_b) = f2.instantiate(&mut ctx, "ib");
+
                         let lot1_e = subst_sym(
-                            &e1.physical_lo,
+                            &raw_lo1,
                             "tid",
                             &SymExpr::Var("tid_a".to_string()),
                         );
                         let hit1_e = subst_sym(
-                            &e1.physical_hi,
+                            &raw_hi1,
                             "tid",
                             &SymExpr::Var("tid_a".to_string()),
                         );
                         let lot2_e = subst_sym(
-                            &e2.physical_lo,
+                            &raw_lo2,
                             "tid",
                             &SymExpr::Var("tid_b".to_string()),
                         );
                         let hit2_e = subst_sym(
-                            &e2.physical_hi,
+                            &raw_hi2,
                             "tid",
                             &SymExpr::Var("tid_b".to_string()),
                         );
@@ -1063,15 +1271,13 @@ pub fn verify_synchronization(
                             return Ok(());
                         }
                         let intra_sig = format!(
-                            "intra:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
-                            e1.op_id == e2.op_id,
+                            "intra:{}:{:?}:{}:{:?}:{:?}:{}:{:?}",
+                            i == j,
                             e1.kind,
-                            e1.physical_lo,
-                            e1.physical_hi,
+                            f1.sig_repr(),
                             e1.guard,
                             e2.kind,
-                            e2.physical_lo,
-                            e2.physical_hi,
+                            f2.sig_repr(),
                             e2.guard
                         );
                         if !checked_sync_sigs.insert(intra_sig) {
@@ -1101,16 +1307,27 @@ pub fn verify_synchronization(
                         let ov1 = format!("(< {} {})", lot1, hit2);
                         let ov2 = format!("(< {} {})", lot2, hit1);
                         let mut intra_conds = vec![gt1, gt2, ov1, ov2];
-                        if e1.op_id == e2.op_id
+                        if i == j
                             && e1.kind == MemKind::Write
                             && e2.kind == MemKind::Write
+                            && !f1.has_duplicate_static_op
                         {
                             let tid_a_s = ctx.declare_var("tid_a");
                             let tid_b_s = ctx.declare_var("tid_b");
                             let warp_w = arch.warp_threads.max(1);
                             let (qa, _) = ctx.decompose_euclid(&tid_a_s, "tid_a", warp_w)?;
                             let (qb, _) = ctx.decompose_euclid(&tid_b_s, "tid_b", warp_w)?;
-                            intra_conds.push(format!("(not (= {} {}))", qa, qb));
+                            match (uk_a, uk_b) {
+                                (Some(ka), Some(kb)) => {
+                                    intra_conds.push(format!(
+                                        "(or (not (= {} {})) (not (= {} {})))",
+                                        ka, kb, qa, qb
+                                    ));
+                                }
+                                _ => {
+                                    intra_conds.push(format!("(not (= {} {}))", qa, qb));
+                                }
+                            }
                         }
                         match ctx.check_sat(
                             z3,
@@ -1194,23 +1411,26 @@ pub fn verify_synchronization(
                         smt_int(contract.threads_per_block)
                     ));
 
+                    let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "va");
+                    let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "vb");
+
                     let lo1_e = subst_sym(
-                        &e1.physical_lo,
+                        &raw_lo1,
                         "tid",
                         &SymExpr::Var("tid_a".to_string()),
                     );
                     let hi1_e = subst_sym(
-                        &e1.physical_hi,
+                        &raw_hi1,
                         "tid",
                         &SymExpr::Var("tid_a".to_string()),
                     );
                     let lo2_e = subst_sym(
-                        &e2.physical_lo,
+                        &raw_lo2,
                         "tid",
                         &SymExpr::Var("tid_b".to_string()),
                     );
                     let hi2_e = subst_sym(
-                        &e2.physical_hi,
+                        &raw_hi2,
                         "tid",
                         &SymExpr::Var("tid_b".to_string()),
                     );
@@ -1218,14 +1438,12 @@ pub fn verify_synchronization(
                         return Ok(());
                     }
                     let vis_sig = format!(
-                        "vis:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                        "vis:{}:{}:{}:{:?}:{}:{:?}",
                         e1.unit,
                         e2.unit,
-                        e1.physical_lo,
-                        e1.physical_hi,
+                        f1.sig_repr(),
                         e1.guard,
-                        e2.physical_lo,
-                        e2.physical_hi,
+                        f2.sig_repr(),
                         e2.guard
                     );
                     if !checked_sync_sigs.insert(vis_sig) {
@@ -1362,23 +1580,26 @@ pub fn verify_synchronization(
                                 smt_int(contract.threads_per_block)
                             ));
 
+                            let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "ca");
+                            let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "cb");
+
                             let mut lo1_e = subst_sym(
-                                &e1.physical_lo,
+                                &raw_lo1,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             );
                             let mut hi1_e = subst_sym(
-                                &e1.physical_hi,
+                                &raw_hi1,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             );
                             let mut lo2_e = subst_sym(
-                                &e2.physical_lo,
+                                &raw_lo2,
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             );
                             let mut hi2_e = subst_sym(
-                                &e2.physical_hi,
+                                &raw_hi2,
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             );
@@ -1402,16 +1623,35 @@ pub fn verify_synchronization(
                             if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
                                 return Ok(());
                             }
+                            let coh_sig = format!(
+                                "coh:{}:{}:{}:{}:{:?}:{}:{:?}",
+                                req_prim,
+                                e1.unit,
+                                e2.unit,
+                                f1.sig_repr(),
+                                e1.guard,
+                                f2.sig_repr(),
+                                e2.guard
+                            );
+                            if !checked_sync_sigs.insert(coh_sig) {
+                                return Ok(());
+                            }
                             let g1 = ctx.lower_bool(&subst_bool(
                                 &e1.guard,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             ))?;
+                            if g1 == "false" {
+                                return Ok(());
+                            }
                             let g2 = ctx.lower_bool(&subst_bool(
                                 &e2.guard,
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             ))?;
+                            if g2 == "false" {
+                                return Ok(());
+                            }
                             let lo1 = ctx.lower_sym(&lo1_e)?;
                             let hi1 = ctx.lower_sym(&hi1_e)?;
                             let lo2 = ctx.lower_sym(&lo2_e)?;
@@ -1456,7 +1696,9 @@ pub fn verify_synchronization(
             {
                 let outer_lp = &kernel.loops[0];
                 let iv_name = &outer_lp.iv_name;
-                for &(earlier, later) in &[(e1, e2), (e2, e1)] {
+                for &(efam, lfam) in &[(f1, f2), (f2, f1)] {
+                    let earlier = efam.rep;
+                    let later = lfam.rep;
                     let wrap_key = (
                         "PIPELINE_WRAP_RACE".to_string(),
                         earlier.unit.clone(),
@@ -1503,6 +1745,9 @@ pub fn verify_synchronization(
                                 smt_int(contract.threads_per_block)
                             ));
 
+                            let (raw_elo, raw_ehi, _) = efam.instantiate(&mut ctx, "wa");
+                            let (raw_llo, raw_lhi, _) = lfam.instantiate(&mut ctx, "wb");
+
                             let step_plus_s = SymExpr::add(
                                 SymExpr::Var(iv_name.clone()),
                                 SymExpr::Const(stage_mod),
@@ -1513,12 +1758,12 @@ pub fn verify_synchronization(
                                 &SymExpr::Var("tid_a".to_string()),
                             );
                             let elo = subst_sym(
-                                &earlier.physical_lo,
+                                &raw_elo,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             );
                             let ehi = subst_sym(
-                                &earlier.physical_hi,
+                                &raw_ehi,
                                 "tid",
                                 &SymExpr::Var("tid_a".to_string()),
                             );
@@ -1528,17 +1773,30 @@ pub fn verify_synchronization(
                                 &SymExpr::Var("tid_b".to_string()),
                             );
                             let llo = subst_sym(
-                                &subst_sym(&later.physical_lo, iv_name, &step_plus_s),
+                                &subst_sym(&raw_llo, iv_name, &step_plus_s),
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             );
                             let lhi = subst_sym(
-                                &subst_sym(&later.physical_hi, iv_name, &step_plus_s),
+                                &subst_sym(&raw_lhi, iv_name, &step_plus_s),
                                 "tid",
                                 &SymExpr::Var("tid_b".to_string()),
                             );
 
                             if footprints_provably_disjoint(&ctx, &elo, &ehi, &llo, &lhi) {
+                                return Ok(());
+                            }
+                            let wrap_sig = format!(
+                                "wrap:{}:{}:{}:{:?}:{}:{:?}:{}",
+                                earlier.unit,
+                                later.unit,
+                                efam.sig_repr(),
+                                earlier.guard,
+                                lfam.sig_repr(),
+                                later.guard,
+                                stage_mod
+                            );
+                            if !checked_sync_sigs.insert(wrap_sig) {
                                 return Ok(());
                             }
                             let eg_s = ctx.lower_bool(&eg)?;

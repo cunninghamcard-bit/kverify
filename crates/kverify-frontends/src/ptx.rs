@@ -176,7 +176,7 @@ fn is_reg_token(tok: &str) -> bool {
     false
 }
 
-fn extract_bracket_regs(op: &str, shared_buffers: &BTreeSet<String>, contract: &KernelContract) -> Vec<String> {
+fn extract_bracket_regs(op: &str, shared_buffers: &SharedArena, contract: &KernelContract) -> Vec<String> {
     let inner = op.trim().trim_start_matches('[').trim_end_matches(']').trim();
     let mut regs = Vec::new();
     for piece in inner.split(|c: char| c == '+' || c == '-' || c == ',' || c == '{' || c == '}') {
@@ -710,23 +710,186 @@ fn bind_ptx_params(
     (param_map, fp_declared_params)
 }
 
-fn discover_shared_buffers(lines: &[String]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+#[derive(Debug, Clone)]
+struct SharedArena {
+    arena_name: Option<String>,
+    symbols: BTreeMap<String, (String, i64)>,
+}
+
+impl SharedArena {
+    fn contains(&self, name: &str) -> bool {
+        self.symbols.contains_key(name)
+    }
+
+    fn lookup(&self, name: &str) -> Option<(&str, i64)> {
+        self.symbols.get(name).map(|(b, o)| (b.as_str(), *o))
+    }
+
+    fn state_space_arena(&self) -> Option<&str> {
+        self.arena_name.as_deref()
+    }
+}
+
+fn align_up_i64(val: i64, align: i64) -> i64 {
+    if align <= 1 {
+        return val;
+    }
+    let rem = val.rem_euclid(align);
+    if rem == 0 {
+        val
+    } else {
+        val + (align - rem)
+    }
+}
+
+fn is_shared_decl_prefix(prefix: &str) -> bool {
+    prefix.split_whitespace().all(|tok| {
+        matches!(
+            tok,
+            ".extern" | ".visible" | ".weak" | ".common" | ".global" | ".const"
+        )
+    })
+}
+
+fn shared_decl_elem_bytes(tok: &str) -> Option<i64> {
+    match tok {
+        ".b8" | ".u8" | ".s8" => Some(1),
+        ".b16" | ".u16" | ".s16" | ".f16" | ".bf16" => Some(2),
+        ".b32" | ".u32" | ".s32" | ".f32" => Some(4),
+        ".b64" | ".u64" | ".s64" | ".f64" => Some(8),
+        ".b128" => Some(16),
+        _ => None,
+    }
+}
+
+fn discover_shared_buffers(lines: &[String]) -> SharedArena {
+    let mut static_decls: Vec<(String, i64, i64)> = Vec::new();
+    let mut extern_decls: Vec<(String, i64)> = Vec::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
     for ln in lines {
-        if let Some(pos) = ln.find(".shared ") {
-            let after = ln[pos + 8..].trim_end_matches(';').trim();
-            for tok in after.split_whitespace().rev() {
-                if let Some(br) = tok.find('[') {
-                    let name = tok[..br].trim();
-                    if !name.is_empty() && !name.starts_with('.') {
-                        out.insert(name.to_string());
-                        break;
-                    }
+        let trimmed = ln.trim();
+        let Some(pos) = trimmed.find(".shared ") else {
+            continue;
+        };
+        if !is_shared_decl_prefix(&trimmed[..pos]) {
+            continue;
+        }
+        let after = trimmed[pos + 8..].trim_end_matches(';').trim();
+        let toks: Vec<&str> = after.split_whitespace().collect();
+        let mut align_opt: Option<i64> = None;
+        let mut elem_b: i64 = 4;
+        let mut decl_start_idx = 0usize;
+        let mut idx = 0usize;
+        while idx < toks.len() {
+            let tk = toks[idx];
+            if tk == ".align" && idx + 1 < toks.len() {
+                if let Ok(av) = toks[idx + 1].parse::<i64>() {
+                    align_opt = Some(av.max(1));
                 }
+                idx += 2;
+                decl_start_idx = idx;
+                continue;
+            }
+            if let Some(eb) = shared_decl_elem_bytes(tk) {
+                elem_b = eb;
+                idx += 1;
+                decl_start_idx = idx;
+                continue;
+            }
+            if tk.starts_with('.') {
+                idx += 1;
+                decl_start_idx = idx;
+                continue;
+            }
+            break;
+        }
+        if decl_start_idx >= toks.len() {
+            continue;
+        }
+        let align = match align_opt {
+            Some(a) => a,
+            None => elem_b.max(1),
+        };
+        let tail = toks[decl_start_idx..].join(" ");
+        for item in tail.split(',') {
+            let clean_item = item.split('=').next().map_or("", |s| s.trim());
+            if clean_item.is_empty() {
+                continue;
+            }
+            if let Some(br) = clean_item.find('[') {
+                let name = clean_item[..br].trim();
+                if name.is_empty()
+                    || name.starts_with('.')
+                    || name.starts_with('%')
+                    || name.contains('(')
+                    || !seen_names.insert(name.to_string())
+                {
+                    continue;
+                }
+                let count_s = clean_item[br + 1..]
+                    .split(']')
+                    .next()
+                    .map_or("", |s| s.trim());
+                if count_s.is_empty() {
+                    extern_decls.push((name.to_string(), align));
+                } else if let Ok(cnt) = count_s.parse::<i64>() {
+                    static_decls.push((name.to_string(), align, cnt.max(0).saturating_mul(elem_b)));
+                } else {
+                    extern_decls.push((name.to_string(), align));
+                }
+            } else {
+                let name = clean_item.trim();
+                if name.is_empty()
+                    || name.starts_with('.')
+                    || name.starts_with('%')
+                    || name.contains('(')
+                    || !seen_names.insert(name.to_string())
+                {
+                    continue;
+                }
+                static_decls.push((name.to_string(), align, elem_b));
             }
         }
     }
-    out
+
+    let total_count = static_decls.len() + extern_decls.len();
+    if total_count == 0 {
+        return SharedArena {
+            arena_name: None,
+            symbols: BTreeMap::new(),
+        };
+    }
+    if total_count == 1 {
+        let single_name = if let Some((n, _, _)) = static_decls.first() {
+            n.clone()
+        } else {
+            extern_decls[0].0.clone()
+        };
+        let mut symbols = BTreeMap::new();
+        symbols.insert(single_name.clone(), (single_name.clone(), 0));
+        return SharedArena {
+            arena_name: Some(single_name),
+            symbols,
+        };
+    }
+
+    let canonical = "__smem_arena".to_string();
+    let mut symbols = BTreeMap::new();
+    let mut cursor = 0i64;
+    for (name, align, byte_sz) in static_decls {
+        cursor = align_up_i64(cursor, align);
+        symbols.insert(name, (canonical.clone(), cursor));
+        cursor = cursor.saturating_add(byte_sz.max(1));
+    }
+    for (name, align) in extern_decls {
+        let dyn_off = align_up_i64(cursor, align);
+        symbols.insert(name, (canonical.clone(), dyn_off));
+    }
+    SharedArena {
+        arena_name: Some(canonical),
+        symbols,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -814,7 +977,7 @@ fn is_pure_float_or_tensor_compute(mnemonic: &str) -> bool {
 fn classify_defs_uses(
     mnemonic: &str,
     ops: &[String],
-    shared_buffers: &BTreeSet<String>,
+    shared_buffers: &SharedArena,
     contract: &KernelContract,
 ) -> (Vec<String>, Vec<String>, bool, bool) {
     let is_poll = mnemonic.starts_with("mbarrier.try_wait")
@@ -1149,13 +1312,22 @@ fn parse_atom_sym(
     if let Ok(v) = t.parse::<i64>() {
         return SymExpr::Const(v);
     }
+    if let Ok(uv) = t.parse::<u64>() {
+        return SymExpr::Const(uv as i64);
+    }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         if let Ok(v) = i64::from_str_radix(hex, 16) {
             return SymExpr::Const(v);
         }
+        if let Ok(uv) = u64::from_str_radix(hex, 16) {
+            return SymExpr::Const(uv as i64);
+        }
     }
     if t.starts_with("0f") || t.starts_with("0F") || t.starts_with("0d") || t.starts_with("0D") {
         return SymExpr::Const(0);
+    }
+    if t.starts_with('{') {
+        return SymExpr::UnknownVal(t.to_string());
     }
     if let Some(ssa_r) = use_map.get(t) {
         return SymExpr::Var(ssa_r.clone());
@@ -1171,7 +1343,7 @@ fn resolve_mem_operand(
     tok: &str,
     use_map: &BTreeMap<String, String>,
     ptr_env: &BTreeMap<String, PtrInfo>,
-    shared_buffers: &BTreeSet<String>,
+    shared_buffers: &SharedArena,
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> Option<PtrInfo> {
@@ -1220,11 +1392,11 @@ fn resolve_mem_operand(
                 elem_bytes: p.elem_bytes,
             });
         }
-        if shared_buffers.contains(b) {
+        if let Some((arena_buf, base_off)) = shared_buffers.lookup(b) {
             return Some(PtrInfo {
                 space: "smem".to_string(),
-                buffer: b.to_string(),
-                byte_offset: off_expr,
+                buffer: arena_buf.to_string(),
+                byte_offset: SymExpr::add(SymExpr::Const(base_off), off_expr),
                 byte_len: None,
                 elem_bytes: 1,
             });
@@ -1261,11 +1433,11 @@ fn resolve_mem_operand(
             elem_bytes: p.elem_bytes,
         });
     }
-    if shared_buffers.contains(base_raw) {
+    if let Some((arena_buf, base_off)) = shared_buffers.lookup(base_raw) {
         return Some(PtrInfo {
             space: "smem".to_string(),
-            buffer: base_raw.to_string(),
-            byte_offset: off_expr,
+            buffer: arena_buf.to_string(),
+            byte_offset: SymExpr::add(SymExpr::Const(base_off), off_expr),
             byte_len: None,
             elem_bytes: 1,
         });
@@ -1286,7 +1458,7 @@ fn resolve_mem_operand_in_space(
     tok: &str,
     use_map: &BTreeMap<String, String>,
     ptr_env: &BTreeMap<String, PtrInfo>,
-    shared_buffers: &BTreeSet<String>,
+    shared_buffers: &SharedArena,
     contract: &KernelContract,
     arch: &HardwareSpec,
     explicit_space: Option<&str>,
@@ -1294,10 +1466,9 @@ fn resolve_mem_operand_in_space(
     if let Some(pi) = resolve_mem_operand(tok, use_map, ptr_env, shared_buffers, contract, arch) {
         return Some(pi);
     }
-    if explicit_space == Some("smem") && shared_buffers.len() == 1 {
-        let primary_buf = match shared_buffers.iter().next() {
-            Some(b) => b.clone(),
-            None => return None,
+    if explicit_space == Some("smem") {
+        let Some(primary_buf) = shared_buffers.state_space_arena() else {
+            return None;
         };
         let inner = tok.trim().trim_start_matches('[').trim_end_matches(']').trim();
         let off_expr = if let Some(idx) = inner.find('+') {
@@ -1323,7 +1494,7 @@ fn resolve_mem_operand_in_space(
         };
         return Some(PtrInfo {
             space: "smem".to_string(),
-            buffer: primary_buf,
+            buffer: primary_buf.to_string(),
             byte_offset: off_expr,
             byte_len: None,
             elem_bytes: 1,
@@ -1336,7 +1507,7 @@ fn resolve_mbar_channel_and_slot(
     ops: &[String],
     use_map: &BTreeMap<String, String>,
     ptr_env: &BTreeMap<String, PtrInfo>,
-    shared_buffers: &BTreeSet<String>,
+    shared_buffers: &SharedArena,
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> (String, Option<SymExpr>) {
@@ -1910,13 +2081,13 @@ pub fn parse_ptx_to_cfg(
                     if let Some(pi) = ptr_env.get(&src_ssa).cloned() {
                         ptr_env.insert(dst, pi);
                         changed = true;
-                    } else if shared_buffers.contains(src_raw) {
+                    } else if let Some((arena_buf, base_off)) = shared_buffers.lookup(src_raw) {
                         ptr_env.insert(
                             dst,
                             PtrInfo {
                                 space: "smem".to_string(),
-                                buffer: src_raw.to_string(),
-                                byte_offset: SymExpr::Const(0),
+                                buffer: arena_buf.to_string(),
+                                byte_offset: SymExpr::Const(base_off),
                                 byte_len: None,
                                 elem_bytes: 1,
                             },
@@ -2254,11 +2425,11 @@ pub fn parse_ptx_to_cfg(
                         ptr: pi,
                         uses: collect_uses(&pred_regs),
                     });
-                } else if shared_buffers.contains(src_raw) {
+                } else if let Some((arena_buf, base_off)) = shared_buffers.lookup(src_raw) {
                     let pi = PtrInfo {
                         space: "smem".to_string(),
-                        buffer: src_raw.to_string(),
-                        byte_offset: SymExpr::Const(0),
+                        buffer: arena_buf.to_string(),
+                        byte_offset: SymExpr::Const(base_off),
                         byte_len: None,
                         elem_bytes: 1,
                     };
@@ -2282,13 +2453,13 @@ pub fn parse_ptx_to_cfg(
                         ptr: pi,
                         uses: collect_uses(&pred_regs),
                     });
-                } else if mnem.starts_with("cvta.shared") && shared_buffers.len() == 1 {
+                } else if mnem.starts_with("cvta.shared") && shared_buffers.state_space_arena().is_some() {
                     let se = wrap_pred_sym(
                         &ops[0],
                         parse_atom_sym(src_raw, &sst.use_map, contract, arch),
                     );
-                    let primary_buf = match shared_buffers.iter().next() {
-                        Some(b) => b.clone(),
+                    let primary_buf = match shared_buffers.state_space_arena() {
+                        Some(b) => b.to_string(),
                         None => "smem_0".to_string(),
                     };
                     let pi = PtrInfo {
@@ -2433,11 +2604,11 @@ pub fn parse_ptx_to_cfg(
                         ptr: pi,
                         uses: collect_uses(&pred_regs),
                     });
-                } else if shared_buffers.contains(src_raw) {
+                } else if let Some((arena_buf, base_off)) = shared_buffers.lookup(src_raw) {
                     let pi = PtrInfo {
                         space: "smem".to_string(),
-                        buffer: src_raw.to_string(),
-                        byte_offset: SymExpr::Const(0),
+                        buffer: arena_buf.to_string(),
+                        byte_offset: SymExpr::Const(base_off),
                         byte_len: None,
                         elem_bytes: 1,
                     };
@@ -5796,22 +5967,22 @@ pub fn parse_ptx_to_cfg(
                             }
                             continue;
                         }
+                        let all_dsts = if dst_list.is_empty() { vec![dst] } else { dst_list };
+                        let n_lanes = (all_dsts.len() as i64).max(1);
+                        let lane_step = (width / n_lanes).max(1);
                         let has_idx_dom = contract
                             .tensors
                             .get(&pi.buffer)
                             .and_then(|t| t.index_domain.as_ref())
                             .is_some();
-                        if has_idx_dom {
-                            let all_dsts = if dst_list.is_empty() { vec![dst] } else { dst_list };
-                            let n_lanes = (all_dsts.len() as i64).max(1);
-                            let lane_step = (width / n_lanes).max(1);
-                            for (lane_k, d_each) in all_dsts.into_iter().enumerate() {
+                        for (lane_k, d_each) in all_dsts.iter().enumerate() {
+                            if has_idx_dom || !d_each.starts_with("%f") {
                                 let lane_off = SymExpr::add(
                                     pi.byte_offset.clone(),
                                     SymExpr::Const((lane_k as i64) * lane_step),
                                 );
                                 bb_insts.push(CfgInst::AssignSym {
-                                    dst: d_each,
+                                    dst: d_each.clone(),
                                     expr: SymExpr::UninterpretedLoad {
                                         tensor: pi.buffer.clone(),
                                         index: Box::new(lane_off),
@@ -5819,8 +5990,8 @@ pub fn parse_ptx_to_cfg(
                                     uses: collect_uses(&pred_regs),
                                 });
                             }
-                        } else {
-                            let all_dsts = if dst_list.is_empty() { vec![dst] } else { dst_list };
+                        }
+                        if !has_idx_dom {
                             for (d_idx, d_each) in all_dsts.into_iter().enumerate() {
                                 let base_in = ValueExpr::Input {
                                     tensor: pi.buffer.clone(),

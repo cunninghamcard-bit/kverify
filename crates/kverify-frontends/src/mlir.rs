@@ -2444,7 +2444,46 @@ pub fn parse_mlir_to_cfg(
                             parent_header: parent_hdr,
                         });
                         b.cur_bb = exit_bb;
+                        let trip_for_mem = b
+                            .structured_loops
+                            .last()
+                            .map(|sl| SymExpr::sub(sl.upper_bound.clone(), sl.lower_bound.clone()));
                         if let Some(rb) = result_base {
+                            for (r_idx, p_dst) in iter_arg_phis.iter().enumerate() {
+                                let init_m = b.mem_env.get(p_dst).cloned();
+                                let yield_m = yield_regs
+                                    .get(r_idx)
+                                    .and_then(|yr| b.mem_env.get(yr.trim()).cloned());
+                                let merged_m = match (init_m, yield_m) {
+                                    (Some(mut im), Some(ym))
+                                        if im.space == ym.space && im.buffer == ym.buffer =>
+                                    {
+                                        if im.byte_offset != ym.byte_offset {
+                                            if let Some(ref te) = trip_for_mem {
+                                                im.byte_offset = SymExpr::Ite {
+                                                    cond: Box::new(BoolExpr::Cmp {
+                                                        op: CmpOp::Le,
+                                                        lhs: Box::new(te.clone()),
+                                                        rhs: Box::new(SymExpr::Const(0)),
+                                                    }),
+                                                    then_val: Box::new(im.byte_offset),
+                                                    else_val: Box::new(ym.byte_offset),
+                                                };
+                                            }
+                                        }
+                                        Some(im)
+                                    }
+                                    (Some(im), _) => Some(im),
+                                    (None, Some(ym)) => Some(ym),
+                                    (None, None) => None,
+                                };
+                                if let Some(mv) = merged_m {
+                                    b.mem_env.insert(format!("{}#{}", rb, r_idx), mv.clone());
+                                    if iter_arg_phis.len() == 1 {
+                                        b.mem_env.insert(rb.clone(), mv);
+                                    }
+                                }
+                            }
                             if iter_arg_phis.len() == 1 {
                                 let p0 = iter_arg_phis[0].clone();
                                 b.emit(CfgInst::AssignVal {
@@ -2564,6 +2603,9 @@ pub fn parse_mlir_to_cfg(
                         });
                         tmp_r
                     };
+                    if let Some(mv) = b.mem_env.get(&init_reg).cloned() {
+                        b.mem_env.insert(p_dst.clone(), mv);
+                    }
                     resolved_iter_phis.push(p_dst.clone());
                     hdr_phis.push(PhiNode {
                         dst: p_dst,

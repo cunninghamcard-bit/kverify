@@ -18,6 +18,8 @@ pub struct Z3Process {
     ctx: Context,
     pub transcript: Vec<String>,
     pub record_transcript: bool,
+    pub timeout_strikes: usize,
+    pub has_refutation: bool,
 }
 
 impl Z3Process {
@@ -29,6 +31,8 @@ impl Z3Process {
             ctx,
             transcript: Vec::new(),
             record_transcript,
+            timeout_strikes: 0,
+            has_refutation: false,
         })
     }
 }
@@ -111,6 +115,7 @@ pub struct SmtContext<'a> {
     pub bilinear_obligations: Vec<(String, String, String)>,
     pub xor_obligations: Vec<(String, String, String)>,
     pub bitwise_obligations: Vec<BitwiseObligation>,
+    pub unconstrained_load_tensors: Vec<String>,
     euclid_cache: BTreeMap<(String, i64), (String, String)>,
     sym_euclid_cache: BTreeMap<(String, String), (String, String)>,
     bits_cache: BTreeMap<(String, u32, u32), Vec<String>>,
@@ -132,6 +137,7 @@ impl<'a> SmtContext<'a> {
             bilinear_obligations: Vec::new(),
             xor_obligations: Vec::new(),
             bitwise_obligations: Vec::new(),
+            unconstrained_load_tensors: Vec::new(),
             euclid_cache: BTreeMap::new(),
             sym_euclid_cache: BTreeMap::new(),
             bits_cache: BTreeMap::new(),
@@ -157,8 +163,7 @@ impl<'a> SmtContext<'a> {
                 ctx.assertions
                     .push(format!("(<= {} {})", v, smt_int(d_bound.max_val)));
                 if d_bound.divisible_by > 1 {
-                    let (_, rem) =
-                        ctx.decompose_euclid(&v, &format!("dim_{}", d_name), d_bound.divisible_by)?;
+                    let (_, rem) = ctx.decompose_euclid(&v, &v, d_bound.divisible_by)?;
                     ctx.assertions.push(format!("(= {} 0)", rem));
                 }
             }
@@ -365,13 +370,16 @@ impl<'a> SmtContext<'a> {
                 Some((bt.0.min(be.0), bt.1.max(be.1)))
             }
             SymExpr::UninterpretedLoad { tensor, .. } => {
-                let tb = self.contract.tensors.get(tensor)?;
-                let dom = tb.index_domain.as_ref()?;
-                let min_e = parse_contract_expr(&dom.min_expr).ok()?;
-                let max_e = parse_contract_expr(&dom.max_exclusive_dim).ok()?;
-                let bmin = self.infer_bounds(&min_e)?;
-                let bmax = self.infer_bounds(&max_e)?;
-                Some((bmin.0, bmax.1.checked_sub(1)?))
+                if let Some(tb) = self.contract.tensors.get(tensor) {
+                    if let Some(dom) = tb.index_domain.as_ref() {
+                        let min_e = parse_contract_expr(&dom.min_expr).ok()?;
+                        let max_e = parse_contract_expr(&dom.max_exclusive_dim).ok()?;
+                        let bmin = self.infer_bounds(&min_e)?;
+                        let bmax = self.infer_bounds(&max_e)?;
+                        return Some((bmin.0, bmax.1.checked_sub(1)?));
+                    }
+                }
+                Some((i128::from(i32::MIN), i128::from(i32::MAX)))
             }
             SymExpr::BitAnd(l, r) => {
                 let bl = self.infer_bounds(l);
@@ -389,7 +397,18 @@ impl<'a> SmtContext<'a> {
                 let (llo, lhi) = self.infer_bounds(l)?;
                 let (rlo, rhi) = self.infer_bounds(r)?;
                 if llo >= 0 && rlo >= 0 {
-                    Some((llo.max(rlo), lhi.checked_add(rhi)?))
+                    let max_v = lhi.max(rhi) as u128;
+                    let p2_cap = if max_v == 0 {
+                        0i128
+                    } else {
+                        let p2 = (max_v + 1).next_power_of_two();
+                        if p2 > 0 && p2 <= (i128::MAX as u128) {
+                            (p2 - 1) as i128
+                        } else {
+                            lhi.saturating_add(rhi)
+                        }
+                    };
+                    Some((llo.max(rlo), p2_cap.min(lhi.saturating_add(rhi))))
                 } else {
                     None
                 }
@@ -398,13 +417,18 @@ impl<'a> SmtContext<'a> {
                 let (llo, lhi) = self.infer_bounds(l)?;
                 let (rlo, rhi) = self.infer_bounds(r)?;
                 if llo >= 0 && rlo >= 0 {
-                    let max_b = (lhi.max(rhi) as u128).next_power_of_two();
-                    let cap = if max_b > 0 && max_b < (i128::MAX as u128) {
-                        ((max_b << 1) - 1) as i128
+                    let max_v = lhi.max(rhi) as u128;
+                    let p2_cap = if max_v == 0 {
+                        0i128
                     } else {
-                        lhi.saturating_add(rhi)
+                        let p2 = (max_v + 1).next_power_of_two();
+                        if p2 > 0 && p2 <= (i128::MAX as u128) {
+                            (p2 - 1) as i128
+                        } else {
+                            lhi.saturating_add(rhi)
+                        }
                     };
-                    Some((0, cap.min(lhi.saturating_add(rhi))))
+                    Some((0, p2_cap.min(lhi.saturating_add(rhi))))
                 } else {
                     None
                 }
@@ -516,6 +540,73 @@ impl<'a> SmtContext<'a> {
         }
     }
 
+    pub fn possible_nonzero_bits(&self, expr: &SymExpr) -> Option<u64> {
+        let (lo, hi) = self.infer_bounds(expr)?;
+        if lo < 0 {
+            return None;
+        }
+        let range_mask = if hi == 0 {
+            0u64
+        } else if hi < (1i128 << 62) {
+            (((hi as u64) + 1).next_power_of_two()) - 1
+        } else {
+            !0u64
+        };
+        let tz = self.known_pow2_align(expr).trailing_zeros().min(63);
+        let align_mask = (!0u64).checked_shl(tz).map_or(0, |v| v);
+        let base_mask = range_mask & align_mask;
+        let structural = match expr.strip_narrow() {
+            SymExpr::Const(v) if *v >= 0 => *v as u64,
+            SymExpr::Var(n) => {
+                if let Some(se) = self.scalar_exprs.get(n) {
+                    self.possible_nonzero_bits(se).map_or(base_mask, |m| m)
+                } else {
+                    base_mask
+                }
+            }
+            SymExpr::Add(a, b) => {
+                match (self.possible_nonzero_bits(a), self.possible_nonzero_bits(b)) {
+                    (Some(ma), Some(mb)) if (ma & mb) == 0 => ma | mb,
+                    _ => base_mask,
+                }
+            }
+            SymExpr::BitAnd(a, b) => {
+                match (self.possible_nonzero_bits(a), self.possible_nonzero_bits(b)) {
+                    (Some(ma), Some(mb)) => ma & mb,
+                    (Some(m), None) | (None, Some(m)) => m & base_mask,
+                    (None, None) => base_mask,
+                }
+            }
+            SymExpr::BitOr(a, b) | SymExpr::BitXor(a, b) => {
+                match (self.possible_nonzero_bits(a), self.possible_nonzero_bits(b)) {
+                    (Some(ma), Some(mb)) => ma | mb,
+                    _ => base_mask,
+                }
+            }
+            SymExpr::Mul(a, b) => match (a.strip_narrow(), b.strip_narrow()) {
+                (inner, SymExpr::Const(sc)) | (SymExpr::Const(sc), inner)
+                    if *sc > 0 && (*sc as u64).is_power_of_two() =>
+                {
+                    let sh = sc.unsigned_abs().trailing_zeros().min(63);
+                    match self.possible_nonzero_bits(inner) {
+                        Some(mi) => mi.checked_shl(sh).map_or(0, |v| v),
+                        None => base_mask,
+                    }
+                }
+                _ => base_mask,
+            },
+            SymExpr::FloorDiv(n, d) if *d > 0 && (*d as u64).is_power_of_two() => {
+                let sh = d.unsigned_abs().trailing_zeros().min(63);
+                match self.possible_nonzero_bits(n) {
+                    Some(mn) => mn >> sh,
+                    None => base_mask,
+                }
+            }
+            _ => base_mask,
+        };
+        Some(structural & base_mask)
+    }
+
     fn decompose_bits(&mut self, term: &str, lo_bit: u32, hi_bit: u32) -> Vec<String> {
         let key = (term.to_string(), lo_bit, hi_bit);
         if let Some(existing) = self.bits_cache.get(&key) {
@@ -579,6 +670,17 @@ impl<'a> SmtContext<'a> {
                 _ => return Ok(None),
             };
             return Ok(Some(res));
+        }
+
+        if let (Some(ml), Some(mr)) = (self.possible_nonzero_bits(l), self.possible_nonzero_bits(r)) {
+            if (ml & mr) == 0 {
+                let res = match kind {
+                    BitOpKind::And => "0".to_string(),
+                    BitOpKind::Or | BitOpKind::Xor => format!("(+ {} {})", ls, rs),
+                    _ => return Ok(None),
+                };
+                return Ok(Some(res));
+            }
         }
 
         let align_l = self.known_pow2_align(l);
@@ -958,13 +1060,46 @@ impl<'a> SmtContext<'a> {
                 self.mccormick_product(l, r, &ls, &rs)
             }
             SymExpr::FloorDiv(n, d) => {
+                if *d > 0 {
+                    if let Some((lo, hi)) = self.infer_bounds(n) {
+                        if lo >= 0 && hi < i128::from(*d) {
+                            return Ok("0".to_string());
+                        }
+                        if lo == hi {
+                            return Ok(smt_i128(lo.div_euclid(i128::from(*d))));
+                        }
+                    }
+                }
                 let ns = self.lower_sym(n)?;
-                let (q, _) = self.decompose_euclid(&ns, &format!("{:?}", n), *d)?;
+                let (q, _) = self.decompose_euclid(&ns, &ns, *d)?;
                 Ok(q)
             }
             SymExpr::Mod(n, d) => {
+                if *d > 0 {
+                    if (*d as u64).is_power_of_two() && self.known_pow2_align(n) >= *d {
+                        return Ok("0".to_string());
+                    }
+                    if let SymExpr::Var(vn) = n.strip_narrow() {
+                        if self
+                            .contract
+                            .dims
+                            .get(vn)
+                            .is_some_and(|db| db.divisible_by > 1 && db.divisible_by % *d == 0)
+                        {
+                            return Ok("0".to_string());
+                        }
+                    }
+                    if let Some((lo, hi)) = self.infer_bounds(n) {
+                        if lo >= 0 && hi < i128::from(*d) {
+                            return self.lower_sym(n);
+                        }
+                        if lo == hi {
+                            return Ok(smt_i128(lo.rem_euclid(i128::from(*d))));
+                        }
+                    }
+                }
                 let ns = self.lower_sym(n)?;
-                let (_, r) = self.decompose_euclid(&ns, &format!("{:?}", n), *d)?;
+                let (_, r) = self.decompose_euclid(&ns, &ns, *d)?;
                 Ok(r)
             }
             SymExpr::SymDiv(n, d) => {
@@ -977,7 +1112,7 @@ impl<'a> SmtContext<'a> {
             }
             SymExpr::CeilDiv(n, d) => {
                 let ns = self.lower_sym(n)?;
-                let (q, r) = self.decompose_euclid(&ns, &format!("{:?}", n), *d)?;
+                let (q, r) = self.decompose_euclid(&ns, &ns, *d)?;
                 Ok(format!("(ite (= {} 0) {} (+ {} 1))", r, q, q))
             }
             SymExpr::AlignUp(e, a) => {
@@ -985,7 +1120,7 @@ impl<'a> SmtContext<'a> {
                     return self.lower_sym(e);
                 }
                 let es = self.lower_sym(e)?;
-                let (q, r) = self.decompose_euclid(&es, &format!("{:?}", e), *a)?;
+                let (q, r) = self.decompose_euclid(&es, &es, *a)?;
                 Ok(format!(
                     "(ite (= {} 0) (* {} {}) (* {} (+ {} 1)))",
                     r,
@@ -1001,19 +1136,36 @@ impl<'a> SmtContext<'a> {
                 if let Some(cached) = self.uninterp_cache.get(&u_key) {
                     return Ok(cached.clone());
                 }
-                let tb = self.contract.tensors.get(tensor).ok_or_else(|| {
-                    format!("Unknown indirect index tensor '{}'", tensor)
-                })?;
-                let dom = tb.index_domain.as_ref().ok_or_else(|| {
-                    format!("Missing index_domain contract on indirect tensor '{}'", tensor)
-                })?;
                 let sym_v = self.fresh_var(&format!("load_{}", tensor));
-                let min_e = parse_contract_expr(&dom.min_expr)?;
-                let max_e = parse_contract_expr(&dom.max_exclusive_dim)?;
-                let min_s = self.lower_sym(&min_e)?;
-                let max_s = self.lower_sym(&max_e)?;
-                self.assertions.push(format!("(>= {} {})", sym_v, min_s));
-                self.assertions.push(format!("(< {} {})", sym_v, max_s));
+                if let Some(dom) = self
+                    .contract
+                    .tensors
+                    .get(tensor)
+                    .and_then(|tb| tb.index_domain.as_ref())
+                {
+                    let min_e = parse_contract_expr(&dom.min_expr)?;
+                    let max_e = parse_contract_expr(&dom.max_exclusive_dim)?;
+                    if let (Some((lo, _)), Some((_, hi))) =
+                        (self.infer_bounds(&min_e), self.infer_bounds(&max_e))
+                    {
+                        self.set_var_bounds_i128(&sym_v, lo, hi.saturating_sub(1));
+                    }
+                    let min_s = self.lower_sym(&min_e)?;
+                    let max_s = self.lower_sym(&max_e)?;
+                    self.assertions.push(format!("(>= {} {})", sym_v, min_s));
+                    self.assertions.push(format!("(< {} {})", sym_v, max_s));
+                } else {
+                    let lo = i128::from(i32::MIN);
+                    let hi = i128::from(i32::MAX);
+                    self.set_var_bounds_i128(&sym_v, lo, hi);
+                    self.assertions
+                        .push(format!("(>= {} {})", sym_v, smt_i128(lo)));
+                    self.assertions
+                        .push(format!("(<= {} {})", sym_v, smt_i128(hi)));
+                    if !self.unconstrained_load_tensors.contains(tensor) {
+                        self.unconstrained_load_tensors.push(tensor.clone());
+                    }
+                }
                 self.uninterp_cache.insert(u_key, sym_v.clone());
                 Ok(sym_v)
             }
@@ -1229,8 +1381,7 @@ impl<'a> SmtContext<'a> {
                         return Ok(ls);
                     }
                     if l_nonneg && (1..=30).contains(&sh) {
-                        let (q, _) =
-                            self.decompose_euclid(&ls, &format!("{:?}", l), 1i64 << sh)?;
+                        let (q, _) = self.decompose_euclid(&ls, &ls, 1i64 << sh)?;
                         return Ok(q);
                     }
                 }
@@ -1443,11 +1594,23 @@ impl<'a> SmtContext<'a> {
             }
         }
 
+        let (lia_timeout_ms, nia_timeout_ms): (u32, u64) =
+            if z3.has_refutation || z3.timeout_strikes >= 2 {
+                (150, 80)
+            } else if z3.timeout_strikes == 1 {
+                (300, 150)
+            } else {
+                (950, 500)
+            };
+
         let lia_body = self.build_assertions_smt2(extra_assertions, false);
         let saved_transcript_len = z3.transcript.len();
         if z3.record_transcript {
-            z3.transcript
-                .push(Self::format_certificate_chunk(Some("QF_LIA"), 6000, &lia_body));
+            z3.transcript.push(Self::format_certificate_chunk(
+                Some("QF_LIA"),
+                lia_timeout_ms,
+                &lia_body,
+            ));
         }
 
         let lia_solver = match Solver::new_for_logic(&z3.ctx, "QF_LIA") {
@@ -1455,7 +1618,7 @@ impl<'a> SmtContext<'a> {
             None => Solver::new(&z3.ctx),
         };
         let mut lia_params = Params::new(&z3.ctx);
-        lia_params.set_u32("timeout", 6000);
+        lia_params.set_u32("timeout", lia_timeout_ms);
         lia_solver.set_params(&lia_params);
         lia_solver.from_string(lia_body);
 
@@ -1464,6 +1627,7 @@ impl<'a> SmtContext<'a> {
             match lia_solver.check() {
                 SatResult::Unsat => return Ok(SatOutcome::Unsat),
                 SatResult::Unknown => {
+                    z3.timeout_strikes += 1;
                     let reason = match lia_solver.get_reason_unknown() {
                         Some(r) => r,
                         None => "unknown".to_string(),
@@ -1509,6 +1673,7 @@ impl<'a> SmtContext<'a> {
                 }
             }
             if unevaluatable {
+                z3.timeout_strikes += 1;
                 return Ok(SatOutcome::Unknown(
                     "Bitwise abstraction model exceeded evaluable integer domain".to_string(),
                 ));
@@ -1524,6 +1689,7 @@ impl<'a> SmtContext<'a> {
         let lia_model = match lia_model_opt {
             Some(m) => m,
             None => {
+                z3.timeout_strikes += 1;
                 return Ok(SatOutcome::Unknown(
                     "Bitwise abstraction inconclusive after CEGAR refinement".to_string(),
                 ));
@@ -1563,92 +1729,172 @@ impl<'a> SmtContext<'a> {
             z3.transcript.truncate(saved_transcript_len);
             let nia_body = self.build_assertions_smt2(extra_assertions, true);
             if z3.record_transcript {
-                z3.transcript
-                    .push(Self::format_certificate_chunk(None, 3000, &nia_body));
+                z3.transcript.push(Self::format_certificate_chunk(
+                    None,
+                    nia_timeout_ms as u32,
+                    &nia_body,
+                ));
             }
-            let nia_solver = Solver::new(&z3.ctx);
-            let mut nia_params = Params::new(&z3.ctx);
-            nia_params.set_u32("timeout", 3000);
-            nia_solver.set_params(&nia_params);
-            nia_solver.from_string(nia_body);
 
-            let mut nia_model_opt: Option<z3::Model<'_>> = None;
-            for _cegar_step in 0..=16 {
-                match nia_solver.check() {
-                    SatResult::Unsat => return Ok(SatOutcome::Unsat),
-                    SatResult::Unknown => {
-                        let reason = match nia_solver.get_reason_unknown() {
-                            Some(r) => r,
-                            None => "unknown".to_string(),
-                        };
-                        return Ok(SatOutcome::Unknown(format!(
-                            "Z3 QF_NIA returned unknown ({})",
-                            reason
-                        )));
+            let mut candidate_dim_pins: Vec<Vec<(String, i64)>> = Vec::new();
+            if !self.contract.dim_order.is_empty() {
+                let mut lia_dim_pin = Vec::new();
+                for d in &self.contract.dim_order {
+                    if let Some(&dv) = raw_vals.get(d) {
+                        lia_dim_pin.push((d.clone(), dv));
                     }
-                    SatResult::Sat => {}
                 }
-                let cand_model = nia_solver
-                    .get_model()
-                    .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
-                let mut refinements = Vec::new();
-                let mut unevaluatable = false;
-                for bo in &self.bitwise_obligations {
-                    match (
-                        eval_model_i128(&cand_model, &z3.ctx, &bo.out_var),
-                        eval_model_i128(&cand_model, &z3.ctx, &bo.lhs_var),
-                        eval_model_i128(&cand_model, &z3.ctx, &bo.rhs_var),
-                    ) {
-                        (Some(ov), Some(lv), Some(rv)) => match eval_exact_bitop(bo.kind, lv, rv) {
-                            Some(exact_v) => {
-                                if ov != exact_v {
-                                    refinements.push(format!(
-                                        "(assert (=> (and (= {} {}) (= {} {})) (= {} {})))\n",
-                                        bo.lhs_var,
-                                        smt_i128(lv),
-                                        bo.rhs_var,
-                                        smt_i128(rv),
-                                        bo.out_var,
-                                        smt_i128(exact_v)
-                                    ));
-                                }
-                            }
-                            None => {
-                                unevaluatable = true;
-                                break;
-                            }
-                        },
-                        _ => {
-                            unevaluatable = true;
-                            break;
+                if lia_dim_pin.len() == self.contract.dim_order.len() {
+                    candidate_dim_pins.push(lia_dim_pin);
+                }
+                let mut max_dim_pin = Vec::new();
+                for d in &self.contract.dim_order {
+                    if let Some(db) = self.contract.dims.get(d) {
+                        let div = db.divisible_by.max(1);
+                        let aligned_max = if div <= 1 {
+                            db.max_val
+                        } else {
+                            let q = db.max_val.div_euclid(div);
+                            (q * div).max(db.min_val)
+                        };
+                        if aligned_max >= db.min_val && aligned_max <= db.max_val {
+                            max_dim_pin.push((d.clone(), aligned_max));
                         }
                     }
                 }
-                if unevaluatable {
-                    return Ok(SatOutcome::Unknown(
-                        "QF_NIA bitwise abstraction model exceeded evaluable integer domain"
-                            .to_string(),
-                    ));
-                }
-                if refinements.is_empty() {
-                    nia_model_opt = Some(cand_model);
-                    break;
-                }
-                for r_smt in &refinements {
-                    nia_solver.from_string(r_smt.clone());
+                if max_dim_pin.len() == self.contract.dim_order.len()
+                    && !candidate_dim_pins.contains(&max_dim_pin)
+                {
+                    candidate_dim_pins.push(max_dim_pin);
                 }
             }
-            let nia_model = match nia_model_opt {
-                Some(m) => m,
-                None => {
-                    return Ok(SatOutcome::Unknown(
-                        "QF_NIA bitwise abstraction inconclusive after CEGAR refinement"
-                            .to_string(),
-                    ));
+
+            let extract_vals_on_ctx = |model: &z3::Model<'_>, c_ctx: &Context| -> BTreeMap<String, i64> {
+                let mut out = BTreeMap::new();
+                for v_name in &eval_vars {
+                    let ast = Int::new_const(c_ctx, v_name.as_str());
+                    if let Some(iv) = model.eval(&ast, true).and_then(|e| e.as_i64()) {
+                        out.insert(v_name.clone(), iv);
+                    }
                 }
+                out
             };
-            extract_vals(&nia_model)
+
+            let run_bounded_nia = |extra_pins: &[(String, i64)], timeout_ms: u64| -> Result<Option<SatOutcome>, String> {
+                let mut nia_cfg = Config::new();
+                nia_cfg.set_model_generation(true);
+                nia_cfg.set_timeout_msec(timeout_ms);
+                let nia_ctx = Context::new(&nia_cfg);
+                let nia_solver = Solver::new(&nia_ctx);
+                let mut full_smt = nia_body.clone();
+                for (dn, dv) in extra_pins {
+                    full_smt.push_str(&format!("(assert (= {} {}))\n", dn, smt_int(*dv)));
+                }
+                nia_solver.from_string(full_smt);
+                for _cegar_step in 0..=16 {
+                    match nia_solver.check() {
+                        SatResult::Unsat => return Ok(Some(SatOutcome::Unsat)),
+                        SatResult::Unknown => {
+                            let reason = match nia_solver.get_reason_unknown() {
+                                Some(r) => r,
+                                None => "unknown".to_string(),
+                            };
+                            return Ok(Some(SatOutcome::Unknown(format!(
+                                "Z3 QF_NIA returned unknown ({})",
+                                reason
+                            ))));
+                        }
+                        SatResult::Sat => {}
+                    }
+                    let cand_model = nia_solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
+                    let mut refinements = Vec::new();
+                    let mut unevaluatable = false;
+                    for bo in &self.bitwise_obligations {
+                        match (
+                            eval_model_i128(&cand_model, &nia_ctx, &bo.out_var),
+                            eval_model_i128(&cand_model, &nia_ctx, &bo.lhs_var),
+                            eval_model_i128(&cand_model, &nia_ctx, &bo.rhs_var),
+                        ) {
+                            (Some(ov), Some(lv), Some(rv)) => {
+                                match eval_exact_bitop(bo.kind, lv, rv) {
+                                    Some(exact_v) => {
+                                        if ov != exact_v {
+                                            refinements.push(format!(
+                                                "(assert (=> (and (= {} {}) (= {} {})) (= {} {})))\n",
+                                                bo.lhs_var,
+                                                smt_i128(lv),
+                                                bo.rhs_var,
+                                                smt_i128(rv),
+                                                bo.out_var,
+                                                smt_i128(exact_v)
+                                            ));
+                                        }
+                                    }
+                                    None => {
+                                        unevaluatable = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                unevaluatable = true;
+                                break;
+                            }
+                        }
+                    }
+                    if unevaluatable {
+                        return Ok(None);
+                    }
+                    if refinements.is_empty() {
+                        return Ok(Some(SatOutcome::Sat(extract_vals_on_ctx(
+                            &cand_model,
+                            &nia_ctx,
+                        ))));
+                    }
+                    for r_smt in &refinements {
+                        nia_solver.from_string(r_smt.clone());
+                    }
+                }
+                Ok(None)
+            };
+
+            let mut pinned_sat: Option<BTreeMap<String, i64>> = None;
+            if !z3.has_refutation && z3.timeout_strikes < 2 {
+                for pin_set in &candidate_dim_pins {
+                    if let Some(SatOutcome::Sat(vals)) = run_bounded_nia(pin_set, 60)? {
+                        pinned_sat = Some(vals);
+                        break;
+                    }
+                }
+            }
+            match pinned_sat {
+                Some(vals) => vals,
+                None => match run_bounded_nia(&[], nia_timeout_ms)? {
+                    Some(SatOutcome::Unsat) => return Ok(SatOutcome::Unsat),
+                    Some(SatOutcome::Unknown(msg)) => {
+                        z3.timeout_strikes += 1;
+                        return Ok(SatOutcome::Unknown(msg));
+                    }
+                    Some(SatOutcome::Sat(vals)) => vals,
+                    None => {
+                        z3.timeout_strikes += 1;
+                        return Ok(SatOutcome::Unknown(
+                            "QF_NIA bitwise abstraction inconclusive after CEGAR refinement"
+                                .to_string(),
+                        ));
+                    }
+                },
+            }
         };
+
+        if let Some(t_unconstrained) = self.unconstrained_load_tensors.first() {
+            return Ok(SatOutcome::Unknown(format!(
+                "Missing index_domain contract on indirect tensor '{}'",
+                t_unconstrained
+            )));
+        }
 
         let mut witness = BTreeMap::new();
         for d in &self.contract.dim_order {

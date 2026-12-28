@@ -42,10 +42,98 @@ fn extract_bit_runs_u64(mut mask: u64) -> Vec<(u32, u32)> {
     runs
 }
 
+fn is_provably_nonneg_sym(e: &SymExpr) -> bool {
+    match e {
+        SymExpr::Const(v) => *v >= 0,
+        SymExpr::Var(n) => {
+            n == "tid"
+                || n == "block_idx"
+                || n == "sub_block_idx"
+                || n == "step"
+                || n.starts_with("ctaid_")
+                || n.starts_with("step_")
+        }
+        SymExpr::Mod(_, m) => *m > 0,
+        SymExpr::FloorDiv(n, d) | SymExpr::CeilDiv(n, d) | SymExpr::AlignUp(n, d) => {
+            *d > 0 && is_provably_nonneg_sym(n)
+        }
+        SymExpr::Add(a, b)
+        | SymExpr::Mul(a, b)
+        | SymExpr::BitAnd(a, b)
+        | SymExpr::BitOr(a, b)
+        | SymExpr::BitXor(a, b)
+        | SymExpr::BitShl(a, b)
+        | SymExpr::BitShr(a, b) => is_provably_nonneg_sym(a) && is_provably_nonneg_sym(b),
+        SymExpr::NarrowCast { signed: false, .. } => true,
+        SymExpr::NarrowCast { expr: inner, .. } => is_provably_nonneg_sym(inner),
+        SymExpr::Ite {
+            then_val, else_val, ..
+        } => is_provably_nonneg_sym(then_val) && is_provably_nonneg_sym(else_val),
+        _ => false,
+    }
+}
+
+fn possible_nonzero_bits_u64(e: &SymExpr) -> Option<u64> {
+    if !is_provably_nonneg_sym(e) {
+        return None;
+    }
+    match e.strip_narrow() {
+        SymExpr::Const(v) if *v >= 0 => Some(*v as u64),
+        SymExpr::Mod(_, m) if *m > 0 => {
+            let cap = (*m as u64).next_power_of_two();
+            Some(cap - 1)
+        }
+        SymExpr::FloorDiv(n, d) if is_power_of_two_pos(*d) => {
+            let mn = possible_nonzero_bits_u64(n)?;
+            Some(mn >> d.unsigned_abs().trailing_zeros())
+        }
+        SymExpr::Mul(a, b) => match (a.strip_narrow(), b.strip_narrow()) {
+            (inner, SymExpr::Const(sc)) | (SymExpr::Const(sc), inner) if *sc > 0 => {
+                let tz = sc.unsigned_abs().trailing_zeros().min(63);
+                if is_power_of_two_pos(*sc) {
+                    let mi = possible_nonzero_bits_u64(inner).map_or(!0u64, |v| v);
+                    Some(mi.checked_shl(tz).map_or(0, |v| v))
+                } else {
+                    Some((!0u64).checked_shl(tz).map_or(0, |v| v))
+                }
+            }
+            _ => Some(!0u64),
+        },
+        SymExpr::Add(a, b) => {
+            let ma = possible_nonzero_bits_u64(a)?;
+            let mb = possible_nonzero_bits_u64(b)?;
+            if (ma & mb) == 0 {
+                Some(ma | mb)
+            } else {
+                let tz = ma.trailing_zeros().min(mb.trailing_zeros()).min(63);
+                let sum_hi = ma.saturating_add(mb);
+                let cap = if sum_hi < (1u64 << 62) {
+                    ((sum_hi + 1).next_power_of_two()) - 1
+                } else {
+                    !0u64
+                };
+                Some(cap & ((!0u64).checked_shl(tz).map_or(0, |v| v)))
+            }
+        }
+        SymExpr::BitAnd(a, b) => match (possible_nonzero_bits_u64(a), possible_nonzero_bits_u64(b))
+        {
+            (Some(ma), Some(mb)) => Some(ma & mb),
+            (Some(m), None) | (None, Some(m)) => Some(m),
+            (None, None) => Some(!0u64),
+        },
+        SymExpr::BitOr(a, b) | SymExpr::BitXor(a, b) => {
+            let ma = possible_nonzero_bits_u64(a)?;
+            let mb = possible_nonzero_bits_u64(b)?;
+            Some(ma | mb)
+        }
+        _ => Some(!0u64),
+    }
+}
+
 fn bit_support_mask(e: &SymExpr) -> Option<u32> {
     match e.strip_narrow() {
-        SymExpr::Const(v) if *v >= 0 && *v < 4096 => Some(*v as u32),
-        SymExpr::Mod(_, m) if is_power_of_two_pos(*m) && *m <= 4096 => Some((*m - 1) as u32),
+        SymExpr::Const(v) if *v >= 0 && *v < 65536 => Some(*v as u32),
+        SymExpr::Mod(_, m) if is_power_of_two_pos(*m) && *m <= 65536 => Some((*m - 1) as u32),
         SymExpr::Mul(a, b) => {
             if let (SymExpr::FloorDiv(inner_m, lo), SymExpr::Const(sc)) =
                 (a.strip_narrow(), b.strip_narrow())
@@ -54,7 +142,7 @@ fn bit_support_mask(e: &SymExpr) -> Option<u32> {
                     if *lo == *sc
                         && is_power_of_two_pos(*sc)
                         && is_power_of_two_pos(*hi)
-                        && *hi <= 4096
+                        && *hi <= 65536
                         && *hi > *lo
                     {
                         return Some((*hi - *lo) as u32);
@@ -63,11 +151,11 @@ fn bit_support_mask(e: &SymExpr) -> Option<u32> {
             }
             match (a.strip_narrow(), b.strip_narrow()) {
                 (inner, SymExpr::Const(sc)) | (SymExpr::Const(sc), inner)
-                    if is_power_of_two_pos(*sc) && *sc < 4096 =>
+                    if is_power_of_two_pos(*sc) && *sc < 65536 =>
                 {
                     bit_support_mask(inner).and_then(|m| {
                         let scaled = (m as u64).saturating_mul(*sc as u64);
-                        if scaled < 4096 {
+                        if scaled < 65536 {
                             Some(scaled as u32)
                         } else {
                             None
@@ -86,54 +174,83 @@ fn bit_support_mask(e: &SymExpr) -> Option<u32> {
                 None
             }
         }
+        SymExpr::BitOr(a, b) | SymExpr::BitXor(a, b) => {
+            let ma = bit_support_mask(a)?;
+            let mb = bit_support_mask(b)?;
+            Some(ma | mb)
+        }
+        SymExpr::BitAnd(a, b) => match (bit_support_mask(a), bit_support_mask(b)) {
+            (Some(ma), Some(mb)) => Some(ma & mb),
+            (Some(m), None) | (None, Some(m)) => Some(m),
+            (None, None) => None,
+        },
         _ => None,
     }
 }
 
-fn lower_bounded_xor(base: SymExpr, mask_side: &SymExpr, sup: u32) -> SymExpr {
-    let mut acc = base;
-    for k in 0..12u32 {
-        if ((sup >> k) & 1) == 0 {
-            continue;
-        }
-        let bit_v = 1i64 << k;
-        let rhs_on = match mask_side.strip_narrow() {
-            SymExpr::Const(c) => BoolExpr::Lit(((c >> k) & 1) == 1),
-            other => BoolExpr::Cmp {
-                op: CmpOp::Eq,
-                lhs: Box::new(SymExpr::Mod(
-                    Box::new(SymExpr::FloorDiv(Box::new(other.clone()), bit_v)),
-                    2,
-                )),
-                rhs: Box::new(SymExpr::Const(1)),
-            },
-        };
-        if rhs_on == BoolExpr::Lit(false) {
-            continue;
-        }
-        let lhs_on = BoolExpr::Cmp {
-            op: CmpOp::Eq,
-            lhs: Box::new(SymExpr::Mod(
-                Box::new(SymExpr::FloorDiv(Box::new(acc.clone()), bit_v)),
-                2,
-            )),
-            rhs: Box::new(SymExpr::Const(1)),
-        };
-        let flipped = SymExpr::Ite {
-            cond: Box::new(lhs_on),
-            then_val: Box::new(SymExpr::sub(acc.clone(), SymExpr::Const(bit_v))),
-            else_val: Box::new(SymExpr::add(acc.clone(), SymExpr::Const(bit_v))),
-        };
-        acc = match rhs_on {
-            BoolExpr::Lit(true) => flipped,
-            cond => SymExpr::Ite {
-                cond: Box::new(cond),
-                then_val: Box::new(flipped),
-                else_val: Box::new(acc),
-            },
-        };
+fn decompose_pos_bitmask(expr_part: &SymExpr, mask: i64) -> Option<SymExpr> {
+    if mask <= 0 {
+        return None;
     }
-    acc
+    if ((mask + 1) & mask) == 0 {
+        return Some(SymExpr::Mod(Box::new(expr_part.clone()), mask + 1));
+    }
+    let stripped = expr_part.strip_narrow();
+    if let SymExpr::Mul(inner_e, scale_box) = stripped {
+        if let SymExpr::Const(scale) = **scale_box {
+            if is_power_of_two_pos(scale) && mask % scale == 0 {
+                let shifted_mask = mask / scale;
+                if shifted_mask > 0 && ((shifted_mask + 1) & shifted_mask) == 0 {
+                    let mod_v = shifted_mask + 1;
+                    return Some(SymExpr::mul(
+                        SymExpr::Mod(Box::new((**inner_e).clone()), mod_v),
+                        SymExpr::Const(scale),
+                    ));
+                }
+            }
+        }
+    }
+    let runs = extract_bit_runs_u64(mask as u64);
+    if runs.is_empty() || runs.len() > 8 {
+        return None;
+    }
+    let mut acc = SymExpr::Const(0);
+    for (lo_b, hi_b) in runs {
+        let hi_mod = 1i64 << hi_b;
+        let scale = 1i64 << lo_b;
+        let term = match stripped {
+            SymExpr::Mul(inner_e, scale_box)
+                if matches!(**scale_box, SymExpr::Const(sc) if is_power_of_two_pos(sc) && sc <= scale) =>
+            {
+                let sc = match **scale_box {
+                    SymExpr::Const(v) => v,
+                    _ => 1,
+                };
+                let inner_hi = hi_mod / sc;
+                let inner_lo = scale / sc;
+                let m_part = SymExpr::Mod(Box::new((**inner_e).clone()), inner_hi);
+                let d_part = if inner_lo <= 1 {
+                    m_part
+                } else {
+                    SymExpr::FloorDiv(Box::new(m_part), inner_lo)
+                };
+                SymExpr::mul(d_part, SymExpr::Const(scale))
+            }
+            _ => {
+                let inner_mod = SymExpr::Mod(Box::new(expr_part.clone()), hi_mod);
+                if scale == 1 {
+                    inner_mod
+                } else {
+                    SymExpr::mul(
+                        SymExpr::FloorDiv(Box::new(inner_mod), scale),
+                        SymExpr::Const(scale),
+                    )
+                }
+            }
+        };
+        acc = SymExpr::add(acc, term);
+    }
+    Some(acc)
 }
 
 fn map_sym_or_zero(m: &BTreeMap<String, SymExpr>, k: &str) -> SymExpr {
@@ -488,74 +605,25 @@ fn normalize_sym(
                         );
                     }
                 }
-                if mask > 0 && ((mask + 1) & mask) == 0 {
-                    return SymExpr::Mod(Box::new(expr_part), mask + 1);
-                }
                 if mask > 0 {
-                    let stripped = expr_part.strip_narrow();
-                    if let SymExpr::Mul(inner_e, scale_box) = stripped {
-                        if let SymExpr::Const(scale) = **scale_box {
-                            if is_power_of_two_pos(scale) && mask % scale == 0 {
-                                let shifted_mask = mask / scale;
-                                if shifted_mask > 0 && ((shifted_mask + 1) & shifted_mask) == 0 {
-                                    let mod_v = shifted_mask + 1;
-                                    return SymExpr::mul(
-                                        SymExpr::Mod(Box::new((**inner_e).clone()), mod_v),
-                                        SymExpr::Const(scale),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    let runs = extract_bit_runs_u64(mask as u64);
-                    if !runs.is_empty() && runs.len() <= 8 {
-                        let mut acc = SymExpr::Const(0);
-                        for (lo_b, hi_b) in runs {
-                            let hi_mod = 1i64 << hi_b;
-                            let scale = 1i64 << lo_b;
-                            let term = match stripped {
-                                SymExpr::Mul(inner_e, scale_box)
-                                    if matches!(**scale_box, SymExpr::Const(sc) if is_power_of_two_pos(sc) && sc <= scale) =>
-                                {
-                                    let sc = match **scale_box {
-                                        SymExpr::Const(v) => v,
-                                        _ => 1,
-                                    };
-                                    let inner_hi = hi_mod / sc;
-                                    let inner_lo = scale / sc;
-                                    let m_part =
-                                        SymExpr::Mod(Box::new((**inner_e).clone()), inner_hi);
-                                    let d_part = if inner_lo <= 1 {
-                                        m_part
-                                    } else {
-                                        SymExpr::FloorDiv(Box::new(m_part), inner_lo)
-                                    };
-                                    SymExpr::mul(d_part, SymExpr::Const(scale))
-                                }
-                                _ => {
-                                    let inner_mod =
-                                        SymExpr::Mod(Box::new(expr_part.clone()), hi_mod);
-                                    if scale == 1 {
-                                        inner_mod
-                                    } else {
-                                        SymExpr::mul(
-                                            SymExpr::FloorDiv(Box::new(inner_mod), scale),
-                                            SymExpr::Const(scale),
-                                        )
-                                    }
-                                }
-                            };
-                            acc = SymExpr::add(acc, term);
-                        }
-                        return acc;
+                    if let Some(decomposed) = decompose_pos_bitmask(&expr_part, mask) {
+                        return decomposed;
                     }
                 }
-                if mask < 0 && is_power_of_two_pos(-mask) {
-                    let align = -mask;
-                    return SymExpr::mul(
-                        SymExpr::FloorDiv(Box::new(expr_part), align),
-                        SymExpr::Const(align),
-                    );
+                if mask < 0 {
+                    if is_power_of_two_pos(-mask) {
+                        let align = -mask;
+                        return SymExpr::mul(
+                            SymExpr::FloorDiv(Box::new(expr_part), align),
+                            SymExpr::Const(align),
+                        );
+                    }
+                    let inv = !mask;
+                    if inv > 0 {
+                        if let Some(cleared_bits) = decompose_pos_bitmask(&expr_part, inv) {
+                            return SymExpr::sub(expr_part, cleared_bits);
+                        }
+                    }
                 }
             }
             SymExpr::BitAnd(Box::new(nl), Box::new(nr))
@@ -571,6 +639,13 @@ fn normalize_sym(
                 (_, SymExpr::Const(0)) => nl,
                 (SymExpr::Const(0), _) => nr,
                 (sl, sr) => {
+                    if let (Some(ml), Some(mr)) =
+                        (possible_nonzero_bits_u64(sl), possible_nonzero_bits_u64(sr))
+                    {
+                        if (ml & mr) == 0 {
+                            return SymExpr::add(nl, nr);
+                        }
+                    }
                     if let (Some(ml), Some(mr)) = (bit_support_mask(sl), bit_support_mask(sr)) {
                         if (ml & mr) == 0 {
                             return SymExpr::add(nl, nr);
@@ -628,14 +703,9 @@ fn normalize_sym(
                             )
                         }
                         _ => {
-                            if let Some(sup) = bit_support_mask(sr) {
-                                if sup.count_ones() <= 6 {
-                                    return lower_bounded_xor(nl, sr, sup);
-                                }
-                            }
-                            if let Some(sup) = bit_support_mask(sl) {
-                                if sup.count_ones() <= 6 {
-                                    return lower_bounded_xor(nr, sl, sup);
+                            if let (Some(ml), Some(mr)) = (bit_support_mask(sl), bit_support_mask(sr)) {
+                                if (ml & mr) == 0 {
+                                    return SymExpr::add(nl, nr);
                                 }
                             }
                             SymExpr::BitXor(Box::new(nl), Box::new(nr))
@@ -643,14 +713,30 @@ fn normalize_sym(
                     }
                 }
                 _ => {
-                    if let Some(sup) = bit_support_mask(sr) {
-                        if sup.count_ones() <= 6 {
-                            return lower_bounded_xor(nl, sr, sup);
+                    if let (Some(ml), Some(mr)) =
+                        (possible_nonzero_bits_u64(sl), possible_nonzero_bits_u64(sr))
+                    {
+                        if (ml & mr) == 0 {
+                            return SymExpr::add(nl, nr);
                         }
                     }
-                    if let Some(sup) = bit_support_mask(sl) {
-                        if sup.count_ones() <= 6 {
-                            return lower_bounded_xor(nr, sl, sup);
+                    if let (Some(ml), Some(mr)) = (bit_support_mask(sl), bit_support_mask(sr)) {
+                        if (ml & mr) == 0 {
+                            return SymExpr::add(nl, nr);
+                        }
+                    }
+                    if let (SymExpr::Mul(_, sc_box), Some(mr)) = (sl, bit_support_mask(sr)) {
+                        if let SymExpr::Const(sc) = sc_box.strip_narrow() {
+                            if is_power_of_two_pos(*sc) && (mr as i64) < *sc {
+                                return SymExpr::add(nl, nr);
+                            }
+                        }
+                    }
+                    if let (Some(ml), SymExpr::Mul(_, sc_box)) = (bit_support_mask(sl), sr) {
+                        if let SymExpr::Const(sc) = sc_box.strip_narrow() {
+                            if is_power_of_two_pos(*sc) && (ml as i64) < *sc {
+                                return SymExpr::add(nl, nr);
+                            }
                         }
                     }
                     SymExpr::BitXor(Box::new(nl), Box::new(nr))

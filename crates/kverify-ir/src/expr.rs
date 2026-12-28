@@ -230,6 +230,122 @@ impl SymExpr {
     }
 }
 
+fn collect_affine_const_parts(expr: &SymExpr, sign: i64, terms: &mut Vec<SymExpr>, c_acc: &mut i64) {
+    match expr.strip_narrow() {
+        SymExpr::Const(v) => {
+            *c_acc = c_acc.saturating_add(sign.saturating_mul(*v));
+        }
+        SymExpr::Add(l, r) => {
+            collect_affine_const_parts(l, sign, terms, c_acc);
+            collect_affine_const_parts(r, sign, terms, c_acc);
+        }
+        SymExpr::Sub(l, r) => {
+            collect_affine_const_parts(l, sign, terms, c_acc);
+            collect_affine_const_parts(r, -sign, terms, c_acc);
+        }
+        other => {
+            if sign >= 0 {
+                terms.push(other.clone());
+            } else {
+                terms.push(SymExpr::mul(SymExpr::Const(-1), other.clone()));
+            }
+        }
+    }
+}
+
+pub fn split_affine_base_and_const(expr: &SymExpr) -> (SymExpr, i64) {
+    let mut terms = Vec::new();
+    let mut c_acc = 0i64;
+    collect_affine_const_parts(expr, 1, &mut terms, &mut c_acc);
+    if terms.is_empty() {
+        return (SymExpr::Const(0), c_acc);
+    }
+    let mut iter = terms.into_iter();
+    let first = match iter.next() {
+        Some(f) => f,
+        None => return (SymExpr::Const(0), c_acc),
+    };
+    let base = iter.fold(first, SymExpr::add);
+    (base, c_acc)
+}
+
+fn collect_linear_monomials(
+    expr: &SymExpr,
+    coeff: i128,
+    monos: &mut std::collections::BTreeMap<String, (SymExpr, i128)>,
+    c_acc: &mut i128,
+) -> Option<()> {
+    match expr.strip_narrow() {
+        SymExpr::Const(v) => {
+            *c_acc = c_acc.checked_add(coeff.checked_mul(i128::from(*v))?)?;
+            Some(())
+        }
+        SymExpr::Add(l, r) => {
+            collect_linear_monomials(l, coeff, monos, c_acc)?;
+            collect_linear_monomials(r, coeff, monos, c_acc)
+        }
+        SymExpr::Sub(l, r) => {
+            collect_linear_monomials(l, coeff, monos, c_acc)?;
+            collect_linear_monomials(r, coeff.checked_neg()?, monos, c_acc)
+        }
+        SymExpr::Mul(l, r) => match (l.strip_narrow(), r.strip_narrow()) {
+            (SymExpr::Const(k), sub) | (sub, SymExpr::Const(k)) => {
+                collect_linear_monomials(sub, coeff.checked_mul(i128::from(*k))?, monos, c_acc)
+            }
+            _ => {
+                let stripped = expr.strip_narrow().clone();
+                let key = format!("{:?}", stripped);
+                let entry = monos.entry(key).or_insert((stripped, 0));
+                entry.1 = entry.1.checked_add(coeff)?;
+                Some(())
+            }
+        },
+        other => {
+            let stripped = other.clone();
+            let key = format!("{:?}", stripped);
+            let entry = monos.entry(key).or_insert((stripped, 0));
+            entry.1 = entry.1.checked_add(coeff)?;
+            Some(())
+        }
+    }
+}
+
+pub fn cancel_affine_difference(a: &SymExpr, b: &SymExpr) -> SymExpr {
+    let mut monos = std::collections::BTreeMap::new();
+    let mut c_acc = 0i128;
+    if collect_linear_monomials(a, 1, &mut monos, &mut c_acc).is_none()
+        || collect_linear_monomials(b, -1, &mut monos, &mut c_acc).is_none()
+    {
+        return SymExpr::sub(a.clone(), b.clone());
+    }
+    let Ok(c_i64) = i64::try_from(c_acc) else {
+        return SymExpr::sub(a.clone(), b.clone());
+    };
+    let mut acc: Option<SymExpr> = None;
+    for (_, (term_e, coeff)) in monos {
+        if coeff == 0 {
+            continue;
+        }
+        let Ok(k_i64) = i64::try_from(coeff) else {
+            return SymExpr::sub(a.clone(), b.clone());
+        };
+        let piece = if k_i64 == 1 {
+            term_e
+        } else {
+            SymExpr::mul(SymExpr::Const(k_i64), term_e)
+        };
+        acc = Some(match acc {
+            None => piece,
+            Some(prev) => SymExpr::add(prev, piece),
+        });
+    }
+    match acc {
+        None => SymExpr::Const(c_i64),
+        Some(e) if c_i64 == 0 => e,
+        Some(e) => SymExpr::add(e, SymExpr::Const(c_i64)),
+    }
+}
+
 impl BoolExpr {
     pub fn and(a: BoolExpr, b: BoolExpr) -> BoolExpr {
         match (&a, &b) {
@@ -729,9 +845,13 @@ fn tokenize_contract_expr(input: &str) -> Result<Vec<ExprTok>, String> {
                 pos += 1;
             }
             let s = std::str::from_utf8(&bytes[start..pos]).map_err(|_| "Bad UTF-8".to_string())?;
-            let v = s
-                .parse::<i64>()
-                .map_err(|_| format!("Invalid integer '{}' in contract expr", s))?;
+            let v = match s.parse::<i64>() {
+                Ok(iv) => iv,
+                Err(_) => s
+                    .parse::<u64>()
+                    .map(|uv| uv as i64)
+                    .map_err(|_| format!("Invalid integer '{}' in contract expr", s))?,
+            };
             toks.push(ExprTok::Int(v));
             continue;
         }

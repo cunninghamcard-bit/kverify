@@ -1,15 +1,175 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiIntType, KernelContract};
 use kverify_core::report::Finding;
 use kverify_ir::cfg::{LifecycleKind, MemKind};
 use kverify_ir::expr::{
-    collect_bool_vars, parse_contract_expr, subst_bool, subst_sym, BoolExpr, SymExpr,
+    cancel_affine_difference, collect_bool_vars, parse_contract_expr, split_affine_base_and_const,
+    subst_bool, subst_sym, BoolExpr, SymExpr, ValueExpr,
 };
-use kverify_middle::model::AnalyzedKernel;
+use kverify_middle::model::{AnalyzedKernel, LoweredMemOp};
 
 use crate::smt::{smt_i128, smt_int, SatOutcome, SmtContext, Z3Process};
+
+struct CoalescedMemFamily<'a> {
+    rep: &'a LoweredMemOp,
+    base_lo: SymExpr,
+    start_offset: i64,
+    stride: i64,
+    count: i64,
+    span_bytes: i64,
+    is_parametric_span: bool,
+}
+
+impl<'a> CoalescedMemFamily<'a> {
+    fn instantiate(&self, ctx: &mut SmtContext<'_>, tag: &str) -> (SymExpr, SymExpr) {
+        if self.is_parametric_span {
+            return (self.rep.physical_lo.clone(), self.rep.physical_hi.clone());
+        }
+        if self.count <= 1 {
+            let lo = SymExpr::add(self.base_lo.clone(), SymExpr::Const(self.start_offset));
+            let hi = SymExpr::add(lo.clone(), SymExpr::Const(self.span_bytes));
+            return (lo, hi);
+        }
+        let uk = ctx.fresh_var(&format!("uk_{}", tag));
+        ctx.set_var_bounds(&uk, 0, self.count - 1);
+        ctx.assertions.push(format!("(>= {} 0)", uk));
+        ctx.assertions
+            .push(format!("(< {} {})", uk, smt_int(self.count)));
+        let lo = SymExpr::add(
+            SymExpr::add(self.base_lo.clone(), SymExpr::Const(self.start_offset)),
+            SymExpr::mul(SymExpr::Const(self.stride), SymExpr::Var(uk)),
+        );
+        let hi = SymExpr::add(lo.clone(), SymExpr::Const(self.span_bytes));
+        (lo, hi)
+    }
+}
+
+fn coalesce_mem_ops_for_bounds(mem_ops: &[LoweredMemOp]) -> Vec<CoalescedMemFamily<'_>> {
+    let mut out = Vec::new();
+    let mut buckets: BTreeMap<
+        (
+            String,
+            String,
+            String,
+            String,
+            Vec<usize>,
+            String,
+            i64,
+            bool,
+            String,
+            i64,
+        ),
+        (SymExpr, Vec<(i64, &LoweredMemOp)>),
+    > = BTreeMap::new();
+
+    for mop in mem_ops {
+        let span_e = cancel_affine_difference(&mop.physical_hi, &mop.physical_lo);
+        let SymExpr::Const(span_b) = span_e else {
+            out.push(CoalescedMemFamily {
+                rep: mop,
+                base_lo: mop.physical_lo.clone(),
+                start_offset: 0,
+                stride: 0,
+                count: 1,
+                span_bytes: 0,
+                is_parametric_span: true,
+            });
+            continue;
+        };
+        if span_b <= 0 {
+            out.push(CoalescedMemFamily {
+                rep: mop,
+                base_lo: mop.physical_lo.clone(),
+                start_offset: 0,
+                stride: 0,
+                count: 1,
+                span_bytes: 0,
+                is_parametric_span: true,
+            });
+            continue;
+        }
+        let is_idem_const = matches!(&mop.value_expr, Some(ValueExpr::Const(_)))
+            && mop.physical_lo == mop.logical_lo
+            && mop.physical_hi == mop.logical_hi;
+        let (base_lo, c_off) = split_affine_base_and_const(&mop.physical_lo);
+        let key = (
+            mop.unit.clone(),
+            mop.space.clone(),
+            mop.buffer.clone(),
+            mop.kind.as_str().to_string(),
+            mop.active_loops.clone(),
+            format!("{:?}", mop.guard),
+            mop.alignment_req,
+            is_idem_const,
+            format!("{:?}", base_lo),
+            span_b,
+        );
+        let entry = buckets.entry(key).or_insert_with(|| (base_lo, Vec::new()));
+        entry.1.push((c_off, mop));
+    }
+
+    for ((_, _, _, _, _, _, _, _, _, span_b), (base_lo, mut items)) in buckets {
+        items.sort_by_key(|(off, m)| (*off, m.op_id));
+        let mut unique: Vec<(i64, &LoweredMemOp)> = Vec::with_capacity(items.len());
+        for (off, m) in items {
+            if unique.last().is_some_and(|(po, _)| *po == off) {
+                continue;
+            }
+            unique.push((off, m));
+        }
+        let mut idx = 0usize;
+        while idx < unique.len() {
+            let (start_off, rep) = unique[idx];
+            if idx + 1 >= unique.len() {
+                out.push(CoalescedMemFamily {
+                    rep,
+                    base_lo: base_lo.clone(),
+                    start_offset: start_off,
+                    stride: 0,
+                    count: 1,
+                    span_bytes: span_b,
+                    is_parametric_span: false,
+                });
+                break;
+            }
+            let stride = unique[idx + 1].0.saturating_sub(start_off);
+            if stride <= 0 {
+                out.push(CoalescedMemFamily {
+                    rep,
+                    base_lo: base_lo.clone(),
+                    start_offset: start_off,
+                    stride: 0,
+                    count: 1,
+                    span_bytes: span_b,
+                    is_parametric_span: false,
+                });
+                idx += 1;
+                continue;
+            }
+            let mut end = idx + 2;
+            while end < unique.len()
+                && unique[end].0.saturating_sub(unique[end - 1].0) == stride
+            {
+                end += 1;
+            }
+            let count = (end - idx) as i64;
+            out.push(CoalescedMemFamily {
+                rep,
+                base_lo: base_lo.clone(),
+                start_offset: start_off,
+                stride,
+                count,
+                span_bytes: span_b,
+                is_parametric_span: false,
+            });
+            idx = end;
+        }
+    }
+    out.sort_by_key(|f| f.rep.op_id);
+    out
+}
 
 fn extract_dim_only_conjuncts(
     bexpr: &BoolExpr,
@@ -372,25 +532,105 @@ pub fn verify_memory_safety(
         }
     }
 
+    struct CoalescedCast<'a> {
+        rep: &'a kverify_middle::model::LoweredCastObligation,
+        base_expr: SymExpr,
+        min_offset: i64,
+        max_offset: i64,
+    }
+    let mut cast_groups: BTreeMap<
+        (u32, bool, Vec<usize>, String, String),
+        CoalescedCast<'_>,
+    > = BTreeMap::new();
     for cob in &kernel.cast_obligations {
+        if cob.bits == 0 {
+            let key = (
+                0,
+                cob.signed,
+                cob.active_loops.clone(),
+                format!("{:?}", cob.guard),
+                format!("{:?}", cob.expr),
+            );
+            cast_groups.entry(key).or_insert(CoalescedCast {
+                rep: cob,
+                base_expr: cob.expr.clone(),
+                min_offset: 0,
+                max_offset: 0,
+            });
+        } else {
+            let (base_e, c_off) = split_affine_base_and_const(&cob.expr);
+            let key = (
+                cob.bits,
+                cob.signed,
+                cob.active_loops.clone(),
+                format!("{:?}", cob.guard),
+                format!("{:?}", base_e),
+            );
+            match cast_groups.get_mut(&key) {
+                Some(g) => {
+                    if c_off < g.min_offset {
+                        g.min_offset = c_off;
+                    }
+                    if c_off > g.max_offset {
+                        g.max_offset = c_off;
+                        g.rep = cob;
+                    }
+                }
+                None => {
+                    cast_groups.insert(
+                        key,
+                        CoalescedCast {
+                            rep: cob,
+                            base_expr: base_e,
+                            min_offset: c_off,
+                            max_offset: c_off,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut cast_inconclusive_strikes = 0usize;
+    for (_, cg) in cast_groups {
+        if !findings.is_empty() {
+            z3.has_refutation = true;
+        }
+        let strike_cap = if findings.is_empty() { 2 } else { 1 };
+        if cast_inconclusive_strikes >= strike_cap {
+            break;
+        }
+        let cob = cg.rep;
         let run_res: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &cob.active_loops)?;
-            let val_s = ctx.lower_sym(&cob.expr)?;
-            let guard_s = ctx.lower_bool(&cob.guard)?;
-            let wvars = active_witness_slice(&cob.active_loops, has_nd_grid);
             if cob.bits == 0 {
+                if let Some((lo, hi)) = ctx.infer_bounds(&cob.expr) {
+                    if lo > 0 || hi < 0 {
+                        return Ok(());
+                    }
+                }
+                let val_s = ctx.lower_sym(&cob.expr)?;
+                let guard_s = ctx.lower_bool(&cob.guard)?;
+                let wvars = active_witness_slice(&cob.active_loops, has_nd_grid);
                 let viol = format!("(= {} 0)", val_s);
                 match ctx.check_sat(z3, &[guard_s, viol], &wvars)? {
                     SatOutcome::Unsat => {}
                     SatOutcome::Unknown(r) => {
-                        unknowns.push(format!("Inconclusive divisor obligation at {}: {}", cob.site, r));
+                        cast_inconclusive_strikes += 1;
+                        unknowns.push(format!(
+                            "Inconclusive divisor obligation at {}: {}",
+                            cob.site, r
+                        ));
                     }
                     SatOutcome::Sat(witness) => {
                         findings.push(Finding {
                             category: "memory".to_string(),
                             rule_id: "INTEGER_DIVIDE_BY_ZERO".to_string(),
-                            message: format!("Integer division/remainder at {} admits zero divisor", cob.site),
+                            message: format!(
+                                "Integer division/remainder at {} admits zero divisor",
+                                cob.site
+                            ),
                             witness,
                         });
                     }
@@ -403,16 +643,34 @@ pub fn verify_memory_safety(
             };
             let min_v = abi_ty.min_i128();
             let max_v = abi_ty.max_i128();
+            let lo_expr = SymExpr::add(cg.base_expr.clone(), SymExpr::Const(cg.min_offset));
+            let hi_expr = SymExpr::add(cg.base_expr.clone(), SymExpr::Const(cg.max_offset));
+            if let (Some((lo_b, _)), Some((_, hi_b))) =
+                (ctx.infer_bounds(&lo_expr), ctx.infer_bounds(&hi_expr))
+            {
+                if lo_b >= min_v && hi_b <= max_v {
+                    return Ok(());
+                }
+            }
+            let lo_val_s = ctx.lower_sym(&lo_expr)?;
+            let hi_val_s = if cg.min_offset == cg.max_offset {
+                lo_val_s.clone()
+            } else {
+                ctx.lower_sym(&hi_expr)?
+            };
+            let guard_s = ctx.lower_bool(&cob.guard)?;
+            let wvars = active_witness_slice(&cob.active_loops, has_nd_grid);
             let viol = format!(
                 "(or (< {} {}) (> {} {}))",
-                val_s,
+                lo_val_s,
                 smt_i128(min_v),
-                val_s,
+                hi_val_s,
                 smt_i128(max_v)
             );
             match ctx.check_sat(z3, &[guard_s, viol], &wvars)? {
                 SatOutcome::Unsat => {}
                 SatOutcome::Unknown(r) => {
+                    cast_inconclusive_strikes += 1;
                     unknowns.push(format!("Inconclusive cast obligation at {}: {}", cob.site, r));
                 }
                 SatOutcome::Sat(witness) => {
@@ -438,22 +696,36 @@ pub fn verify_memory_safety(
         }
     }
 
-    let mut seen_sram_viol: std::collections::BTreeSet<(String, String)> =
-        std::collections::BTreeSet::new();
-    let mut seen_gm_oob: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut seen_gm_align: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut seen_gm_race: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_sram_viol: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_gm_oob: BTreeSet<String> = BTreeSet::new();
+    let mut seen_gm_align: BTreeSet<String> = BTreeSet::new();
+    let mut seen_gm_race: BTreeSet<String> = BTreeSet::new();
+    let mut inconclusive_strikes: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
 
-    for mop in &kernel.mem_ops {
+    let coalesced_mops = coalesce_mem_ops_for_bounds(&kernel.mem_ops);
+    for fam in &coalesced_mops {
+        if !findings.is_empty() {
+            z3.has_refutation = true;
+        }
+        let mop = fam.rep;
+        let strike_cap = if findings.is_empty() { 2 } else { 1 };
         if let Some(pool) = arch.sram_pools.get(&mop.space) {
-            if seen_sram_viol.contains(&(mop.space.clone(), mop.buffer.clone())) {
+            let sram_strike_key = ("sram", format!("{}:{}", mop.space, mop.buffer));
+            if seen_sram_viol.contains(&(mop.space.clone(), mop.buffer.clone()))
+                || inconclusive_strikes
+                    .get(&sram_strike_key)
+                    .copied()
+                    .map_or(0, |c| c)
+                    >= strike_cap
+            {
                 continue;
             }
             let run_sram: Result<(), String> = (|| {
                 let mut ctx = SmtContext::new(contract)?;
                 ctx.bind_exec_domain(arch, kernel, &mop.active_loops)?;
-                let lo_s = ctx.lower_sym(&mop.physical_lo)?;
-                let hi_s = ctx.lower_sym(&mop.physical_hi)?;
+                let (fam_lo, fam_hi) = fam.instantiate(&mut ctx, "sram");
+                let lo_s = ctx.lower_sym(&fam_lo)?;
+                let hi_s = ctx.lower_sym(&fam_hi)?;
                 let g_s = ctx.lower_bool(&mop.guard)?;
                 let req_align = mop.alignment_req.max(1);
                 let (_, align_rem) =
@@ -472,6 +744,7 @@ pub fn verify_memory_safety(
                 match ctx.check_sat(z3, &[g_s, viol], &wvars)? {
                     SatOutcome::Unsat => {}
                     SatOutcome::Unknown(r) => {
+                        *inconclusive_strikes.entry(sram_strike_key).or_insert(0) += 1;
                         unknowns.push(format!(
                             "Inconclusive SRAM bounds check on {}:{}: {}",
                             mop.space, mop.buffer, r
@@ -542,25 +815,37 @@ pub fn verify_memory_safety(
                     }
                 }
 
+                let strike_cap = if findings.is_empty() { 2 } else { 1 };
+                let oob_strike_key = ("gm_oob", mop.buffer.clone());
                 let run_gm: Result<(), String> = (|| {
-                    if seen_gm_oob.contains(&mop.buffer) {
+                    if seen_gm_oob.contains(&mop.buffer)
+                        || inconclusive_strikes
+                            .get(&oob_strike_key)
+                            .copied()
+                            .map_or(0, |c| c)
+                            >= strike_cap
+                    {
                         return Ok(());
                     }
                     let mut ctx = SmtContext::new(contract)?;
                     ctx.bind_exec_domain(arch, kernel, &mop.active_loops)?;
+                    let (fam_lo, fam_hi) = fam.instantiate(&mut ctx, "gm");
                     let alloc_e = SymExpr::mul(
                         parse_contract_expr(&t_spec.total_elements_expr)?,
                         SymExpr::Const(t_spec.elem_bytes),
                     );
                     let alloc_s = ctx.lower_sym(&alloc_e)?;
                     let gs = ctx.lower_bool(&mop.guard)?;
-                    let plo_s = ctx.lower_sym(&mop.physical_lo)?;
-                    let phi_s = ctx.lower_sym(&mop.physical_hi)?;
+                    let plo_s = ctx.lower_sym(&fam_lo)?;
+                    let phi_s = ctx.lower_sym(&fam_hi)?;
                     let viol = format!("(or (< {} 0) (> {} {}))", plo_s, phi_s, alloc_s);
                     let wvars = active_witness_slice(&mop.active_loops, has_nd_grid);
                     match ctx.check_sat(z3, &[gs, viol], &wvars)? {
                         SatOutcome::Unsat => {}
                         SatOutcome::Unknown(r) => {
+                            *inconclusive_strikes
+                                .entry(("gm_oob", mop.buffer.clone()))
+                                .or_insert(0) += 1;
                             unknowns.push(format!(
                                 "Inconclusive GM bounds check on {}: {}",
                                 mop.buffer, r
@@ -588,14 +873,22 @@ pub fn verify_memory_safety(
                     unknowns.push(e);
                 }
 
+                let strike_cap = if findings.is_empty() { 2 } else { 1 };
+                let align_strike_key = ("gm_align", mop.buffer.clone());
                 if mop.alignment_req > t_spec.elem_bytes.max(1)
                     && !seen_gm_align.contains(&mop.buffer)
+                    && inconclusive_strikes
+                        .get(&align_strike_key)
+                        .copied()
+                        .map_or(0, |c| c)
+                        < strike_cap
                 {
                     let run_align: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
                         ctx.bind_exec_domain(arch, kernel, &mop.active_loops)?;
+                        let (fam_lo, _) = fam.instantiate(&mut ctx, "gma");
                         let gs = ctx.lower_bool(&mop.guard)?;
-                        let plo_s = ctx.lower_sym(&mop.physical_lo)?;
+                        let plo_s = ctx.lower_sym(&fam_lo)?;
                         let (_, rem_s) = ctx.decompose_euclid(
                             &plo_s,
                             &format!("gm_align_{}", mop.op_id),
@@ -606,6 +899,7 @@ pub fn verify_memory_safety(
                         match ctx.check_sat(z3, &[gs, viol], &wvars)? {
                             SatOutcome::Unsat => {}
                             SatOutcome::Unknown(r) => {
+                                *inconclusive_strikes.entry(align_strike_key).or_insert(0) += 1;
                                 unknowns.push(format!(
                                     "Inconclusive GM vector alignment check on {}: {}",
                                     mop.buffer, r
@@ -635,15 +929,23 @@ pub fn verify_memory_safety(
 
                 let is_idempotent_const_init = matches!(
                     &mop.value_expr,
-                    Some(kverify_ir::expr::ValueExpr::Const(_))
+                    Some(ValueExpr::Const(_))
                 ) && mop.physical_lo == mop.logical_lo
                     && mop.physical_hi == mop.logical_hi;
+                let strike_cap = if findings.is_empty() { 2 } else { 1 };
+                let race_strike_key = ("gm_race", mop.buffer.clone());
                 if mop.kind == MemKind::Write
                     && !is_idempotent_const_init
                     && !seen_gm_race.contains(&mop.buffer)
+                    && inconclusive_strikes
+                        .get(&race_strike_key)
+                        .copied()
+                        .map_or(0, |c| c)
+                        < strike_cap
                 {
                     let run_race: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
+                        let (fam_lo, fam_hi) = fam.instantiate(&mut ctx, "gmr");
                         let mut race_wvars: Vec<String> = Vec::new();
                         if has_nd_grid {
                             let axes = [
@@ -733,10 +1035,10 @@ pub fn verify_memory_safety(
 
                         let mut g1 = subst_block_instance_bool(&mop.guard, 1, has_nd_grid);
                         let mut g2 = subst_block_instance_bool(&mop.guard, 2, has_nd_grid);
-                        let mut lo1 = subst_block_instance_sym(&mop.physical_lo, 1, has_nd_grid);
-                        let mut hi1 = subst_block_instance_sym(&mop.physical_hi, 1, has_nd_grid);
-                        let mut lo2 = subst_block_instance_sym(&mop.physical_lo, 2, has_nd_grid);
-                        let mut hi2 = subst_block_instance_sym(&mop.physical_hi, 2, has_nd_grid);
+                        let mut lo1 = subst_block_instance_sym(&fam_lo, 1, has_nd_grid);
+                        let mut hi1 = subst_block_instance_sym(&fam_hi, 1, has_nd_grid);
+                        let mut lo2 = subst_block_instance_sym(&fam_lo, 2, has_nd_grid);
+                        let mut hi2 = subst_block_instance_sym(&fam_hi, 2, has_nd_grid);
 
                         for &lp_idx in &mop.active_loops {
                             if let Some(lp) = kernel.loops.get(lp_idx) {
@@ -787,6 +1089,7 @@ pub fn verify_memory_safety(
                         match ctx.check_sat(z3, &[g1_s, g2_s, ov1, ov2], &w_refs)? {
                             SatOutcome::Unsat => {}
                             SatOutcome::Unknown(r) => {
+                                *inconclusive_strikes.entry(race_strike_key).or_insert(0) += 1;
                                 unknowns.push(format!(
                                     "Inconclusive inter-block write race check on {}: {}",
                                     mop.buffer, r
@@ -846,6 +1149,9 @@ pub fn verify_memory_safety(
     }
 
     for t_name in &contract.tensor_order {
+        if !findings.is_empty() {
+            z3.has_refutation = true;
+        }
         if let Some(t_spec) = contract.tensors.get(t_name) {
             if t_spec.must_read == Some(true) {
                 let run_dead_in: Result<(), String> = (|| {
