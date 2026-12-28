@@ -6,7 +6,7 @@ use kverify_core::report::Finding;
 use kverify_ir::cfg::{LifecycleKind, MemKind, SyncKind};
 use kverify_ir::expr::{
     cancel_affine_difference, parse_contract_expr, split_affine_base_and_const, subst_bool,
-    subst_sym, SymExpr,
+    subst_sym, BoolExpr, CmpOp, SymExpr,
 };
 use kverify_middle::model::{
     AnalyzedKernel, LoweredLifecycleOp, LoweredMemOp, LoweredSyncOp, PhaseTag,
@@ -14,7 +14,7 @@ use kverify_middle::model::{
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::DiGraphMap;
 
-use crate::smt::{smt_int, SatOutcome, SmtContext, Z3Process};
+use crate::smt::{BatchObligation, BatchOutcome, SatOutcome, SmtContext, Z3Process};
 
 struct SyncMemFamily<'a> {
     rep: &'a LoweredMemOp,
@@ -28,7 +28,11 @@ struct SyncMemFamily<'a> {
 }
 
 impl<'a> SyncMemFamily<'a> {
-    fn instantiate(&self, ctx: &mut SmtContext<'_>, tag: &str) -> (SymExpr, SymExpr, Option<String>) {
+    fn instantiate(
+        &self,
+        ctx: &mut SmtContext<'_>,
+        tag: &str,
+    ) -> (SymExpr, SymExpr, Option<String>) {
         if self.is_parametric_span {
             return (
                 self.rep.physical_lo.clone(),
@@ -41,11 +45,7 @@ impl<'a> SyncMemFamily<'a> {
             let hi = SymExpr::add(lo.clone(), SymExpr::Const(self.span_bytes));
             return (lo, hi, None);
         }
-        let uk = ctx.fresh_var(&format!("suk_{}", tag));
-        ctx.set_var_bounds(&uk, 0, self.count - 1);
-        ctx.assertions.push(format!("(>= {} 0)", uk));
-        ctx.assertions
-            .push(format!("(< {} {})", uk, smt_int(self.count)));
+        let uk = ctx.fresh_bounded_var(&format!("suk_{}", tag), 0, self.count - 1);
         let lo = SymExpr::add(
             SymExpr::add(self.base_lo.clone(), SymExpr::Const(self.start_offset)),
             SymExpr::mul(SymExpr::Const(self.stride), SymExpr::Var(uk.clone())),
@@ -84,13 +84,13 @@ fn coalesce_mem_ops_by_epoch<'a>(
             String,
             String,
             Vec<usize>,
-            String,
+            BoolExpr,
             bool,
             bool,
-            String,
+            SymExpr,
             i64,
         ),
-        (SymExpr, Vec<(i64, &'a LoweredMemOp)>),
+        Vec<(i64, &'a LoweredMemOp)>,
     > = BTreeMap::new();
 
     for mop in mem_ops {
@@ -130,17 +130,16 @@ fn coalesce_mem_ops_by_epoch<'a>(
             mop.buffer.clone(),
             mop.kind.as_str().to_string(),
             mop.active_loops.clone(),
-            format!("{:?}", mop.guard),
+            mop.guard.clone(),
             mop.proxy_fenced,
             mop.dcci_covered,
-            format!("{:?}", base_lo),
+            base_lo,
             span_b,
         );
-        let entry = buckets.entry(key).or_insert_with(|| (base_lo, Vec::new()));
-        entry.1.push((c_off, mop));
+        buckets.entry(key).or_default().push((c_off, mop));
     }
 
-    for ((_, _, _, _, _, _, _, _, _, _, span_b), (base_lo, mut items)) in buckets {
+    for ((_, _, _, _, _, _, _, _, _, base_lo, span_b), mut items) in buckets {
         items.sort_by_key(|(off, m)| (*off, m.op_id));
         let mut unique: Vec<(i64, &'a LoweredMemOp, bool)> = Vec::with_capacity(items.len());
         for (off, m) in items {
@@ -231,11 +230,10 @@ pub fn verify_synchronization(
 
     if kernel.uses_global_barrier {
         let res_gb: Result<(), String> = (|| {
-            let mut ctx = SmtContext::new(contract)?;
+            let ctx = SmtContext::new(contract)?;
             let bdim_e = parse_contract_expr(&contract.block_dim_expr)?;
-            let bdim_s = ctx.lower_sym(&bdim_e)?;
-            let viol = format!("(> {} {})", bdim_s, smt_int(arch.physical_cores));
-            match ctx.check_sat(z3, &[viol], &[])? {
+            let viol = BoolExpr::cmp(CmpOp::Gt, bdim_e, SymExpr::Const(arch.physical_cores));
+            match ctx.check_single(z3, &BoolExpr::Lit(true), &viol, &[])? {
                 SatOutcome::Unsat => {}
                 SatOutcome::Unknown(r) => {
                     unknowns.push(format!("Inconclusive global barrier residency check: {}", r));
@@ -344,42 +342,41 @@ pub fn verify_synchronization(
                         let mut ctx = SmtContext::new(contract)?;
                         let union_loops = merge_loop_indices(&d1.active_loops, &d2.active_loops);
                         ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                        let tid_a = ctx.declare_var("tid_a");
-                        let tid_b = ctx.declare_var("tid_b");
                         let max_tid = (contract.threads_per_block - 1).max(0);
-                        ctx.set_var_bounds("tid_a", 0, max_tid);
-                        ctx.set_var_bounds("tid_b", 0, max_tid);
-                        ctx.assertions.push(format!("(>= {} 0)", tid_a));
-                        ctx.assertions.push(format!(
-                            "(< {} {})",
-                            tid_a,
-                            smt_int(contract.threads_per_block)
-                        ));
-                        ctx.assertions.push(format!("(>= {} 0)", tid_b));
-                        ctx.assertions.push(format!(
-                            "(< {} {})",
-                            tid_b,
-                            smt_int(contract.threads_per_block)
-                        ));
-                        let g1 = ctx.lower_bool(&subst_bool(
+                        ctx.declare_bounded_var("tid_a", 0, max_tid);
+                        ctx.declare_bounded_var("tid_b", 0, max_tid);
+                        let g1 = subst_bool(
                             &d1.guard,
                             "tid",
                             &SymExpr::Var("tid_a".to_string()),
-                        ))?;
-                        let g2 = ctx.lower_bool(&subst_bool(
+                        );
+                        let g2 = subst_bool(
                             &d2.guard,
                             "tid",
                             &SymExpr::Var("tid_b".to_string()),
-                        ))?;
+                        );
                         let warp_w = arch.warp_threads.max(1);
-                        let (qa, _) = ctx.decompose_euclid(&tid_a, "dealloc_ta", warp_w)?;
-                        let (qb, _) = ctx.decompose_euclid(&tid_b, "dealloc_tb", warp_w)?;
                         let cond = if d1.block_id == d2.block_id {
-                            "true".to_string()
+                            BoolExpr::Lit(true)
                         } else {
-                            format!("(not (= {} {}))", qa, qb)
+                            BoolExpr::cmp(
+                                CmpOp::Ne,
+                                SymExpr::FloorDiv(
+                                    Box::new(SymExpr::Var("tid_a".to_string())),
+                                    warp_w,
+                                ),
+                                SymExpr::FloorDiv(
+                                    Box::new(SymExpr::Var("tid_b".to_string())),
+                                    warp_w,
+                                ),
+                            )
                         };
-                        match ctx.check_sat(z3, &[g1, g2, cond], &["tid_a", "tid_b"])? {
+                        match ctx.check_single(
+                            z3,
+                            &BoolExpr::and(g1, g2),
+                            &cond,
+                            &["tid_a", "tid_b"],
+                        )? {
                             SatOutcome::Sat(witness) => {
                                 findings.push(Finding {
                                     category: "sync".to_string(),
@@ -480,33 +477,36 @@ pub fn verify_synchronization(
                         let res_skip: Result<bool, String> = (|| {
                             let mut ctx = SmtContext::new(contract)?;
                             ctx.bind_exec_domain(arch, kernel, &ew.active_loops)?;
-                            let ew_g = ctx.lower_bool(&ew.guard)?;
-                            let mut skip_all = Vec::new();
+                            let mut skip_all = BoolExpr::Lit(true);
+                            let mut covered_count = 0usize;
                             for c in &after_commits {
-                                let mut zero_trips = Vec::new();
+                                let mut zero_disj = BoolExpr::Lit(false);
+                                let mut any_lp = false;
                                 for &lp_i in &c.active_loops {
                                     if !ew.active_loops.contains(&lp_i) {
                                         if let Some(lp) = kernel.loops.get(lp_i) {
-                                            let ts = ctx.lower_sym(&lp.trip_count)?;
-                                            zero_trips.push(format!("(<= {} 0)", ts));
+                                            any_lp = true;
+                                            zero_disj = BoolExpr::or(
+                                                zero_disj,
+                                                BoolExpr::cmp(
+                                                    CmpOp::Le,
+                                                    lp.trip_count.clone(),
+                                                    SymExpr::Const(0),
+                                                ),
+                                            );
                                         }
                                     }
                                 }
-                                if !zero_trips.is_empty() {
-                                    if zero_trips.len() == 1 {
-                                        skip_all.push(zero_trips.remove(0));
-                                    } else {
-                                        skip_all.push(format!("(or {})", zero_trips.join(" ")));
-                                    }
+                                if any_lp {
+                                    covered_count += 1;
+                                    skip_all = BoolExpr::and(skip_all, zero_disj);
                                 }
                             }
-                            if skip_all.len() != after_commits.len() {
+                            if covered_count != after_commits.len() {
                                 return Ok(false);
                             }
-                            let mut conds = vec![ew_g];
-                            conds.extend(skip_all);
                             if let SatOutcome::Sat(witness) =
-                                ctx.check_sat(z3, &conds, &["block_idx", "tid"])?
+                                ctx.check_single(z3, &ew.guard, &skip_all, &["block_idx", "tid"])?
                             {
                                 findings.push(Finding {
                                     category: "sync".to_string(),
@@ -544,50 +544,26 @@ pub fn verify_synchronization(
             let res_bi: Result<(), String> = (|| {
                 let mut ctx = SmtContext::new(contract)?;
                 ctx.bind_exec_domain(arch, kernel, &bi.active_loops)?;
-                let tid_a = ctx.declare_var("tid_a");
-                let tid_b = ctx.declare_var("tid_b");
                 let max_tid = (contract.threads_per_block - 1).max(0);
-                ctx.set_var_bounds("tid_a", 0, max_tid);
-                ctx.set_var_bounds("tid_b", 0, max_tid);
-                ctx.assertions.push(format!("(>= {} 0)", tid_a));
-                ctx.assertions.push(format!(
-                    "(< {} {})",
-                    tid_a,
-                    smt_int(contract.threads_per_block)
+                ctx.declare_bounded_var("tid_a", 0, max_tid);
+                ctx.declare_bounded_var("tid_b", 0, max_tid);
+                ctx.add_constraint(BoolExpr::cmp(
+                    CmpOp::Ne,
+                    SymExpr::Var("tid_a".to_string()),
+                    SymExpr::Var("tid_b".to_string()),
                 ));
-                ctx.assertions.push(format!("(>= {} 0)", tid_b));
-                ctx.assertions.push(format!(
-                    "(< {} {})",
-                    tid_b,
-                    smt_int(contract.threads_per_block)
-                ));
-                ctx.assertions.push(format!("(not (= {} {}))", tid_a, tid_b));
-                let ga = ctx.lower_bool(&subst_bool(
-                    &bi.guard,
-                    "tid",
-                    &SymExpr::Var("tid_a".to_string()),
-                ))?;
-                let gb = ctx.lower_bool(&subst_bool(
-                    &bi.guard,
-                    "tid",
-                    &SymExpr::Var("tid_b".to_string()),
-                ))?;
-                let mut conds = vec![ga, gb];
-                if let Some(ref si) = bi.slot_index {
-                    let sa = ctx.lower_sym(&subst_sym(
-                        si,
-                        "tid",
-                        &SymExpr::Var("tid_a".to_string()),
-                    ))?;
-                    let sb = ctx.lower_sym(&subst_sym(
-                        si,
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    ))?;
-                    conds.push(format!("(= {} {})", sa, sb));
-                }
+                let ga = subst_bool(&bi.guard, "tid", &SymExpr::Var("tid_a".to_string()));
+                let gb = subst_bool(&bi.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                let slot_eq = match &bi.slot_index {
+                    Some(si) => {
+                        let sa = subst_sym(si, "tid", &SymExpr::Var("tid_a".to_string()));
+                        let sb = subst_sym(si, "tid", &SymExpr::Var("tid_b".to_string()));
+                        BoolExpr::cmp(CmpOp::Eq, sa, sb)
+                    }
+                    None => BoolExpr::Lit(true),
+                };
                 if let SatOutcome::Sat(witness) =
-                    ctx.check_sat(z3, &conds, &["tid_a", "tid_b"])?
+                    ctx.check_single(z3, &BoolExpr::and(ga, gb), &slot_eq, &["tid_a", "tid_b"])?
                 {
                     seen_bar_init_targets.insert(bi.target.clone());
                     findings.push(Finding {
@@ -754,12 +730,12 @@ pub fn verify_synchronization(
         if sop.kind == SyncKind::Signal {
             signals_by_chan
                 .entry(sop.channel.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(sop);
         } else if sop.kind == SyncKind::Wait {
             waits_by_chan
                 .entry(sop.channel.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(sop);
         }
     }
@@ -893,48 +869,50 @@ pub fn verify_synchronization(
         for (s_op, w_op) in pairs {
             if arch.execution_model.requires_same_phase_guard_symmetry() && s_op.phase == w_op.phase
             {
-                let mut guard_diverged = false;
-                let res_g: Result<(), String> = (|| {
-                    let mut ctx = SmtContext::new(contract)?;
-                    let union_loops = merge_loop_indices(&s_op.active_loops, &w_op.active_loops);
-                    ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                    let sg = ctx.lower_bool(&s_op.guard)?;
-                    let wg = ctx.lower_bool(&w_op.guard)?;
-                    let diff = format!("(not (= {} {}))", sg, wg);
-                    match ctx.check_sat(
-                        z3,
-                        &[diff],
-                        &["block_idx", "sub_block_idx", "step", "step_1"],
-                    )? {
-                        SatOutcome::Unsat => {}
-                        SatOutcome::Unknown(r) => {
-                            unknowns.push(format!(
-                                "Inconclusive guard symmetry check on {}: {}",
-                                chan, r
-                            ));
-                            guard_diverged = true;
+                if z3.record_transcript || s_op.guard != w_op.guard {
+                    let mut guard_diverged = false;
+                    let res_g: Result<(), String> = (|| {
+                        let mut ctx = SmtContext::new(contract)?;
+                        let union_loops = merge_loop_indices(&s_op.active_loops, &w_op.active_loops);
+                        ctx.bind_exec_domain(arch, kernel, &union_loops)?;
+                        let diff =
+                            BoolExpr::Xor(Box::new(s_op.guard.clone()), Box::new(w_op.guard.clone()));
+                        match ctx.check_single(
+                            z3,
+                            &BoolExpr::Lit(true),
+                            &diff,
+                            &["block_idx", "sub_block_idx", "step", "step_1"],
+                        )? {
+                            SatOutcome::Unsat => {}
+                            SatOutcome::Unknown(r) => {
+                                unknowns.push(format!(
+                                    "Inconclusive guard symmetry check on {}: {}",
+                                    chan, r
+                                ));
+                                guard_diverged = true;
+                            }
+                            SatOutcome::Sat(witness) => {
+                                guard_diverged = true;
+                                findings.push(Finding {
+                                    category: "sync".to_string(),
+                                    rule_id: "ASYMMETRIC_SIGNAL_WAIT_GUARD".to_string(),
+                                    message: format!(
+                                        "Signal and wait guards diverge on channel '{}'",
+                                        chan
+                                    ),
+                                    witness,
+                                });
+                            }
                         }
-                        SatOutcome::Sat(witness) => {
-                            guard_diverged = true;
-                            findings.push(Finding {
-                                category: "sync".to_string(),
-                                rule_id: "ASYMMETRIC_SIGNAL_WAIT_GUARD".to_string(),
-                                message: format!(
-                                    "Signal and wait guards diverge on channel '{}'",
-                                    chan
-                                ),
-                                witness,
-                            });
-                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res_g {
+                        unknowns.push(e);
+                        continue;
                     }
-                    Ok(())
-                })();
-                if let Err(e) = res_g {
-                    unknowns.push(e);
-                    continue;
-                }
-                if guard_diverged {
-                    continue;
+                    if guard_diverged {
+                        continue;
+                    }
                 }
             }
 
@@ -971,7 +949,7 @@ pub fn verify_synchronization(
     for mop in &kernel.mem_ops {
         events_by_unit
             .entry(mop.unit.clone())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(mop.op_id);
     }
     for sop in &kernel.sync_ops {
@@ -979,23 +957,23 @@ pub fn verify_synchronization(
             SyncKind::Signal => {
                 events_by_unit
                     .entry(sop.src_unit.clone())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(sop.op_id);
             }
             SyncKind::Wait => {
                 events_by_unit
                     .entry(sop.dst_unit.clone())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(sop.op_id);
             }
             SyncKind::Barrier => {
                 events_by_unit
                     .entry(sop.src_unit.clone())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(sop.op_id);
                 events_by_unit
                     .entry(sop.dst_unit.clone())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(sop.op_id);
                 matched_unit_edges.push((sop.src_unit.clone(), sop.dst_unit.clone(), 0));
             }
@@ -1015,17 +993,14 @@ pub fn verify_synchronization(
         for idx in 0..ordered.len().saturating_sub(1) {
             ev_adj
                 .entry(ordered[idx])
-                .or_insert_with(BTreeSet::new)
+                .or_default()
                 .insert(ordered[idx + 1]);
         }
     }
     for &(s_eid, w_eid) in &matched_event_edges {
         all_ev_ids.insert(s_eid);
         all_ev_ids.insert(w_eid);
-        ev_adj
-            .entry(s_eid)
-            .or_insert_with(BTreeSet::new)
-            .insert(w_eid);
+        ev_adj.entry(s_eid).or_default().insert(w_eid);
     }
 
     let mut ev_graph = DiGraphMap::<usize, ()>::new();
@@ -1141,46 +1116,28 @@ pub fn verify_synchronization(
         if sop.kind == SyncKind::Barrier && sop.src_unit == sop.dst_unit {
             barrier_ids_by_unit
                 .entry(sop.src_unit.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(sop.op_id);
         }
     }
 
-    let mut seen_race_keys: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
-    let mut checked_sync_sigs: BTreeSet<String> = BTreeSet::new();
-    let footprints_provably_disjoint =
-        |ctx: &SmtContext<'_>, lo1: &SymExpr, hi1: &SymExpr, lo2: &SymExpr, hi2: &SymExpr| -> bool {
-            if let (Some((_, max_hi1)), Some((min_lo2, _))) =
-                (ctx.infer_bounds(hi1), ctx.infer_bounds(lo2))
-            {
-                if max_hi1 <= min_lo2 {
-                    return true;
-                }
-            }
-            if let (Some((_, max_hi2)), Some((min_lo1, _))) =
-                (ctx.infer_bounds(hi2), ctx.infer_bounds(lo1))
-            {
-                if max_hi2 <= min_lo1 {
-                    return true;
-                }
-            }
-            if let Some((diff_lo, _)) = ctx.infer_bounds(&cancel_affine_difference(lo2, hi1)) {
-                if diff_lo >= 0 {
-                    return true;
-                }
-            }
-            if let Some((diff_lo, _)) = ctx.infer_bounds(&cancel_affine_difference(lo1, hi2)) {
-                if diff_lo >= 0 {
-                    return true;
-                }
-            }
-            false
-        };
+    let has_loop_proxy_or_bar = kernel.sync_ops.iter().any(|s| {
+        (s.kind == SyncKind::ProxyFence
+            || (s.kind == SyncKind::Barrier && s.sem_class == "named_barrier"))
+            && !s.active_loops.is_empty()
+    });
 
     let mut sorted_sync_ids: Vec<usize> = kernel.sync_ops.iter().map(|s| s.op_id).collect();
     sorted_sync_ids.sort_unstable();
     sorted_sync_ids.dedup();
     let sync_fams = coalesce_mem_ops_by_epoch(&kernel.mem_ops, &sorted_sync_ids);
+
+    type RaceKey = (String, String, String, String, String);
+    let mut intra_groups: BTreeMap<(RaceKey, Vec<usize>), Vec<(usize, usize)>> = BTreeMap::new();
+    let mut vis_groups: BTreeMap<(RaceKey, Vec<usize>), Vec<(usize, usize)>> = BTreeMap::new();
+    let mut coh_groups: BTreeMap<(RaceKey, String, Vec<usize>), Vec<(usize, usize)>> =
+        BTreeMap::new();
+    let mut wrap_groups: BTreeMap<(RaceKey, Vec<usize>), Vec<(usize, usize)>> = BTreeMap::new();
 
     for i in 0..sync_fams.len() {
         for j in i..sync_fams.len() {
@@ -1196,6 +1153,7 @@ pub fn verify_synchronization(
             {
                 continue;
             }
+            let union_loops = merge_loop_indices(&e1.active_loops, &e2.active_loops);
 
             if contract.threads_per_block > 1
                 && arch.sram_pools.contains_key(&e1.space)
@@ -1213,154 +1171,18 @@ pub fn verify_synchronization(
                         (e1.op_id < s_eid && s_eid < w_eid && w_eid < e2.op_id)
                             || (e2.op_id < s_eid && s_eid < w_eid && w_eid < e1.op_id)
                     });
-                let intra_key = (
-                    "INTRA_CTA_SHARED_RACE".to_string(),
-                    e1.unit.clone(),
-                    e2.unit.clone(),
-                    e1.space.clone(),
-                    e1.buffer.clone(),
-                );
-                if !has_bar && !mbar_ordered && !seen_race_keys.contains(&intra_key) {
-                    let res_intra: Result<(), String> = (|| {
-                        let mut ctx = SmtContext::new(contract)?;
-                        let union_loops = merge_loop_indices(&e1.active_loops, &e2.active_loops);
-                        ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                        let tid_a = ctx.declare_var("tid_a");
-                        let tid_b = ctx.declare_var("tid_b");
-                        let max_tid = (contract.threads_per_block - 1).max(0);
-                        ctx.set_var_bounds("tid_a", 0, max_tid);
-                        ctx.set_var_bounds("tid_b", 0, max_tid);
-                        ctx.assertions.push(format!("(>= {} 0)", tid_a));
-                        ctx.assertions.push(format!(
-                            "(< {} {})",
-                            tid_a,
-                            smt_int(contract.threads_per_block)
-                        ));
-                        ctx.assertions.push(format!("(>= {} 0)", tid_b));
-                        ctx.assertions.push(format!(
-                            "(< {} {})",
-                            tid_b,
-                            smt_int(contract.threads_per_block)
-                        ));
-                        ctx.assertions.push(format!("(not (= {} {}))", tid_a, tid_b));
-
-                        let (raw_lo1, raw_hi1, uk_a) = f1.instantiate(&mut ctx, "ia");
-                        let (raw_lo2, raw_hi2, uk_b) = f2.instantiate(&mut ctx, "ib");
-
-                        let lot1_e = subst_sym(
-                            &raw_lo1,
-                            "tid",
-                            &SymExpr::Var("tid_a".to_string()),
-                        );
-                        let hit1_e = subst_sym(
-                            &raw_hi1,
-                            "tid",
-                            &SymExpr::Var("tid_a".to_string()),
-                        );
-                        let lot2_e = subst_sym(
-                            &raw_lo2,
-                            "tid",
-                            &SymExpr::Var("tid_b".to_string()),
-                        );
-                        let hit2_e = subst_sym(
-                            &raw_hi2,
-                            "tid",
-                            &SymExpr::Var("tid_b".to_string()),
-                        );
-                        if footprints_provably_disjoint(&ctx, &lot1_e, &hit1_e, &lot2_e, &hit2_e) {
-                            return Ok(());
-                        }
-                        let intra_sig = format!(
-                            "intra:{}:{:?}:{}:{:?}:{:?}:{}:{:?}",
-                            i == j,
-                            e1.kind,
-                            f1.sig_repr(),
-                            e1.guard,
-                            e2.kind,
-                            f2.sig_repr(),
-                            e2.guard
-                        );
-                        if !checked_sync_sigs.insert(intra_sig) {
-                            return Ok(());
-                        }
-                        let gt1 = ctx.lower_bool(&subst_bool(
-                            &e1.guard,
-                            "tid",
-                            &SymExpr::Var("tid_a".to_string()),
-                        ))?;
-                        if gt1 == "false" {
-                            return Ok(());
-                        }
-                        let gt2 = ctx.lower_bool(&subst_bool(
-                            &e2.guard,
-                            "tid",
-                            &SymExpr::Var("tid_b".to_string()),
-                        ))?;
-                        if gt2 == "false" {
-                            return Ok(());
-                        }
-                        let lot1 = ctx.lower_sym(&lot1_e)?;
-                        let hit1 = ctx.lower_sym(&hit1_e)?;
-                        let lot2 = ctx.lower_sym(&lot2_e)?;
-                        let hit2 = ctx.lower_sym(&hit2_e)?;
-
-                        let ov1 = format!("(< {} {})", lot1, hit2);
-                        let ov2 = format!("(< {} {})", lot2, hit1);
-                        let mut intra_conds = vec![gt1, gt2, ov1, ov2];
-                        if i == j
-                            && e1.kind == MemKind::Write
-                            && e2.kind == MemKind::Write
-                            && !f1.has_duplicate_static_op
-                        {
-                            let tid_a_s = ctx.declare_var("tid_a");
-                            let tid_b_s = ctx.declare_var("tid_b");
-                            let warp_w = arch.warp_threads.max(1);
-                            let (qa, _) = ctx.decompose_euclid(&tid_a_s, "tid_a", warp_w)?;
-                            let (qb, _) = ctx.decompose_euclid(&tid_b_s, "tid_b", warp_w)?;
-                            match (uk_a, uk_b) {
-                                (Some(ka), Some(kb)) => {
-                                    intra_conds.push(format!(
-                                        "(or (not (= {} {})) (not (= {} {})))",
-                                        ka, kb, qa, qb
-                                    ));
-                                }
-                                _ => {
-                                    intra_conds.push(format!("(not (= {} {}))", qa, qb));
-                                }
-                            }
-                        }
-                        match ctx.check_sat(
-                            z3,
-                            &intra_conds,
-                            &["block_idx", "tid_a", "tid_b", "step"],
-                        )? {
-                            SatOutcome::Unsat => {}
-                            SatOutcome::Unknown(r) => {
-                                seen_race_keys.insert(intra_key.clone());
-                                unknowns.push(format!("Inconclusive intra-CTA shared race: {}", r));
-                            }
-                            SatOutcome::Sat(witness) => {
-                                seen_race_keys.insert(intra_key.clone());
-                                findings.push(Finding {
-                                    category: "sync".to_string(),
-                                    rule_id: "INTRA_CTA_SHARED_RACE".to_string(),
-                                    message: format!(
-                                        "Unbarred cross-thread {}/{} inside {} on {}:{}",
-                                        e1.kind.as_str(),
-                                        e2.kind.as_str(),
-                                        e1.unit,
-                                        e1.space,
-                                        e1.buffer
-                                    ),
-                                    witness,
-                                });
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = res_intra {
-                        unknowns.push(e);
-                    }
+                if !has_bar && !mbar_ordered {
+                    let intra_key = (
+                        "INTRA_CTA_SHARED_RACE".to_string(),
+                        e1.unit.clone(),
+                        e2.unit.clone(),
+                        e1.space.clone(),
+                        e1.buffer.clone(),
+                    );
+                    intra_groups
+                        .entry((intra_key, union_loops.clone()))
+                        .or_default()
+                        .push((i, j));
                 }
             }
 
@@ -1377,134 +1199,18 @@ pub fn verify_synchronization(
                 None => false,
             };
 
-            let vis_key = (
-                "CROSS_UNIT_VISIBILITY_RACE".to_string(),
-                e1.unit.clone(),
-                e2.unit.clone(),
-                e1.space.clone(),
-                e1.buffer.clone(),
-            );
-            if e1.unit != e2.unit
-                && !e1_reaches_e2
-                && !e2_reaches_e1
-                && !seen_race_keys.contains(&vis_key)
-            {
-                let res_vis: Result<(), String> = (|| {
-                    let mut ctx = SmtContext::new(contract)?;
-                    let union_loops = merge_loop_indices(&e1.active_loops, &e2.active_loops);
-                    ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                    let tid_a = ctx.declare_var("tid_a");
-                    let tid_b = ctx.declare_var("tid_b");
-                    let max_tid = (contract.threads_per_block - 1).max(0);
-                    ctx.set_var_bounds("tid_a", 0, max_tid);
-                    ctx.set_var_bounds("tid_b", 0, max_tid);
-                    ctx.assertions.push(format!("(>= {} 0)", tid_a));
-                    ctx.assertions.push(format!(
-                        "(< {} {})",
-                        tid_a,
-                        smt_int(contract.threads_per_block)
-                    ));
-                    ctx.assertions.push(format!("(>= {} 0)", tid_b));
-                    ctx.assertions.push(format!(
-                        "(< {} {})",
-                        tid_b,
-                        smt_int(contract.threads_per_block)
-                    ));
-
-                    let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "va");
-                    let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "vb");
-
-                    let lo1_e = subst_sym(
-                        &raw_lo1,
-                        "tid",
-                        &SymExpr::Var("tid_a".to_string()),
-                    );
-                    let hi1_e = subst_sym(
-                        &raw_hi1,
-                        "tid",
-                        &SymExpr::Var("tid_a".to_string()),
-                    );
-                    let lo2_e = subst_sym(
-                        &raw_lo2,
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    );
-                    let hi2_e = subst_sym(
-                        &raw_hi2,
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    );
-                    if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
-                        return Ok(());
-                    }
-                    let vis_sig = format!(
-                        "vis:{}:{}:{}:{:?}:{}:{:?}",
-                        e1.unit,
-                        e2.unit,
-                        f1.sig_repr(),
-                        e1.guard,
-                        f2.sig_repr(),
-                        e2.guard
-                    );
-                    if !checked_sync_sigs.insert(vis_sig) {
-                        return Ok(());
-                    }
-                    let g1 = ctx.lower_bool(&subst_bool(
-                        &e1.guard,
-                        "tid",
-                        &SymExpr::Var("tid_a".to_string()),
-                    ))?;
-                    if g1 == "false" {
-                        return Ok(());
-                    }
-                    let g2 = ctx.lower_bool(&subst_bool(
-                        &e2.guard,
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    ))?;
-                    if g2 == "false" {
-                        return Ok(());
-                    }
-                    let lo1 = ctx.lower_sym(&lo1_e)?;
-                    let hi1 = ctx.lower_sym(&hi1_e)?;
-                    let lo2 = ctx.lower_sym(&lo2_e)?;
-                    let hi2 = ctx.lower_sym(&hi2_e)?;
-
-                    let ov1 = format!("(< {} {})", lo1, hi2);
-                    let ov2 = format!("(< {} {})", lo2, hi1);
-                    match ctx.check_sat(
-                        z3,
-                        &[g1, g2, ov1, ov2],
-                        &["block_idx", "step", "step_1"],
-                    )? {
-                        SatOutcome::Unsat => {}
-                        SatOutcome::Unknown(r) => {
-                            seen_race_keys.insert(vis_key.clone());
-                            unknowns.push(format!("Inconclusive cross-unit race check: {}", r));
-                        }
-                        SatOutcome::Sat(witness) => {
-                            seen_race_keys.insert(vis_key.clone());
-                            findings.push(Finding {
-                                category: "sync".to_string(),
-                                rule_id: "CROSS_UNIT_VISIBILITY_RACE".to_string(),
-                                message: format!(
-                                    "Uncovered cross-unit {}/{} between {} and {} on {}:{}",
-                                    e1.kind.as_str(),
-                                    e2.kind.as_str(),
-                                    e1.unit,
-                                    e2.unit,
-                                    e1.space,
-                                    e1.buffer
-                                ),
-                                witness,
-                            });
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = res_vis {
-                    unknowns.push(e);
-                }
+            if e1.unit != e2.unit && !e1_reaches_e2 && !e2_reaches_e1 {
+                let vis_key = (
+                    "CROSS_UNIT_VISIBILITY_RACE".to_string(),
+                    e1.unit.clone(),
+                    e2.unit.clone(),
+                    e1.space.clone(),
+                    e1.buffer.clone(),
+                );
+                vis_groups
+                    .entry((vis_key, union_loops.clone()))
+                    .or_default()
+                    .push((i, j));
             }
 
             if e1.unit != e2.unit {
@@ -1513,12 +1219,9 @@ pub fn verify_synchronization(
                 } else {
                     (e2.unit.clone(), e1.unit.clone())
                 };
-                if let Some(req_prim) = coherence_lookup.get(&(e1.space.clone(), ua.clone(), ub.clone())) {
-                    let has_loop_proxy_or_bar = kernel.sync_ops.iter().any(|s| {
-                        (s.kind == SyncKind::ProxyFence
-                            || (s.kind == SyncKind::Barrier && s.sem_class == "named_barrier"))
-                            && !s.active_loops.is_empty()
-                    });
+                if let Some(req_prim) =
+                    coherence_lookup.get(&(e1.space.clone(), ua.clone(), ub.clone()))
+                {
                     let is_s2g_raw = arch.is_thread_parallel_unit(&e1.unit)
                         && e1.kind == MemKind::Write
                         && arch.is_async_dma_unit(&e2.unit)
@@ -1549,142 +1252,18 @@ pub fn verify_synchronization(
                     } else {
                         e2.proxy_fenced
                     };
-                    let coh_key = (
-                        "MISSING_DATAPATH_COHERENCE".to_string(),
-                        ua,
-                        ub,
-                        e1.space.clone(),
-                        e1.buffer.clone(),
-                    );
-                    if !covered && !seen_race_keys.contains(&coh_key) {
-                        let res_coh: Result<(), String> = (|| {
-                            let mut ctx = SmtContext::new(contract)?;
-                            let union_loops =
-                                merge_loop_indices(&e1.active_loops, &e2.active_loops);
-                            ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                            let tid_a = ctx.declare_var("tid_a");
-                            let tid_b = ctx.declare_var("tid_b");
-                            let max_tid = (contract.threads_per_block - 1).max(0);
-                            ctx.set_var_bounds("tid_a", 0, max_tid);
-                            ctx.set_var_bounds("tid_b", 0, max_tid);
-                            ctx.assertions.push(format!("(>= {} 0)", tid_a));
-                            ctx.assertions.push(format!(
-                                "(< {} {})",
-                                tid_a,
-                                smt_int(contract.threads_per_block)
-                            ));
-                            ctx.assertions.push(format!("(>= {} 0)", tid_b));
-                            ctx.assertions.push(format!(
-                                "(< {} {})",
-                                tid_b,
-                                smt_int(contract.threads_per_block)
-                            ));
-
-                            let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "ca");
-                            let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "cb");
-
-                            let mut lo1_e = subst_sym(
-                                &raw_lo1,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            );
-                            let mut hi1_e = subst_sym(
-                                &raw_hi1,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            );
-                            let mut lo2_e = subst_sym(
-                                &raw_lo2,
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            );
-                            let mut hi2_e = subst_sym(
-                                &raw_hi2,
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            );
-                            if req_prim == "dcci" && arch.dcache_line_bytes > 1 {
-                                let line = arch.dcache_line_bytes;
-                                if !arch.is_async_dma_unit(&e1.unit) {
-                                    lo1_e = SymExpr::mul(
-                                        SymExpr::FloorDiv(Box::new(lo1_e), line),
-                                        SymExpr::Const(line),
-                                    );
-                                    hi1_e = SymExpr::AlignUp(Box::new(hi1_e), line);
-                                }
-                                if !arch.is_async_dma_unit(&e2.unit) {
-                                    lo2_e = SymExpr::mul(
-                                        SymExpr::FloorDiv(Box::new(lo2_e), line),
-                                        SymExpr::Const(line),
-                                    );
-                                    hi2_e = SymExpr::AlignUp(Box::new(hi2_e), line);
-                                }
-                            }
-                            if footprints_provably_disjoint(&ctx, &lo1_e, &hi1_e, &lo2_e, &hi2_e) {
-                                return Ok(());
-                            }
-                            let coh_sig = format!(
-                                "coh:{}:{}:{}:{}:{:?}:{}:{:?}",
-                                req_prim,
-                                e1.unit,
-                                e2.unit,
-                                f1.sig_repr(),
-                                e1.guard,
-                                f2.sig_repr(),
-                                e2.guard
-                            );
-                            if !checked_sync_sigs.insert(coh_sig) {
-                                return Ok(());
-                            }
-                            let g1 = ctx.lower_bool(&subst_bool(
-                                &e1.guard,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            ))?;
-                            if g1 == "false" {
-                                return Ok(());
-                            }
-                            let g2 = ctx.lower_bool(&subst_bool(
-                                &e2.guard,
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            ))?;
-                            if g2 == "false" {
-                                return Ok(());
-                            }
-                            let lo1 = ctx.lower_sym(&lo1_e)?;
-                            let hi1 = ctx.lower_sym(&hi1_e)?;
-                            let lo2 = ctx.lower_sym(&lo2_e)?;
-                            let hi2 = ctx.lower_sym(&hi2_e)?;
-
-                            let ov1 = format!("(< {} {})", lo1, hi2);
-                            let ov2 = format!("(< {} {})", lo2, hi1);
-                            match ctx.check_sat(z3, &[g1, g2, ov1, ov2], &["block_idx", "step"])? {
-                                SatOutcome::Unsat => {}
-                                SatOutcome::Unknown(r) => {
-                                    unknowns.push(format!(
-                                        "Inconclusive datapath coherence check: {}",
-                                        r
-                                    ));
-                                }
-                                SatOutcome::Sat(witness) => {
-                                    seen_race_keys.insert(coh_key.clone());
-                                    findings.push(Finding {
-                                        category: "sync".to_string(),
-                                        rule_id: "MISSING_DATAPATH_COHERENCE".to_string(),
-                                        message: format!(
-                                            "Missing '{}' coherence primitive between {} and {} on {}:{}",
-                                            req_prim, e1.unit, e2.unit, e1.space, e1.buffer
-                                        ),
-                                        witness,
-                                    });
-                                }
-                            }
-                            Ok(())
-                        })();
-                        if let Err(e) = res_coh {
-                            unknowns.push(e);
-                        }
+                    if !covered {
+                        let coh_key = (
+                            "MISSING_DATAPATH_COHERENCE".to_string(),
+                            ua,
+                            ub,
+                            e1.space.clone(),
+                            e1.buffer.clone(),
+                        );
+                        coh_groups
+                            .entry((coh_key, req_prim.clone(), union_loops.clone()))
+                            .or_default()
+                            .push((i, j));
                     }
                 }
             }
@@ -1694,153 +1273,455 @@ pub fn verify_synchronization(
                 && !e2.active_loops.is_empty()
                 && e1.space != "gm"
             {
-                let outer_lp = &kernel.loops[0];
-                let iv_name = &outer_lp.iv_name;
-                for &(efam, lfam) in &[(f1, f2), (f2, f1)] {
-                    let earlier = efam.rep;
-                    let later = lfam.rep;
-                    let wrap_key = (
-                        "PIPELINE_WRAP_RACE".to_string(),
-                        earlier.unit.clone(),
-                        later.unit.clone(),
-                        e1.space.clone(),
-                        e1.buffer.clone(),
-                    );
-                    let wrap_ordered = match (unit_idx.get(&earlier.unit), unit_idx.get(&later.unit)) {
-                        (Some(&ui), Some(&uj)) => match min_lag[ui][uj] {
-                            Some(d_min) => d_min <= stage_mod,
-                            None => false,
-                        },
-                        _ => false,
-                    };
-                    if !wrap_ordered && !seen_race_keys.contains(&wrap_key) {
-                        let res_wrap: Result<(), String> = (|| {
-                            let mut ctx = SmtContext::new(contract)?;
-                            let union_loops =
-                                merge_loop_indices(&earlier.active_loops, &later.active_loops);
-                            ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                            let trip_s = ctx.lower_sym(&outer_lp.trip_count)?;
-                            let iv_s = ctx.declare_var(iv_name);
-                            ctx.assertions.push(format!(
-                                "(< (+ {} {}) {})",
-                                iv_s,
-                                smt_int(stage_mod),
-                                trip_s
-                            ));
-                            let tid_a = ctx.declare_var("tid_a");
-                            let tid_b = ctx.declare_var("tid_b");
-                            let max_tid = (contract.threads_per_block - 1).max(0);
-                            ctx.set_var_bounds("tid_a", 0, max_tid);
-                            ctx.set_var_bounds("tid_b", 0, max_tid);
-                            ctx.assertions.push(format!("(>= {} 0)", tid_a));
-                            ctx.assertions.push(format!(
-                                "(< {} {})",
-                                tid_a,
-                                smt_int(contract.threads_per_block)
-                            ));
-                            ctx.assertions.push(format!("(>= {} 0)", tid_b));
-                            ctx.assertions.push(format!(
-                                "(< {} {})",
-                                tid_b,
-                                smt_int(contract.threads_per_block)
-                            ));
-
-                            let (raw_elo, raw_ehi, _) = efam.instantiate(&mut ctx, "wa");
-                            let (raw_llo, raw_lhi, _) = lfam.instantiate(&mut ctx, "wb");
-
-                            let step_plus_s = SymExpr::add(
-                                SymExpr::Var(iv_name.clone()),
-                                SymExpr::Const(stage_mod),
-                            );
-                            let eg = subst_bool(
-                                &earlier.guard,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            );
-                            let elo = subst_sym(
-                                &raw_elo,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            );
-                            let ehi = subst_sym(
-                                &raw_ehi,
-                                "tid",
-                                &SymExpr::Var("tid_a".to_string()),
-                            );
-                            let lg = subst_bool(
-                                &subst_bool(&later.guard, iv_name, &step_plus_s),
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            );
-                            let llo = subst_sym(
-                                &subst_sym(&raw_llo, iv_name, &step_plus_s),
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            );
-                            let lhi = subst_sym(
-                                &subst_sym(&raw_lhi, iv_name, &step_plus_s),
-                                "tid",
-                                &SymExpr::Var("tid_b".to_string()),
-                            );
-
-                            if footprints_provably_disjoint(&ctx, &elo, &ehi, &llo, &lhi) {
-                                return Ok(());
-                            }
-                            let wrap_sig = format!(
-                                "wrap:{}:{}:{}:{:?}:{}:{:?}:{}",
-                                earlier.unit,
-                                later.unit,
-                                efam.sig_repr(),
-                                earlier.guard,
-                                lfam.sig_repr(),
-                                later.guard,
-                                stage_mod
-                            );
-                            if !checked_sync_sigs.insert(wrap_sig) {
-                                return Ok(());
-                            }
-                            let eg_s = ctx.lower_bool(&eg)?;
-                            let lg_s = ctx.lower_bool(&lg)?;
-                            let elo_s = ctx.lower_sym(&elo)?;
-                            let ehi_s = ctx.lower_sym(&ehi)?;
-                            let llo_s = ctx.lower_sym(&llo)?;
-                            let lhi_s = ctx.lower_sym(&lhi)?;
-
-                            let ov1 = format!("(< {} {})", elo_s, lhi_s);
-                            let ov2 = format!("(< {} {})", llo_s, ehi_s);
-                            match ctx.check_sat(z3, &[eg_s, lg_s, ov1, ov2], &[iv_name.as_str()])?
-                            {
-                                SatOutcome::Unsat => {}
-                                SatOutcome::Unknown(r) => {
-                                    unknowns.push(format!(
-                                        "Inconclusive pipeline wrap race check: {}",
-                                        r
-                                    ));
-                                }
-                                SatOutcome::Sat(witness) => {
-                                    seen_race_keys.insert(wrap_key.clone());
-                                    findings.push(Finding {
-                                        category: "sync".to_string(),
-                                        rule_id: "PIPELINE_WRAP_RACE".to_string(),
-                                        message: format!(
-                                            "Unordered cross-period buffer reuse {}@t -> {}@t+{} on {}:{}",
-                                            earlier.unit,
-                                            later.unit,
-                                            stage_mod,
-                                            e1.space,
-                                            e1.buffer
-                                        ),
-                                        witness,
-                                    });
-                                }
-                            }
-                            Ok(())
-                        })();
-                        if let Err(e) = res_wrap {
-                            unknowns.push(e);
-                        }
+                for &(ei, li) in &[(i, j), (j, i)] {
+                    let earlier = sync_fams[ei].rep;
+                    let later = sync_fams[li].rep;
+                    let wrap_ordered =
+                        match (unit_idx.get(&earlier.unit), unit_idx.get(&later.unit)) {
+                            (Some(&ui), Some(&uj)) => match min_lag[ui][uj] {
+                                Some(d_min) => d_min <= stage_mod,
+                                None => false,
+                            },
+                            _ => false,
+                        };
+                    if !wrap_ordered {
+                        let wrap_key = (
+                            "PIPELINE_WRAP_RACE".to_string(),
+                            earlier.unit.clone(),
+                            later.unit.clone(),
+                            e1.space.clone(),
+                            e1.buffer.clone(),
+                        );
+                        wrap_groups
+                            .entry((wrap_key, union_loops.clone()))
+                            .or_default()
+                            .push((ei, li));
                     }
                 }
+            }
+        }
+    }
+
+    let mut seen_race_keys: BTreeSet<RaceKey> = BTreeSet::new();
+    let mut checked_sync_sigs: BTreeSet<String> = BTreeSet::new();
+    let max_tid = (contract.threads_per_block - 1).max(0);
+    let warp_w = arch.warp_threads.max(1);
+
+    for ((intra_key, union_loops), pairs) in intra_groups {
+        if seen_race_keys.contains(&intra_key) {
+            continue;
+        }
+        let res_intra: Result<(), String> = (|| {
+            let mut ctx = SmtContext::new(contract)?;
+            ctx.bind_exec_domain(arch, kernel, &union_loops)?;
+            ctx.declare_bounded_var("tid_a", 0, max_tid);
+            ctx.declare_bounded_var("tid_b", 0, max_tid);
+            ctx.add_constraint(BoolExpr::cmp(
+                CmpOp::Ne,
+                SymExpr::Var("tid_a".to_string()),
+                SymExpr::Var("tid_b".to_string()),
+            ));
+            let wvars = vec![
+                "block_idx".to_string(),
+                "tid_a".to_string(),
+                "tid_b".to_string(),
+                "step".to_string(),
+            ];
+            let mut batch = Vec::new();
+            for (i, j) in pairs {
+                let f1 = &sync_fams[i];
+                let f2 = &sync_fams[j];
+                let e1 = f1.rep;
+                let e2 = f2.rep;
+                let intra_sig = format!(
+                    "intra:{}:{:?}:{}:{:?}:{:?}:{}:{:?}",
+                    i == j,
+                    e1.kind,
+                    f1.sig_repr(),
+                    e1.guard,
+                    e2.kind,
+                    f2.sig_repr(),
+                    e2.guard
+                );
+                if !checked_sync_sigs.insert(intra_sig) {
+                    continue;
+                }
+                let (raw_lo1, raw_hi1, uk_a) = f1.instantiate(&mut ctx, "ia");
+                let (raw_lo2, raw_hi2, uk_b) = f2.instantiate(&mut ctx, "ib");
+                let lot1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("tid_a".to_string()));
+                let hit1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("tid_a".to_string()));
+                let lot2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("tid_b".to_string()));
+                let hit2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("tid_b".to_string()));
+                if !z3.record_transcript
+                    && ctx.footprints_provably_disjoint(&lot1, &hit1, &lot2, &hit2)
+                {
+                    continue;
+                }
+                let gt1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
+                let gt2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                let mut viol = BoolExpr::and(
+                    BoolExpr::cmp(CmpOp::Lt, lot1, hit2),
+                    BoolExpr::cmp(CmpOp::Lt, lot2, hit1),
+                );
+                if i == j
+                    && e1.kind == MemKind::Write
+                    && e2.kind == MemKind::Write
+                    && !f1.has_duplicate_static_op
+                {
+                    let diff_warp = BoolExpr::cmp(
+                        CmpOp::Ne,
+                        SymExpr::FloorDiv(Box::new(SymExpr::Var("tid_a".to_string())), warp_w),
+                        SymExpr::FloorDiv(Box::new(SymExpr::Var("tid_b".to_string())), warp_w),
+                    );
+                    let extra = match (uk_a, uk_b) {
+                        (Some(ka), Some(kb)) => BoolExpr::or(
+                            BoolExpr::cmp(CmpOp::Ne, SymExpr::Var(ka), SymExpr::Var(kb)),
+                            diff_warp,
+                        ),
+                        _ => diff_warp,
+                    };
+                    viol = BoolExpr::and(viol, extra);
+                }
+                batch.push(BatchObligation {
+                    guard: BoolExpr::and(gt1, gt2),
+                    violation: viol,
+                    witness_vars: wvars.clone(),
+                    probe_exprs: Vec::new(),
+                    meta: (e1, e2),
+                });
+            }
+            match ctx.check_batch(z3, batch)? {
+                BatchOutcome::AllUnsat => {}
+                BatchOutcome::Unknown(r) => {
+                    seen_race_keys.insert(intra_key);
+                    unknowns.push(format!("Inconclusive intra-CTA shared race: {}", r));
+                }
+                BatchOutcome::Hit {
+                    meta: (e1, e2),
+                    witness,
+                    ..
+                } => {
+                    seen_race_keys.insert(intra_key);
+                    findings.push(Finding {
+                        category: "sync".to_string(),
+                        rule_id: "INTRA_CTA_SHARED_RACE".to_string(),
+                        message: format!(
+                            "Unbarred cross-thread {}/{} inside {} on {}:{}",
+                            e1.kind.as_str(),
+                            e2.kind.as_str(),
+                            e1.unit,
+                            e1.space,
+                            e1.buffer
+                        ),
+                        witness,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res_intra {
+            unknowns.push(e);
+        }
+    }
+
+    for ((vis_key, union_loops), pairs) in vis_groups {
+        if seen_race_keys.contains(&vis_key) {
+            continue;
+        }
+        let res_vis: Result<(), String> = (|| {
+            let mut ctx = SmtContext::new(contract)?;
+            ctx.bind_exec_domain(arch, kernel, &union_loops)?;
+            ctx.declare_bounded_var("tid_a", 0, max_tid);
+            ctx.declare_bounded_var("tid_b", 0, max_tid);
+            let wvars = vec![
+                "block_idx".to_string(),
+                "step".to_string(),
+                "step_1".to_string(),
+            ];
+            let mut batch = Vec::new();
+            for (i, j) in pairs {
+                let f1 = &sync_fams[i];
+                let f2 = &sync_fams[j];
+                let e1 = f1.rep;
+                let e2 = f2.rep;
+                let vis_sig = format!(
+                    "vis:{}:{}:{}:{:?}:{}:{:?}",
+                    e1.unit,
+                    e2.unit,
+                    f1.sig_repr(),
+                    e1.guard,
+                    f2.sig_repr(),
+                    e2.guard
+                );
+                if !checked_sync_sigs.insert(vis_sig) {
+                    continue;
+                }
+                let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "va");
+                let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "vb");
+                let lo1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("tid_a".to_string()));
+                let hi1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("tid_a".to_string()));
+                let lo2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("tid_b".to_string()));
+                let hi2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("tid_b".to_string()));
+                if !z3.record_transcript && ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2)
+                {
+                    continue;
+                }
+                let g1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
+                let g2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                let overlap = BoolExpr::and(
+                    BoolExpr::cmp(CmpOp::Lt, lo1, hi2),
+                    BoolExpr::cmp(CmpOp::Lt, lo2, hi1),
+                );
+                batch.push(BatchObligation {
+                    guard: BoolExpr::and(g1, g2),
+                    violation: overlap,
+                    witness_vars: wvars.clone(),
+                    probe_exprs: Vec::new(),
+                    meta: (e1, e2),
+                });
+            }
+            match ctx.check_batch(z3, batch)? {
+                BatchOutcome::AllUnsat => {}
+                BatchOutcome::Unknown(r) => {
+                    seen_race_keys.insert(vis_key);
+                    unknowns.push(format!("Inconclusive cross-unit race check: {}", r));
+                }
+                BatchOutcome::Hit {
+                    meta: (e1, e2),
+                    witness,
+                    ..
+                } => {
+                    seen_race_keys.insert(vis_key);
+                    findings.push(Finding {
+                        category: "sync".to_string(),
+                        rule_id: "CROSS_UNIT_VISIBILITY_RACE".to_string(),
+                        message: format!(
+                            "Uncovered cross-unit {}/{} between {} and {} on {}:{}",
+                            e1.kind.as_str(),
+                            e2.kind.as_str(),
+                            e1.unit,
+                            e2.unit,
+                            e1.space,
+                            e1.buffer
+                        ),
+                        witness,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res_vis {
+            unknowns.push(e);
+        }
+    }
+
+    for ((coh_key, req_prim, union_loops), pairs) in coh_groups {
+        if seen_race_keys.contains(&coh_key) {
+            continue;
+        }
+        let res_coh: Result<(), String> = (|| {
+            let mut ctx = SmtContext::new(contract)?;
+            ctx.bind_exec_domain(arch, kernel, &union_loops)?;
+            ctx.declare_bounded_var("tid_a", 0, max_tid);
+            ctx.declare_bounded_var("tid_b", 0, max_tid);
+            let wvars = vec!["block_idx".to_string(), "step".to_string()];
+            let mut batch = Vec::new();
+            for (i, j) in pairs {
+                let f1 = &sync_fams[i];
+                let f2 = &sync_fams[j];
+                let e1 = f1.rep;
+                let e2 = f2.rep;
+                let coh_sig = format!(
+                    "coh:{}:{}:{}:{}:{:?}:{}:{:?}",
+                    req_prim,
+                    e1.unit,
+                    e2.unit,
+                    f1.sig_repr(),
+                    e1.guard,
+                    f2.sig_repr(),
+                    e2.guard
+                );
+                if !checked_sync_sigs.insert(coh_sig) {
+                    continue;
+                }
+                let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "ca");
+                let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "cb");
+                let mut lo1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("tid_a".to_string()));
+                let mut hi1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("tid_a".to_string()));
+                let mut lo2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("tid_b".to_string()));
+                let mut hi2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("tid_b".to_string()));
+                if req_prim == "dcci" && arch.dcache_line_bytes > 1 {
+                    let line = arch.dcache_line_bytes;
+                    if !arch.is_async_dma_unit(&e1.unit) {
+                        lo1 = SymExpr::mul(
+                            SymExpr::FloorDiv(Box::new(lo1), line),
+                            SymExpr::Const(line),
+                        );
+                        hi1 = SymExpr::AlignUp(Box::new(hi1), line);
+                    }
+                    if !arch.is_async_dma_unit(&e2.unit) {
+                        lo2 = SymExpr::mul(
+                            SymExpr::FloorDiv(Box::new(lo2), line),
+                            SymExpr::Const(line),
+                        );
+                        hi2 = SymExpr::AlignUp(Box::new(hi2), line);
+                    }
+                }
+                if !z3.record_transcript && ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2)
+                {
+                    continue;
+                }
+                let g1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
+                let g2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                let overlap = BoolExpr::and(
+                    BoolExpr::cmp(CmpOp::Lt, lo1, hi2),
+                    BoolExpr::cmp(CmpOp::Lt, lo2, hi1),
+                );
+                batch.push(BatchObligation {
+                    guard: BoolExpr::and(g1, g2),
+                    violation: overlap,
+                    witness_vars: wvars.clone(),
+                    probe_exprs: Vec::new(),
+                    meta: (e1, e2),
+                });
+            }
+            match ctx.check_batch(z3, batch)? {
+                BatchOutcome::AllUnsat => {}
+                BatchOutcome::Unknown(r) => {
+                    unknowns.push(format!("Inconclusive datapath coherence check: {}", r));
+                }
+                BatchOutcome::Hit {
+                    meta: (e1, e2),
+                    witness,
+                    ..
+                } => {
+                    seen_race_keys.insert(coh_key);
+                    findings.push(Finding {
+                        category: "sync".to_string(),
+                        rule_id: "MISSING_DATAPATH_COHERENCE".to_string(),
+                        message: format!(
+                            "Missing '{}' coherence primitive between {} and {} on {}:{}",
+                            req_prim, e1.unit, e2.unit, e1.space, e1.buffer
+                        ),
+                        witness,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res_coh {
+            unknowns.push(e);
+        }
+    }
+
+    if let Some(outer_lp) = kernel.loops.first() {
+        let iv_name = &outer_lp.iv_name;
+        for ((wrap_key, union_loops), pairs) in wrap_groups {
+            if seen_race_keys.contains(&wrap_key) {
+                continue;
+            }
+            let res_wrap: Result<(), String> = (|| {
+                let mut ctx = SmtContext::new(contract)?;
+                ctx.bind_exec_domain(arch, kernel, &union_loops)?;
+                ctx.add_constraint(BoolExpr::cmp(
+                    CmpOp::Lt,
+                    SymExpr::add(
+                        SymExpr::Var(iv_name.clone()),
+                        SymExpr::Const(stage_mod),
+                    ),
+                    outer_lp.trip_count.clone(),
+                ));
+                ctx.declare_bounded_var("tid_a", 0, max_tid);
+                ctx.declare_bounded_var("tid_b", 0, max_tid);
+                let step_plus_s =
+                    SymExpr::add(SymExpr::Var(iv_name.clone()), SymExpr::Const(stage_mod));
+                let wvars = vec![iv_name.clone()];
+                let mut batch = Vec::new();
+                for (ei, li) in pairs {
+                    let efam = &sync_fams[ei];
+                    let lfam = &sync_fams[li];
+                    let earlier = efam.rep;
+                    let later = lfam.rep;
+                    let wrap_sig = format!(
+                        "wrap:{}:{}:{}:{:?}:{}:{:?}:{}",
+                        earlier.unit,
+                        later.unit,
+                        efam.sig_repr(),
+                        earlier.guard,
+                        lfam.sig_repr(),
+                        later.guard,
+                        stage_mod
+                    );
+                    if !checked_sync_sigs.insert(wrap_sig) {
+                        continue;
+                    }
+                    let (raw_elo, raw_ehi, _) = efam.instantiate(&mut ctx, "wa");
+                    let (raw_llo, raw_lhi, _) = lfam.instantiate(&mut ctx, "wb");
+                    let eg = subst_bool(&earlier.guard, "tid", &SymExpr::Var("tid_a".to_string()));
+                    let elo = subst_sym(&raw_elo, "tid", &SymExpr::Var("tid_a".to_string()));
+                    let ehi = subst_sym(&raw_ehi, "tid", &SymExpr::Var("tid_a".to_string()));
+                    let lg = subst_bool(
+                        &subst_bool(&later.guard, iv_name, &step_plus_s),
+                        "tid",
+                        &SymExpr::Var("tid_b".to_string()),
+                    );
+                    let llo = subst_sym(
+                        &subst_sym(&raw_llo, iv_name, &step_plus_s),
+                        "tid",
+                        &SymExpr::Var("tid_b".to_string()),
+                    );
+                    let lhi = subst_sym(
+                        &subst_sym(&raw_lhi, iv_name, &step_plus_s),
+                        "tid",
+                        &SymExpr::Var("tid_b".to_string()),
+                    );
+                    if !z3.record_transcript
+                        && ctx.footprints_provably_disjoint(&elo, &ehi, &llo, &lhi)
+                    {
+                        continue;
+                    }
+                    let overlap = BoolExpr::and(
+                        BoolExpr::cmp(CmpOp::Lt, elo, lhi),
+                        BoolExpr::cmp(CmpOp::Lt, llo, ehi),
+                    );
+                    batch.push(BatchObligation {
+                        guard: BoolExpr::and(eg, lg),
+                        violation: overlap,
+                        witness_vars: wvars.clone(),
+                        probe_exprs: Vec::new(),
+                        meta: (earlier, later),
+                    });
+                }
+                match ctx.check_batch(z3, batch)? {
+                    BatchOutcome::AllUnsat => {}
+                    BatchOutcome::Unknown(r) => {
+                        unknowns.push(format!("Inconclusive pipeline wrap race check: {}", r));
+                    }
+                    BatchOutcome::Hit {
+                        meta: (earlier, later),
+                        witness,
+                        ..
+                    } => {
+                        seen_race_keys.insert(wrap_key);
+                        findings.push(Finding {
+                            category: "sync".to_string(),
+                            rule_id: "PIPELINE_WRAP_RACE".to_string(),
+                            message: format!(
+                                "Unordered cross-period buffer reuse {}@t -> {}@t+{} on {}:{}",
+                                earlier.unit,
+                                later.unit,
+                                stage_mod,
+                                earlier.space,
+                                earlier.buffer
+                            ),
+                            witness,
+                        });
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = res_wrap {
+                unknowns.push(e);
             }
         }
     }

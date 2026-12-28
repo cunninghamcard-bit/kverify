@@ -2,10 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::KernelContract;
-use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, SymExpr};
+use kverify_ir::expr::{
+    cancel_affine_difference, collect_bool_vars, collect_sym_vars, parse_contract_expr, BoolExpr,
+    CmpOp, SymExpr,
+};
 use kverify_middle::model::AnalyzedKernel;
-use z3::ast::Int;
+use z3::ast::{Ast, Bool, Int, BV};
 use z3::{Config, Context, Optimize, Params, SatResult, Solver};
+
+const BV_SAFE_LO: i128 = -(1i128 << 61);
+const BV_SAFE_HI: i128 = (1i128 << 61) - 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SatOutcome {
@@ -14,12 +20,38 @@ pub enum SatOutcome {
     Unknown(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeOutcome {
+    Unsat,
+    Sat {
+        witness: BTreeMap<String, i64>,
+        probed: i64,
+    },
+    Unknown(String),
+}
+
+pub struct BatchObligation<M> {
+    pub guard: BoolExpr,
+    pub violation: BoolExpr,
+    pub witness_vars: Vec<String>,
+    pub probe_exprs: Vec<(String, SymExpr)>,
+    pub meta: M,
+}
+
+pub enum BatchOutcome<M> {
+    AllUnsat,
+    Hit {
+        meta: M,
+        witness: BTreeMap<String, i64>,
+        probes: BTreeMap<String, i64>,
+    },
+    Unknown(String),
+}
+
 pub struct Z3Process {
-    ctx: Context,
+    pub ctx: Context,
     pub transcript: Vec<String>,
     pub record_transcript: bool,
-    pub timeout_strikes: usize,
-    pub has_refutation: bool,
 }
 
 impl Z3Process {
@@ -31,61 +63,28 @@ impl Z3Process {
             ctx,
             transcript: Vec::new(),
             record_transcript,
-            timeout_strikes: 0,
-            has_refutation: false,
         })
     }
-}
 
-pub fn smt_i128(v: i128) -> String {
-    if v < 0 {
-        format!("(- {})", -v)
-    } else {
-        v.to_string()
-    }
-}
-
-pub fn smt_int(v: i64) -> String {
-    smt_i128(v as i128)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BitOpKind {
-    And,
-    Or,
-    Xor,
-    Shl,
-    Shr,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BitwiseObligation {
-    pub kind: BitOpKind,
-    pub out_var: String,
-    pub lhs_var: String,
-    pub rhs_var: String,
-}
-
-fn eval_exact_bitop(kind: BitOpKind, lhs: i128, rhs: i128) -> Option<i128> {
-    match kind {
-        BitOpKind::And => Some(lhs & rhs),
-        BitOpKind::Or => Some(lhs | rhs),
-        BitOpKind::Xor => Some(lhs ^ rhs),
-        BitOpKind::Shl => {
-            if !(0..=62).contains(&rhs) || lhs < 0 {
-                None
-            } else {
-                lhs.checked_shl(rhs as u32)
-            }
-        }
-        BitOpKind::Shr => {
-            if !(0..=62).contains(&rhs) || lhs < 0 {
-                None
-            } else {
-                Some(lhs >> (rhs as u32))
-            }
+    pub fn ensure_nonempty_certificate(&mut self) {
+        if self.record_transcript && self.transcript.is_empty() {
+            self.transcript
+                .push("(reset)\n(assert false)\n(check-sat)\n".to_string());
         }
     }
+}
+
+fn format_solver_certificate(solver: &Solver<'_>) -> String {
+    let dumped = solver.to_string();
+    let mut block = String::from("(reset)\n");
+    block.push_str(&dumped);
+    if !block.ends_with('\n') {
+        block.push('\n');
+    }
+    if !dumped.contains("(check-sat)") {
+        block.push_str("(check-sat)\n");
+    }
+    block
 }
 
 fn parse_z3_int_i128(raw: &str) -> Option<i128> {
@@ -97,32 +96,59 @@ fn parse_z3_int_i128(raw: &str) -> Option<i128> {
     t.parse::<i128>().ok()
 }
 
-fn eval_model_i128(model: &z3::Model<'_>, ctx: &Context, var_name: &str) -> Option<i128> {
-    let ast = Int::new_const(ctx, var_name);
-    let val_ast = model.eval(&ast, true)?;
+fn int_from_i128<'ctx>(ctx: &'ctx Context, val: i128) -> Result<Int<'ctx>, String> {
+    if val >= i128::from(i64::MIN) && val <= i128::from(i64::MAX) {
+        return Ok(Int::from_i64(ctx, val as i64));
+    }
+    if val >= 0 && val <= i128::from(u64::MAX) {
+        return Ok(Int::from_u64(ctx, val as u64));
+    }
+    if val < 0 {
+        let mag = val
+            .checked_neg()
+            .ok_or_else(|| "i128 negation overflow in SMT numeral".to_string())?;
+        let pos = Int::from_str(ctx, &mag.to_string())
+            .ok_or_else(|| format!("Invalid Z3 integer numeral '{}'", mag))?;
+        Ok(pos.unary_minus())
+    } else {
+        Int::from_str(ctx, &val.to_string())
+            .ok_or_else(|| format!("Invalid Z3 integer numeral '{}'", val))
+    }
+}
+
+fn eval_int_ast_i128<'ctx>(model: &z3::Model<'ctx>, ast: &Int<'ctx>) -> Option<i128> {
+    let val_ast = model.eval(ast, true)?;
     if let Some(iv) = val_ast.as_i64() {
         return Some(i128::from(iv));
+    }
+    if let Some(uv) = val_ast.as_u64() {
+        return Some(i128::from(uv));
     }
     parse_z3_int_i128(&val_ast.to_string())
 }
 
+fn eval_int_ast_i64<'ctx>(model: &z3::Model<'ctx>, ast: &Int<'ctx>) -> Option<i64> {
+    let v = eval_int_ast_i128(model, ast)?;
+    i64::try_from(v).ok()
+}
+
+fn eval_bv_ast_i64<'ctx>(model: &z3::Model<'ctx>, ast: &BV<'ctx>) -> Option<i64> {
+    let val_ast = model.eval(ast, true)?;
+    if let Some(uv) = val_ast.as_u64() {
+        return Some(uv as i64);
+    }
+    val_ast.as_i64()
+}
+
 pub struct SmtContext<'a> {
     pub contract: &'a KernelContract,
-    pub declared_vars: BTreeSet<String>,
     pub allowed_symbols: BTreeSet<String>,
     pub var_bounds: BTreeMap<String, (i128, i128)>,
-    pub assertions: Vec<String>,
-    pub bilinear_obligations: Vec<(String, String, String)>,
-    pub xor_obligations: Vec<(String, String, String)>,
-    pub bitwise_obligations: Vec<BitwiseObligation>,
-    pub unconstrained_load_tensors: Vec<String>,
-    euclid_cache: BTreeMap<(String, i64), (String, String)>,
-    sym_euclid_cache: BTreeMap<(String, String), (String, String)>,
-    bits_cache: BTreeMap<(String, u32, u32), Vec<String>>,
-    pub uninterp_cache: BTreeMap<(String, String), String>,
     scalar_exprs: BTreeMap<String, SymExpr>,
-    prod_cache: BTreeMap<(String, String), String>,
-    term_alias: BTreeMap<String, String>,
+    dim_defaults: BTreeMap<String, i64>,
+    dim_constraints: BTreeMap<String, Vec<BoolExpr>>,
+    exec_constraints: Vec<BoolExpr>,
+    domain_empty: bool,
     fresh_counter: usize,
 }
 
@@ -130,59 +156,68 @@ impl<'a> SmtContext<'a> {
     pub fn new(contract: &'a KernelContract) -> Result<Self, String> {
         let mut ctx = Self {
             contract,
-            declared_vars: BTreeSet::new(),
             allowed_symbols: BTreeSet::new(),
             var_bounds: BTreeMap::new(),
-            assertions: Vec::new(),
-            bilinear_obligations: Vec::new(),
-            xor_obligations: Vec::new(),
-            bitwise_obligations: Vec::new(),
-            unconstrained_load_tensors: Vec::new(),
-            euclid_cache: BTreeMap::new(),
-            sym_euclid_cache: BTreeMap::new(),
-            bits_cache: BTreeMap::new(),
-            uninterp_cache: BTreeMap::new(),
             scalar_exprs: BTreeMap::new(),
-            prod_cache: BTreeMap::new(),
-            term_alias: BTreeMap::new(),
+            dim_defaults: BTreeMap::new(),
+            dim_constraints: BTreeMap::new(),
+            exec_constraints: Vec::new(),
+            domain_empty: false,
             fresh_counter: 0,
         };
         ctx.set_var_bounds("__dma_row", 0, 4096);
         ctx.set_var_bounds("__dma_row_1", 0, 4096);
         ctx.set_var_bounds("__dma_row_2", 0, 4096);
+
         for d_name in &contract.dim_order {
             if let Some(d_bound) = contract.dims.get(d_name) {
-                let v = ctx.declare_var(d_name);
+                ctx.declare_var(d_name);
                 ctx.set_var_bounds_i128(
                     d_name,
                     i128::from(d_bound.min_val),
                     i128::from(d_bound.max_val),
                 );
-                ctx.assertions
-                    .push(format!("(>= {} {})", v, smt_int(d_bound.min_val)));
-                ctx.assertions
-                    .push(format!("(<= {} {})", v, smt_int(d_bound.max_val)));
-                if d_bound.divisible_by > 1 {
-                    let (_, rem) = ctx.decompose_euclid(&v, &v, d_bound.divisible_by)?;
-                    ctx.assertions.push(format!("(= {} 0)", rem));
+                let div = d_bound.divisible_by.max(1);
+                let rem = d_bound.min_val.rem_euclid(div);
+                let first_aligned = if rem == 0 {
+                    Some(d_bound.min_val)
+                } else {
+                    d_bound.min_val.checked_add(div - rem)
+                };
+                match first_aligned {
+                    Some(fa) if fa <= d_bound.max_val => {
+                        ctx.dim_defaults.insert(d_name.clone(), fa);
+                    }
+                    _ => {
+                        ctx.domain_empty = true;
+                    }
                 }
+                let d_conjs = vec![
+                    BoolExpr::cmp(
+                        CmpOp::Ge,
+                        SymExpr::Var(d_name.clone()),
+                        SymExpr::Const(d_bound.min_val),
+                    ),
+                    BoolExpr::cmp(
+                        CmpOp::Le,
+                        SymExpr::Var(d_name.clone()),
+                        SymExpr::Const(d_bound.max_val),
+                    ),
+                ];
+                ctx.dim_constraints.insert(d_name.clone(), d_conjs);
             }
         }
+
         for s_name in &contract.scalar_order {
             if let Some(sb) = contract.scalar_bindings.get(s_name) {
                 let s_expr = parse_contract_expr(&sb.expr)?;
                 let inferred = ctx.infer_bounds(&s_expr);
-                let sv = ctx.declare_var(s_name);
+                ctx.declare_var(s_name);
                 if let Some((slo, shi)) = inferred {
                     ctx.set_var_bounds_i128(s_name, slo, shi);
                 }
-                let lowered = ctx.lower_sym(&s_expr)?;
-                ctx.assertions.push(format!("(= {} {})", sv, lowered));
                 if !matches!(&s_expr, SymExpr::Var(vn) if vn == s_name) {
                     ctx.scalar_exprs.insert(s_name.clone(), s_expr);
-                }
-                if ctx.declared_vars.contains(&lowered) {
-                    ctx.term_alias.insert(sv, lowered);
                 }
             }
         }
@@ -191,7 +226,6 @@ impl<'a> SmtContext<'a> {
 
     pub fn declare_var(&mut self, name: &str) -> String {
         self.allowed_symbols.insert(name.to_string());
-        self.declared_vars.insert(name.to_string());
         name.to_string()
     }
 
@@ -208,75 +242,151 @@ impl<'a> SmtContext<'a> {
         self.fresh_counter += 1;
         let name = format!("__{}_{}", prefix, self.fresh_counter);
         self.allowed_symbols.insert(name.clone());
-        self.declared_vars.insert(name.clone());
         name
     }
 
-    pub fn decompose_euclid(
-        &mut self,
-        smt_term: &str,
-        key_repr: &str,
-        divisor: i64,
-    ) -> Result<(String, String), String> {
-        if divisor <= 0 {
-            return Err(format!("Non-positive Euclidean divisor {}", divisor));
-        }
-        let key = (key_repr.to_string(), divisor);
-        if let Some(pair) = self.euclid_cache.get(&key) {
-            return Ok(pair.clone());
-        }
-        let q = self.fresh_var(&format!("q_{}", divisor));
-        let r = self.fresh_var(&format!("r_{}", divisor));
-        self.assertions.push(format!(
-            "(= {} (+ (* {} {}) {}))",
-            smt_term,
-            smt_int(divisor),
-            q,
-            r
+    pub fn fresh_bounded_var(&mut self, prefix: &str, lo: i64, hi: i64) -> String {
+        let name = self.fresh_var(prefix);
+        self.set_var_bounds(&name, lo, hi);
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Ge,
+            SymExpr::Var(name.clone()),
+            SymExpr::Const(lo),
         ));
-        self.assertions.push(format!("(>= {} 0)", r));
-        self.assertions
-            .push(format!("(< {} {})", r, smt_int(divisor)));
-        self.euclid_cache.insert(key, (q.clone(), r.clone()));
-        Ok((q, r))
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Le,
+            SymExpr::Var(name.clone()),
+            SymExpr::Const(hi),
+        ));
+        name
     }
 
-    pub fn decompose_sym_euclid(
+    pub fn declare_bounded_var(&mut self, name: &str, lo: i64, hi: i64) -> String {
+        let v = self.declare_var(name);
+        self.set_var_bounds(name, lo, hi);
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Ge,
+            SymExpr::Var(v.clone()),
+            SymExpr::Const(lo),
+        ));
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Le,
+            SymExpr::Var(v.clone()),
+            SymExpr::Const(hi),
+        ));
+        v
+    }
+
+    pub fn add_constraint(&mut self, cond: BoolExpr) {
+        match cond {
+            BoolExpr::Lit(true) => {}
+            BoolExpr::Lit(false) => {
+                self.domain_empty = true;
+                self.exec_constraints.push(BoolExpr::Lit(false));
+            }
+            other => self.exec_constraints.push(other),
+        }
+    }
+
+    pub fn bind_exec_domain(
         &mut self,
-        num_e: &SymExpr,
-        den_e: &SymExpr,
-    ) -> Result<(String, String), String> {
-        if let SymExpr::Const(d) = den_e {
-            let ns = self.lower_sym(num_e)?;
-            return self.decompose_euclid(&ns, &format!("{:?}", num_e), *d);
+        arch: &HardwareSpec,
+        kernel: &AnalyzedKernel,
+        active_loops: &[usize],
+    ) -> Result<(), String> {
+        let has_nd_grid = self.contract.has_nd_grid();
+        let bdim_e = if has_nd_grid {
+            SymExpr::Const(1)
+        } else {
+            parse_contract_expr(&self.contract.block_dim_expr)?
+        };
+        let bdim_bounds = self.infer_bounds(&bdim_e);
+        let bid = self.declare_var("block_idx");
+        if let Some((_, hi)) = bdim_bounds {
+            self.set_var_bounds_i128("block_idx", 0, (hi - 1).max(0));
         }
-        let key = (format!("{:?}", num_e), format!("{:?}", den_e));
-        if let Some(pair) = self.sym_euclid_cache.get(&key) {
-            return Ok(pair.clone());
+        let max_tid = (self.contract.threads_per_block - 1).max(0);
+        let tid = self.declare_var("tid");
+        self.set_var_bounds("tid", 0, max_tid);
+
+        let sub_cap = arch.sub_cores_per_core.max(1);
+        let sub_id = self.declare_var("sub_block_idx");
+        self.set_var_bounds("sub_block_idx", 0, (sub_cap - 1).max(0));
+
+        self.add_constraint(BoolExpr::cmp(CmpOp::Ge, bdim_e.clone(), SymExpr::Const(1)));
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Ge,
+            SymExpr::Var(bid.clone()),
+            SymExpr::Const(0),
+        ));
+        self.add_constraint(BoolExpr::cmp(CmpOp::Lt, SymExpr::Var(bid), bdim_e));
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Ge,
+            SymExpr::Var(tid.clone()),
+            SymExpr::Const(0),
+        ));
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Lt,
+            SymExpr::Var(tid),
+            SymExpr::Const(self.contract.threads_per_block),
+        ));
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Ge,
+            SymExpr::Var(sub_id.clone()),
+            SymExpr::Const(0),
+        ));
+        self.add_constraint(BoolExpr::cmp(
+            CmpOp::Lt,
+            SymExpr::Var(sub_id),
+            SymExpr::Const(sub_cap),
+        ));
+
+        if has_nd_grid {
+            let axes = [
+                ("ctaid_x", Some(self.contract.grid_x_expr())),
+                ("ctaid_y", self.contract.grid_y_expr()),
+                ("ctaid_z", self.contract.grid_z_expr()),
+            ];
+            for (cvar, gopt) in axes {
+                let ge = match gopt {
+                    Some(gs) => parse_contract_expr(gs)?,
+                    None => SymExpr::Const(1),
+                };
+                let g_bounds = self.infer_bounds(&ge);
+                let cv = self.declare_var(cvar);
+                if let Some((_, hi)) = g_bounds {
+                    self.set_var_bounds_i128(cvar, 0, (hi - 1).max(0));
+                }
+                self.add_constraint(BoolExpr::cmp(CmpOp::Ge, ge.clone(), SymExpr::Const(1)));
+                self.add_constraint(BoolExpr::cmp(
+                    CmpOp::Ge,
+                    SymExpr::Var(cv.clone()),
+                    SymExpr::Const(0),
+                ));
+                self.add_constraint(BoolExpr::cmp(CmpOp::Lt, SymExpr::Var(cv), ge));
+            }
         }
-        let num_s = self.lower_sym(num_e)?;
-        let den_s = self.lower_sym(den_e)?;
-        let (n_lo, n_hi) = self.infer_bounds(num_e).ok_or_else(|| {
-            format!("Unbounded numerator in symbolic division: {:?}", num_e)
-        })?;
-        let q = self.fresh_var("sym_q");
-        let r = self.fresh_var("sym_r");
-        let q_lo = if n_lo >= 0 { 0 } else { n_lo.min(-n_hi) };
-        let q_hi = n_hi.abs().max(n_lo.abs());
-        self.set_var_bounds_i128(&q, q_lo, q_hi);
-        let q_expr = SymExpr::Var(q.clone());
-        let prod_s = self.mccormick_product(&q_expr, den_e, &q, &den_s)?;
-        self.assertions.push(format!("(>= {} 1)", den_s));
-        self.assertions
-            .push(format!("(= {} (+ {} {}))", num_s, prod_s, r));
-        self.assertions.push(format!("(>= {} 0)", r));
-        self.assertions.push(format!("(< {} {})", r, den_s));
-        self.assertions
-            .push(format!("(>= {} {})", q, smt_i128(q_lo)));
-        self.assertions
-            .push(format!("(<= {} {})", q, smt_i128(q_hi)));
-        self.sym_euclid_cache.insert(key, (q.clone(), r.clone()));
-        Ok((q, r))
+
+        for &lp_idx in active_loops {
+            if let Some(lp) = kernel.loops.get(lp_idx) {
+                let t_bounds = self.infer_bounds(&lp.trip_count);
+                let iv = self.declare_var(&lp.iv_name);
+                if let Some((_, hi)) = t_bounds {
+                    self.set_var_bounds_i128(&lp.iv_name, 0, (hi - 1).max(0));
+                }
+                self.add_constraint(BoolExpr::cmp(
+                    CmpOp::Ge,
+                    SymExpr::Var(iv.clone()),
+                    SymExpr::Const(0),
+                ));
+                self.add_constraint(BoolExpr::cmp(
+                    CmpOp::Lt,
+                    SymExpr::Var(iv),
+                    lp.trip_count.clone(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn infer_bounds(&self, expr: &SymExpr) -> Option<(i128, i128)> {
@@ -390,6 +500,14 @@ impl<'a> SmtContext<'a> {
                     }
                     (_, Some((rlo, rhi))) if rlo >= 0 => Some((0, rhi)),
                     (Some((llo, lhi)), _) if llo >= 0 => Some((0, lhi)),
+                    (Some((llo, lhi)), Some((rlo, rhi)))
+                        if llo >= BV_SAFE_LO
+                            && rlo >= BV_SAFE_LO
+                            && lhi <= BV_SAFE_HI
+                            && rhi <= BV_SAFE_HI =>
+                    {
+                        Some((BV_SAFE_LO, BV_SAFE_HI))
+                    }
                     _ => None,
                 }
             }
@@ -409,6 +527,12 @@ impl<'a> SmtContext<'a> {
                         }
                     };
                     Some((llo.max(rlo), p2_cap.min(lhi.saturating_add(rhi))))
+                } else if llo >= BV_SAFE_LO
+                    && rlo >= BV_SAFE_LO
+                    && lhi <= BV_SAFE_HI
+                    && rhi <= BV_SAFE_HI
+                {
+                    Some((BV_SAFE_LO, BV_SAFE_HI))
                 } else {
                     None
                 }
@@ -429,6 +553,12 @@ impl<'a> SmtContext<'a> {
                         }
                     };
                     Some((0, p2_cap.min(lhi.saturating_add(rhi))))
+                } else if llo >= BV_SAFE_LO
+                    && rlo >= BV_SAFE_LO
+                    && lhi <= BV_SAFE_HI
+                    && rhi <= BV_SAFE_HI
+                {
+                    Some((BV_SAFE_LO, BV_SAFE_HI))
                 } else {
                     None
                 }
@@ -540,1402 +670,1432 @@ impl<'a> SmtContext<'a> {
         }
     }
 
-    pub fn possible_nonzero_bits(&self, expr: &SymExpr) -> Option<u64> {
-        let (lo, hi) = self.infer_bounds(expr)?;
-        if lo < 0 {
-            return None;
+    pub fn eval_static_bool(&self, bexpr: &BoolExpr) -> Option<bool> {
+        match bexpr {
+            BoolExpr::Lit(v) => Some(*v),
+            BoolExpr::Not(a) => self.eval_static_bool(a).map(|v| !v),
+            BoolExpr::And(l, r) => {
+                let lv = self.eval_static_bool(l);
+                let rv = self.eval_static_bool(r);
+                if lv == Some(false) || rv == Some(false) {
+                    Some(false)
+                } else if lv == Some(true) && rv == Some(true) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            BoolExpr::Or(l, r) => {
+                let lv = self.eval_static_bool(l);
+                let rv = self.eval_static_bool(r);
+                if lv == Some(true) || rv == Some(true) {
+                    Some(true)
+                } else if lv == Some(false) && rv == Some(false) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BoolExpr::Xor(l, r) => {
+                let lv = self.eval_static_bool(l)?;
+                let rv = self.eval_static_bool(r)?;
+                Some(lv ^ rv)
+            }
+            BoolExpr::Cmp { op, lhs, rhs } => {
+                if let (SymExpr::Mod(inner, d), SymExpr::Const(0))
+                | (SymExpr::Const(0), SymExpr::Mod(inner, d)) = (lhs.strip_narrow(), rhs.strip_narrow())
+                {
+                    if *d > 0 {
+                        let divisible_by_dim = match inner.strip_narrow() {
+                            SymExpr::Var(vn) => self
+                                .contract
+                                .dims
+                                .get(vn)
+                                .is_some_and(|db| db.divisible_by > 1 && db.divisible_by % *d == 0),
+                            _ => false,
+                        };
+                        let pow2_aligned =
+                            (*d as u64).is_power_of_two() && self.known_pow2_align(inner) >= *d;
+                        if divisible_by_dim || pow2_aligned {
+                            return match op {
+                                CmpOp::Eq | CmpOp::Le | CmpOp::Ge => Some(true),
+                                CmpOp::Ne | CmpOp::Lt | CmpOp::Gt => Some(false),
+                            };
+                        }
+                    }
+                }
+                let diff = cancel_affine_difference(lhs, rhs);
+                let (d_lo, d_hi) = self.infer_bounds(&diff)?;
+                match op {
+                    CmpOp::Eq => {
+                        if d_lo == 0 && d_hi == 0 {
+                            Some(true)
+                        } else if d_hi < 0 || d_lo > 0 {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    CmpOp::Ne => {
+                        if d_hi < 0 || d_lo > 0 {
+                            Some(true)
+                        } else if d_lo == 0 && d_hi == 0 {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    CmpOp::Lt => {
+                        if d_hi < 0 {
+                            Some(true)
+                        } else if d_lo >= 0 {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    CmpOp::Le => {
+                        if d_hi <= 0 {
+                            Some(true)
+                        } else if d_lo > 0 {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    CmpOp::Gt => {
+                        if d_lo > 0 {
+                            Some(true)
+                        } else if d_hi <= 0 {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    CmpOp::Ge => {
+                        if d_lo >= 0 {
+                            Some(true)
+                        } else if d_hi < 0 {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => None,
         }
-        let range_mask = if hi == 0 {
-            0u64
-        } else if hi < (1i128 << 62) {
-            (((hi as u64) + 1).next_power_of_two()) - 1
-        } else {
-            !0u64
+    }
+
+    pub fn footprints_provably_disjoint(
+        &self,
+        lo1: &SymExpr,
+        hi1: &SymExpr,
+        lo2: &SymExpr,
+        hi2: &SymExpr,
+    ) -> bool {
+        if let (Some((_, max_hi1)), Some((min_lo2, _))) =
+            (self.infer_bounds(hi1), self.infer_bounds(lo2))
+        {
+            if max_hi1 <= min_lo2 {
+                return true;
+            }
+        }
+        if let (Some((_, max_hi2)), Some((min_lo1, _))) =
+            (self.infer_bounds(hi2), self.infer_bounds(lo1))
+        {
+            if max_hi2 <= min_lo1 {
+                return true;
+            }
+        }
+        if let Some((diff_lo, _)) = self.infer_bounds(&cancel_affine_difference(lo2, hi1)) {
+            if diff_lo >= 0 {
+                return true;
+            }
+        }
+        if let Some((diff_lo, _)) = self.infer_bounds(&cancel_affine_difference(lo1, hi2)) {
+            if diff_lo >= 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_unconstrained_sym(&self, expr: &SymExpr) -> Option<String> {
+        match expr {
+            SymExpr::Const(_) | SymExpr::UnknownVal(_) => None,
+            SymExpr::Var(n) => self
+                .scalar_exprs
+                .get(n)
+                .and_then(|se| self.find_unconstrained_sym(se)),
+            SymExpr::NarrowCast { expr: inner, .. } => self.find_unconstrained_sym(inner),
+            SymExpr::UninterpretedLoad { tensor, index } => {
+                let has_dom = self
+                    .contract
+                    .tensors
+                    .get(tensor)
+                    .and_then(|tb| tb.index_domain.as_ref())
+                    .is_some();
+                if !has_dom {
+                    Some(tensor.clone())
+                } else {
+                    self.find_unconstrained_sym(index)
+                }
+            }
+            SymExpr::Add(l, r)
+            | SymExpr::Sub(l, r)
+            | SymExpr::Mul(l, r)
+            | SymExpr::SymDiv(l, r)
+            | SymExpr::SymMod(l, r)
+            | SymExpr::BitAnd(l, r)
+            | SymExpr::BitOr(l, r)
+            | SymExpr::BitXor(l, r)
+            | SymExpr::BitShl(l, r)
+            | SymExpr::BitShr(l, r) => self
+                .find_unconstrained_sym(l)
+                .or_else(|| self.find_unconstrained_sym(r)),
+            SymExpr::FloorDiv(n, _)
+            | SymExpr::CeilDiv(n, _)
+            | SymExpr::Mod(n, _)
+            | SymExpr::AlignUp(n, _) => self.find_unconstrained_sym(n),
+            SymExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => self
+                .find_unconstrained_bool(cond)
+                .or_else(|| self.find_unconstrained_sym(then_val))
+                .or_else(|| self.find_unconstrained_sym(else_val)),
+        }
+    }
+
+    fn find_unconstrained_bool(&self, bexpr: &BoolExpr) -> Option<String> {
+        match bexpr {
+            BoolExpr::Lit(_) | BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => None,
+            BoolExpr::Not(a) => self.find_unconstrained_bool(a),
+            BoolExpr::And(l, r) | BoolExpr::Or(l, r) | BoolExpr::Xor(l, r) => self
+                .find_unconstrained_bool(l)
+                .or_else(|| self.find_unconstrained_bool(r)),
+            BoolExpr::Cmp { lhs, rhs, .. } => self
+                .find_unconstrained_sym(lhs)
+                .or_else(|| self.find_unconstrained_sym(rhs)),
+        }
+    }
+
+    fn find_any_unconstrained_in_env(&self) -> Option<String> {
+        for c in &self.exec_constraints {
+            if let Some(t) = self.find_unconstrained_bool(c) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn collect_expanded_sym_vars(&self, expr: &SymExpr, out: &mut BTreeSet<String>) {
+        let mut raw = BTreeSet::new();
+        collect_sym_vars(expr, &mut raw);
+        let mut stack: Vec<String> = raw.into_iter().collect();
+        while let Some(v) = stack.pop() {
+            if out.insert(v.clone()) {
+                if let Some(se) = self.scalar_exprs.get(&v) {
+                    let mut sub = BTreeSet::new();
+                    collect_sym_vars(se, &mut sub);
+                    for sv in sub {
+                        if !out.contains(&sv) {
+                            stack.push(sv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_expanded_bool_vars(&self, bexpr: &BoolExpr, out: &mut BTreeSet<String>) {
+        let mut raw = BTreeSet::new();
+        collect_bool_vars(bexpr, &mut raw);
+        let mut stack: Vec<String> = raw.into_iter().collect();
+        while let Some(v) = stack.pop() {
+            if out.insert(v.clone()) {
+                if let Some(se) = self.scalar_exprs.get(&v) {
+                    let mut sub = BTreeSet::new();
+                    collect_sym_vars(se, &mut sub);
+                    for sv in sub {
+                        if !out.contains(&sv) {
+                            stack.push(sv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_active_base_constraints<M>(
+        &self,
+        chunk: &[&BatchObligation<M>],
+        include_all_dims: bool,
+    ) -> Vec<BoolExpr> {
+        let mut used = BTreeSet::new();
+        for ec in &self.exec_constraints {
+            self.collect_expanded_bool_vars(ec, &mut used);
+        }
+        for ob in chunk {
+            self.collect_expanded_bool_vars(&ob.guard, &mut used);
+            self.collect_expanded_bool_vars(&ob.violation, &mut used);
+            for (_, pe) in &ob.probe_exprs {
+                self.collect_expanded_sym_vars(pe, &mut used);
+            }
+        }
+        let mut out = Vec::new();
+        for d_name in &self.contract.dim_order {
+            if include_all_dims || used.contains(d_name) {
+                if let Some(dcs) = self.dim_constraints.get(d_name) {
+                    out.extend(dcs.iter().cloned());
+                }
+            }
+        }
+        out.extend(self.exec_constraints.iter().cloned());
+        out
+    }
+
+    fn sym_bv64_profile(&self, expr: &SymExpr) -> (bool, bool) {
+        let Some((lo, hi)) = self.infer_bounds(expr) else {
+            return (false, false);
         };
-        let tz = self.known_pow2_align(expr).trailing_zeros().min(63);
-        let align_mask = (!0u64).checked_shl(tz).map_or(0, |v| v);
-        let base_mask = range_mask & align_mask;
-        let structural = match expr.strip_narrow() {
-            SymExpr::Const(v) if *v >= 0 => *v as u64,
+        if lo < BV_SAFE_LO || hi > BV_SAFE_HI {
+            return (false, false);
+        }
+        match expr {
+            SymExpr::Const(_) => (false, true),
             SymExpr::Var(n) => {
                 if let Some(se) = self.scalar_exprs.get(n) {
-                    self.possible_nonzero_bits(se).map_or(base_mask, |m| m)
+                    self.sym_bv64_profile(se)
                 } else {
-                    base_mask
+                    (false, self.allowed_symbols.contains(n) || n.starts_with("__f2i_"))
                 }
             }
-            SymExpr::Add(a, b) => {
-                match (self.possible_nonzero_bits(a), self.possible_nonzero_bits(b)) {
-                    (Some(ma), Some(mb)) if (ma & mb) == 0 => ma | mb,
-                    _ => base_mask,
-                }
-            }
-            SymExpr::BitAnd(a, b) => {
-                match (self.possible_nonzero_bits(a), self.possible_nonzero_bits(b)) {
-                    (Some(ma), Some(mb)) => ma & mb,
-                    (Some(m), None) | (None, Some(m)) => m & base_mask,
-                    (None, None) => base_mask,
-                }
-            }
-            SymExpr::BitOr(a, b) | SymExpr::BitXor(a, b) => {
-                match (self.possible_nonzero_bits(a), self.possible_nonzero_bits(b)) {
-                    (Some(ma), Some(mb)) => ma | mb,
-                    _ => base_mask,
-                }
-            }
-            SymExpr::Mul(a, b) => match (a.strip_narrow(), b.strip_narrow()) {
-                (inner, SymExpr::Const(sc)) | (SymExpr::Const(sc), inner)
-                    if *sc > 0 && (*sc as u64).is_power_of_two() =>
-                {
-                    let sh = sc.unsigned_abs().trailing_zeros().min(63);
-                    match self.possible_nonzero_bits(inner) {
-                        Some(mi) => mi.checked_shl(sh).map_or(0, |v| v),
-                        None => base_mask,
-                    }
-                }
-                _ => base_mask,
-            },
-            SymExpr::FloorDiv(n, d) if *d > 0 && (*d as u64).is_power_of_two() => {
-                let sh = d.unsigned_abs().trailing_zeros().min(63);
-                match self.possible_nonzero_bits(n) {
-                    Some(mn) => mn >> sh,
-                    None => base_mask,
-                }
-            }
-            _ => base_mask,
-        };
-        Some(structural & base_mask)
-    }
-
-    fn decompose_bits(&mut self, term: &str, lo_bit: u32, hi_bit: u32) -> Vec<String> {
-        let key = (term.to_string(), lo_bit, hi_bit);
-        if let Some(existing) = self.bits_cache.get(&key) {
-            return existing.clone();
-        }
-        let mut bits = Vec::with_capacity((hi_bit - lo_bit) as usize);
-        let mut sum_terms = Vec::with_capacity((hi_bit - lo_bit) as usize);
-        for k in lo_bit..hi_bit {
-            let bv = self.fresh_var(&format!("bit_{}", k));
-            self.set_var_bounds(&bv, 0, 1);
-            self.assertions.push(format!("(>= {} 0)", bv));
-            self.assertions.push(format!("(<= {} 1)", bv));
-            let weight = 1i64 << k;
-            if weight == 1 {
-                sum_terms.push(bv.clone());
-            } else {
-                sum_terms.push(format!("(* {} {})", smt_int(weight), bv));
-            }
-            bits.push(bv);
-        }
-        let rhs_sum = if sum_terms.is_empty() {
-            "0".to_string()
-        } else if sum_terms.len() == 1 {
-            sum_terms[0].clone()
-        } else {
-            format!("(+ {})", sum_terms.join(" "))
-        };
-        self.assertions.push(format!("(= {} {})", term, rhs_sum));
-        self.bits_cache.insert(key, bits.clone());
-        bits
-    }
-
-    fn try_lower_exact_bitwise(
-        &mut self,
-        kind: BitOpKind,
-        l: &SymExpr,
-        r: &SymExpr,
-        ls: &str,
-        rs: &str,
-        cache_key: &str,
-    ) -> Result<Option<String>, String> {
-        let bl = self.infer_bounds(l);
-        let br = self.infer_bounds(r);
-        let (llo, lhi, rlo, rhi) = match (bl, br) {
-            (Some((a0, a1)), Some((b0, b1))) if a0 >= 0 && b0 >= 0 => (a0, a1, b0, b1),
-            _ => return Ok(None),
-        };
-
-        if lhi == 0 {
-            let res = match kind {
-                BitOpKind::And => "0".to_string(),
-                BitOpKind::Or | BitOpKind::Xor => rs.to_string(),
-                _ => return Ok(None),
-            };
-            return Ok(Some(res));
-        }
-        if rhi == 0 {
-            let res = match kind {
-                BitOpKind::And => "0".to_string(),
-                BitOpKind::Or | BitOpKind::Xor => ls.to_string(),
-                _ => return Ok(None),
-            };
-            return Ok(Some(res));
-        }
-
-        if let (Some(ml), Some(mr)) = (self.possible_nonzero_bits(l), self.possible_nonzero_bits(r)) {
-            if (ml & mr) == 0 {
-                let res = match kind {
-                    BitOpKind::And => "0".to_string(),
-                    BitOpKind::Or | BitOpKind::Xor => format!("(+ {} {})", ls, rs),
-                    _ => return Ok(None),
-                };
-                return Ok(Some(res));
-            }
-        }
-
-        let align_l = self.known_pow2_align(l);
-        let align_r = self.known_pow2_align(r);
-        if align_l >= 2 && rhi < i128::from(align_l) {
-            let res = match kind {
-                BitOpKind::And => "0".to_string(),
-                BitOpKind::Or | BitOpKind::Xor => format!("(+ {} {})", ls, rs),
-                _ => return Ok(None),
-            };
-            return Ok(Some(res));
-        }
-        if align_r >= 2 && lhi < i128::from(align_r) {
-            let res = match kind {
-                BitOpKind::And => "0".to_string(),
-                BitOpKind::Or | BitOpKind::Xor => format!("(+ {} {})", ls, rs),
-                _ => return Ok(None),
-            };
-            return Ok(Some(res));
-        }
-
-        let (a_expr, b_expr, a_s, b_s, _alo, ahi, _blo, bhi) = if rhi <= lhi {
-            (l, r, ls, rs, llo, lhi, rlo, rhi)
-        } else {
-            (r, l, rs, ls, rlo, rhi, llo, lhi)
-        };
-
-        if bhi >= (1i128 << 16) {
-            return Ok(None);
-        }
-        let common_align = self.known_pow2_align(a_expr).min(self.known_pow2_align(b_expr));
-        let lo_bit = common_align.trailing_zeros().min(15);
-        let mut hi_bit = lo_bit + 1;
-        while hi_bit <= 16 && (1i128 << hi_bit) <= bhi {
-            hi_bit += 1;
-        }
-        if hi_bit > 16 || hi_bit - lo_bit > 12 {
-            return Ok(None);
-        }
-
-        let tile = 1i64 << hi_bit;
-        let c_a = self.canonicalize_factor(a_s);
-        let c_b = self.canonicalize_factor(b_s);
-        let (q_a, rem_a) = if ahi < i128::from(tile) {
-            ("0".to_string(), c_a.clone())
-        } else {
-            self.decompose_euclid(&c_a, &format!("bw_euclid_{}_{}", hi_bit, c_a), tile)?
-        };
-        let a_bits = self.decompose_bits(&rem_a, lo_bit, hi_bit);
-        let b_bits = self.decompose_bits(&c_b, lo_bit, hi_bit);
-
-        let mut bit_terms = Vec::with_capacity((hi_bit - lo_bit) as usize + 1);
-        if matches!(kind, BitOpKind::Or | BitOpKind::Xor) && q_a != "0" {
-            bit_terms.push(format!("(* {} {})", smt_int(tile), q_a));
-        }
-        for idx in 0..a_bits.len() {
-            let k = lo_bit + (idx as u32);
-            let ab = &a_bits[idx];
-            let bb = &b_bits[idx];
-            let and_v = self.fresh_var("bw_and");
-            self.set_var_bounds(&and_v, 0, 1);
-            self.assertions.push(format!("(>= {} 0)", and_v));
-            self.assertions.push(format!("(<= {} 1)", and_v));
-            self.assertions.push(format!("(<= {} {})", and_v, ab));
-            self.assertions.push(format!("(<= {} {})", and_v, bb));
-            self.assertions
-                .push(format!("(>= {} (- (+ {} {}) 1))", and_v, ab, bb));
-            let bit_expr = match kind {
-                BitOpKind::And => and_v,
-                BitOpKind::Or => format!("(- (+ {} {}) {})", ab, bb, and_v),
-                BitOpKind::Xor => format!("(- (+ {} {}) (* 2 {}))", ab, bb, and_v),
-                _ => return Ok(None),
-            };
-            let weight = 1i64 << k;
-            if weight == 1 {
-                bit_terms.push(bit_expr);
-            } else {
-                bit_terms.push(format!("(* {} {})", smt_int(weight), bit_expr));
-            }
-        }
-        let sum_s = if bit_terms.is_empty() {
-            "0".to_string()
-        } else if bit_terms.len() == 1 {
-            bit_terms[0].clone()
-        } else {
-            format!("(+ {})", bit_terms.join(" "))
-        };
-        let v = self.fresh_var("bw_exact");
-        let full_expr = match kind {
-            BitOpKind::And => SymExpr::BitAnd(Box::new(l.clone()), Box::new(r.clone())),
-            BitOpKind::Or => SymExpr::BitOr(Box::new(l.clone()), Box::new(r.clone())),
-            BitOpKind::Xor => SymExpr::BitXor(Box::new(l.clone()), Box::new(r.clone())),
-            _ => return Ok(None),
-        };
-        if let Some((lo, hi)) = self.infer_bounds(&full_expr) {
-            self.set_var_bounds_i128(&v, lo, hi);
-        }
-        self.assertions.push(format!("(= {} {})", v, sum_s));
-        self.term_alias.insert(cache_key.to_string(), v.clone());
-        Ok(Some(v))
-    }
-
-    pub fn bind_exec_domain(
-        &mut self,
-        arch: &HardwareSpec,
-        kernel: &AnalyzedKernel,
-        active_loops: &[usize],
-    ) -> Result<(), String> {
-        let has_nd_grid = self.contract.has_nd_grid();
-        let bdim_e = if has_nd_grid {
-            SymExpr::Const(1)
-        } else {
-            parse_contract_expr(&self.contract.block_dim_expr)?
-        };
-        let bdim_bounds = self.infer_bounds(&bdim_e);
-        let bdim_s = self.lower_sym(&bdim_e)?;
-        let bid = self.declare_var("block_idx");
-        if let Some((_, hi)) = bdim_bounds {
-            self.set_var_bounds_i128("block_idx", 0, (hi - 1).max(0));
-        }
-        let tid = self.declare_var("tid");
-        self.set_var_bounds("tid", 0, (self.contract.threads_per_block - 1).max(0));
-        let sub_id = self.declare_var("sub_block_idx");
-        self.set_var_bounds("sub_block_idx", 0, (arch.sub_cores_per_core - 1).max(0));
-
-        self.assertions.push(format!("(>= {} 1)", bdim_s));
-        self.assertions.push(format!("(>= {} 0)", bid));
-        self.assertions.push(format!("(< {} {})", bid, bdim_s));
-        self.assertions.push(format!("(>= {} 0)", tid));
-        self.assertions.push(format!(
-            "(< {} {})",
-            tid,
-            smt_int(self.contract.threads_per_block)
-        ));
-        self.assertions.push(format!("(>= {} 0)", sub_id));
-        self.assertions.push(format!(
-            "(< {} {})",
-            sub_id,
-            smt_int(arch.sub_cores_per_core.max(1))
-        ));
-
-        if has_nd_grid {
-            let axes = [
-                ("ctaid_x", Some(self.contract.grid_x_expr())),
-                ("ctaid_y", self.contract.grid_y_expr()),
-                ("ctaid_z", self.contract.grid_z_expr()),
-            ];
-            for (cvar, gopt) in axes {
-                let ge = match gopt {
-                    Some(gs) => parse_contract_expr(gs)?,
-                    None => SymExpr::Const(1),
-                };
-                let g_bounds = self.infer_bounds(&ge);
-                let cv = self.declare_var(cvar);
-                if let Some((_, hi)) = g_bounds {
-                    self.set_var_bounds_i128(cvar, 0, (hi - 1).max(0));
-                }
-                let gs = self.lower_sym(&ge)?;
-                self.assertions.push(format!("(>= {} 1)", gs));
-                self.assertions.push(format!("(>= {} 0)", cv));
-                self.assertions.push(format!("(< {} {})", cv, gs));
-            }
-        }
-
-        for &lp_idx in active_loops {
-            if let Some(lp) = kernel.loops.get(lp_idx) {
-                let t_bounds = self.infer_bounds(&lp.trip_count);
-                let iv = self.declare_var(&lp.iv_name);
-                if let Some((_, hi)) = t_bounds {
-                    self.set_var_bounds_i128(&lp.iv_name, 0, (hi - 1).max(0));
-                }
-                let trip_s = self.lower_sym(&lp.trip_count)?;
-                self.assertions.push(format!("(>= {} 0)", iv));
-                self.assertions.push(format!("(< {} {})", iv, trip_s));
-            }
-        }
-        Ok(())
-    }
-
-    fn canonicalize_factor(&mut self, smt_term: &str) -> String {
-        let mut cur = smt_term.to_string();
-        for _ in 0..4 {
-            if let Some(mapped) = self.term_alias.get(&cur) {
-                cur = mapped.clone();
-            } else {
-                break;
-            }
-        }
-        if cur.starts_with('(') {
-            let alias = self.fresh_var("lin_fac");
-            self.assertions.push(format!("(= {} {})", alias, cur));
-            self.term_alias.insert(cur, alias.clone());
-            return alias;
-        }
-        cur
-    }
-
-    fn mccormick_product(
-        &mut self,
-        lhs_e: &SymExpr,
-        rhs_e: &SymExpr,
-        lhs_s: &str,
-        rhs_s: &str,
-    ) -> Result<String, String> {
-        let c_lhs = self.canonicalize_factor(lhs_s);
-        let c_rhs = self.canonicalize_factor(rhs_s);
-        let key = (c_lhs.clone(), c_rhs.clone());
-        let rev_key = (c_rhs.clone(), c_lhs.clone());
-        if let Some(p) = self.prod_cache.get(&key) {
-            return Ok(p.clone());
-        }
-        if let Some(p) = self.prod_cache.get(&rev_key) {
-            return Ok(p.clone());
-        }
-        let (x_lo, x_hi) = self.infer_bounds(lhs_e).ok_or_else(|| {
-            format!("Unbounded symbolic product: {:?} * {:?}", lhs_e, rhs_e)
-        })?;
-        let (y_lo, y_hi) = self.infer_bounds(rhs_e).ok_or_else(|| {
-            format!("Unbounded symbolic product: {:?} * {:?}", lhs_e, rhs_e)
-        })?;
-
-        let p = self.fresh_var("mccormick_prod");
-        let p_xlo_ylo = x_lo.checked_mul(y_lo).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
-        })?;
-        let p_xhi_yhi = x_hi.checked_mul(y_hi).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
-        })?;
-        let p_xhi_ylo = x_hi.checked_mul(y_lo).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
-        })?;
-        let p_xlo_yhi = x_lo.checked_mul(y_hi).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
-        })?;
-
-        let p_lo = p_xlo_ylo
-            .min(p_xhi_yhi)
-            .min(p_xhi_ylo)
-            .min(p_xlo_yhi);
-        let p_hi = p_xlo_ylo
-            .max(p_xhi_yhi)
-            .max(p_xhi_ylo)
-            .max(p_xlo_yhi);
-        self.set_var_bounds_i128(&p, p_lo, p_hi);
-        self.assertions
-            .push(format!("(>= {} {})", p, smt_i128(p_lo)));
-        self.assertions
-            .push(format!("(<= {} {})", p, smt_i128(p_hi)));
-
-        self.assertions.push(format!(
-            "(>= {} (- (+ (* {} {}) (* {} {})) {}))",
-            p,
-            smt_i128(x_lo),
-            c_rhs,
-            smt_i128(y_lo),
-            c_lhs,
-            smt_i128(p_xlo_ylo)
-        ));
-        self.assertions.push(format!(
-            "(>= {} (- (+ (* {} {}) (* {} {})) {}))",
-            p,
-            smt_i128(x_hi),
-            c_rhs,
-            smt_i128(y_hi),
-            c_lhs,
-            smt_i128(p_xhi_yhi)
-        ));
-        self.assertions.push(format!(
-            "(<= {} (- (+ (* {} {}) (* {} {})) {}))",
-            p,
-            smt_i128(x_hi),
-            c_rhs,
-            smt_i128(y_lo),
-            c_lhs,
-            smt_i128(p_xhi_ylo)
-        ));
-        self.assertions.push(format!(
-            "(<= {} (- (+ (* {} {}) (* {} {})) {}))",
-            p,
-            smt_i128(x_lo),
-            c_rhs,
-            smt_i128(y_hi),
-            c_lhs,
-            smt_i128(p_xlo_yhi)
-        ));
-
-        self.bilinear_obligations
-            .push((p.clone(), c_lhs, c_rhs));
-        self.prod_cache.insert(key, p.clone());
-        Ok(p)
-    }
-
-    pub fn lower_sym(&mut self, expr: &SymExpr) -> Result<String, String> {
-        match expr {
-            SymExpr::Const(v) => Ok(smt_int(*v)),
-            SymExpr::Var(n) => {
-                if n.starts_with("__f2i_") {
-                    let had_bounds = self.var_bounds.contains_key(n);
-                    let v = self.declare_var(n);
-                    if !had_bounds {
-                        let i32_max = i128::from(i32::MAX);
-                        self.set_var_bounds_i128(n, 0, i32_max);
-                        self.assertions.push(format!("(>= {} 0)", v));
-                        self.assertions.push(format!("(<= {} {})", v, smt_i128(i32_max)));
-                    }
-                    return Ok(v);
-                }
-                if let Some(se) = self.scalar_exprs.get(n).cloned() {
-                    return self.lower_sym(&se);
-                }
-                if !self.allowed_symbols.contains(n) {
-                    return Err(format!(
-                        "Unbound symbolic identifier '{}' outside closed contract environment",
-                        n
-                    ));
-                }
-                Ok(self.declare_var(n))
-            }
-            SymExpr::Add(l, r) => {
-                let ls = self.lower_sym(l)?;
-                let rs = self.lower_sym(r)?;
-                Ok(format!("(+ {} {})", ls, rs))
-            }
-            SymExpr::Sub(l, r) => {
-                let ls = self.lower_sym(l)?;
-                let rs = self.lower_sym(r)?;
-                Ok(format!("(- {} {})", ls, rs))
+            SymExpr::NarrowCast { expr: inner, .. } => self.sym_bv64_profile(inner),
+            SymExpr::Add(l, r) | SymExpr::Sub(l, r) => {
+                let (hl, okl) = self.sym_bv64_profile(l);
+                let (hr, okr) = self.sym_bv64_profile(r);
+                (hl || hr, okl && okr)
             }
             SymExpr::Mul(l, r) => {
-                let ul = match l.as_ref() {
-                    SymExpr::Var(vn) => self.scalar_exprs.get(vn).cloned().map(Box::new),
-                    _ => None,
+                let (hl, okl) = self.sym_bv64_profile(l);
+                let (hr, okr) = self.sym_bv64_profile(r);
+                if !okl || !okr {
+                    return (hl || hr, false);
+                }
+                let bl = self.infer_bounds(l);
+                let br = self.infer_bounds(r);
+                let small_factors = match (bl, br) {
+                    (Some((l0, l1)), Some((r0, r1))) => {
+                        l0 == l1
+                            || r0 == r1
+                            || ((l1 - l0) <= (1i128 << 16) && (r1 - r0) <= (1i128 << 16))
+                    }
+                    _ => false,
                 };
-                let ur = match r.as_ref() {
-                    SymExpr::Var(vn) => self.scalar_exprs.get(vn).cloned().map(Box::new),
-                    _ => None,
+                (hl || hr, small_factors)
+            }
+            SymExpr::FloorDiv(n, d)
+            | SymExpr::CeilDiv(n, d)
+            | SymExpr::Mod(n, d)
+            | SymExpr::AlignUp(n, d) => {
+                if *d <= 0 {
+                    return (false, false);
+                }
+                let (hn, okn) = self.sym_bv64_profile(n);
+                if !okn {
+                    return (hn, false);
+                }
+                let ok_div = (*d as u64).is_power_of_two()
+                    || self
+                        .infer_bounds(n)
+                        .is_some_and(|(n0, n1)| (n1 - n0) <= (1i128 << 32));
+                (hn, ok_div)
+            }
+            SymExpr::SymDiv(n, d) | SymExpr::SymMod(n, d) => {
+                let (hn, okn) = self.sym_bv64_profile(n);
+                let (hd, okd) = self.sym_bv64_profile(d);
+                if !okn || !okd {
+                    return (hn || hd, false);
+                }
+                let ok_div = match (self.infer_bounds(n), self.infer_bounds(d)) {
+                    (Some((n0, n1)), Some((d0, d1))) if d0 > 0 => {
+                        (d0 == d1 && (n1 - n0) <= (1i128 << 32)) || (n1 - n0) <= (1i128 << 16)
+                    }
+                    _ => false,
                 };
-                if ul.is_some() || ur.is_some() {
-                    let nl = match ul {
-                        Some(v) => v,
-                        None => l.clone(),
-                    };
-                    let nr = match ur {
-                        Some(v) => v,
-                        None => r.clone(),
-                    };
-                    return self.lower_sym(&SymExpr::Mul(nl, nr));
-                }
-                if let SymExpr::Const(c) = **l {
-                    let rs = self.lower_sym(r)?;
-                    return Ok(format!("(* {} {})", smt_int(c), rs));
-                }
-                if let SymExpr::Const(c) = **r {
-                    let ls = self.lower_sym(l)?;
-                    return Ok(format!("(* {} {})", smt_int(c), ls));
-                }
-                if let SymExpr::Mul(ref il, ref ir) = **l {
-                    if let SymExpr::Const(c) = **ir {
-                        let rest = self.lower_sym(&SymExpr::Mul(il.clone(), r.clone()))?;
-                        return Ok(format!("(* {} {})", smt_int(c), rest));
-                    }
-                    if il != ir && ir == r {
-                        return self.lower_sym(&SymExpr::Mul(
-                            il.clone(),
-                            Box::new(SymExpr::Mul(ir.clone(), r.clone())),
-                        ));
-                    }
-                }
-                if let SymExpr::Mul(ref il, ref ir) = **r {
-                    if let SymExpr::Const(c) = **ir {
-                        let rest = self.lower_sym(&SymExpr::Mul(l.clone(), il.clone()))?;
-                        return Ok(format!("(* {} {})", smt_int(c), rest));
-                    }
-                }
-                let ls = self.lower_sym(l)?;
-                let rs = self.lower_sym(r)?;
-                self.mccormick_product(l, r, &ls, &rs)
+                (hn || hd, ok_div)
             }
-            SymExpr::FloorDiv(n, d) => {
-                if *d > 0 {
-                    if let Some((lo, hi)) = self.infer_bounds(n) {
-                        if lo >= 0 && hi < i128::from(*d) {
-                            return Ok("0".to_string());
-                        }
-                        if lo == hi {
-                            return Ok(smt_i128(lo.div_euclid(i128::from(*d))));
-                        }
-                    }
-                }
-                let ns = self.lower_sym(n)?;
-                let (q, _) = self.decompose_euclid(&ns, &ns, *d)?;
-                Ok(q)
+            SymExpr::BitAnd(l, r)
+            | SymExpr::BitOr(l, r)
+            | SymExpr::BitXor(l, r)
+            | SymExpr::BitShl(l, r)
+            | SymExpr::BitShr(l, r) => {
+                let (_, okl) = self.sym_bv64_profile(l);
+                let (_, okr) = self.sym_bv64_profile(r);
+                (true, okl && okr)
             }
-            SymExpr::Mod(n, d) => {
-                if *d > 0 {
-                    if (*d as u64).is_power_of_two() && self.known_pow2_align(n) >= *d {
-                        return Ok("0".to_string());
-                    }
-                    if let SymExpr::Var(vn) = n.strip_narrow() {
-                        if self
-                            .contract
-                            .dims
-                            .get(vn)
-                            .is_some_and(|db| db.divisible_by > 1 && db.divisible_by % *d == 0)
-                        {
-                            return Ok("0".to_string());
-                        }
-                    }
-                    if let Some((lo, hi)) = self.infer_bounds(n) {
-                        if lo >= 0 && hi < i128::from(*d) {
-                            return self.lower_sym(n);
-                        }
-                        if lo == hi {
-                            return Ok(smt_i128(lo.rem_euclid(i128::from(*d))));
-                        }
-                    }
-                }
-                let ns = self.lower_sym(n)?;
-                let (_, r) = self.decompose_euclid(&ns, &ns, *d)?;
-                Ok(r)
-            }
-            SymExpr::SymDiv(n, d) => {
-                let (q, _) = self.decompose_sym_euclid(n, d)?;
-                Ok(q)
-            }
-            SymExpr::SymMod(n, d) => {
-                let (_, r) = self.decompose_sym_euclid(n, d)?;
-                Ok(r)
-            }
-            SymExpr::CeilDiv(n, d) => {
-                let ns = self.lower_sym(n)?;
-                let (q, r) = self.decompose_euclid(&ns, &ns, *d)?;
-                Ok(format!("(ite (= {} 0) {} (+ {} 1))", r, q, q))
-            }
-            SymExpr::AlignUp(e, a) => {
-                if *a <= 1 {
-                    return self.lower_sym(e);
-                }
-                let es = self.lower_sym(e)?;
-                let (q, r) = self.decompose_euclid(&es, &es, *a)?;
-                Ok(format!(
-                    "(ite (= {} 0) (* {} {}) (* {} (+ {} 1)))",
-                    r,
-                    smt_int(*a),
-                    q,
-                    smt_int(*a),
-                    q
-                ))
-            }
-            SymExpr::NarrowCast { expr: inner, .. } => self.lower_sym(inner),
             SymExpr::UninterpretedLoad { tensor, index } => {
-                let u_key = (tensor.clone(), format!("{:?}", index));
-                if let Some(cached) = self.uninterp_cache.get(&u_key) {
-                    return Ok(cached.clone());
+                let (hi_idx, ok_idx) = self.sym_bv64_profile(index);
+                if !ok_idx {
+                    return (hi_idx, false);
                 }
-                let sym_v = self.fresh_var(&format!("load_{}", tensor));
                 if let Some(dom) = self
                     .contract
                     .tensors
                     .get(tensor)
                     .and_then(|tb| tb.index_domain.as_ref())
                 {
-                    let min_e = parse_contract_expr(&dom.min_expr)?;
-                    let max_e = parse_contract_expr(&dom.max_exclusive_dim)?;
-                    if let (Some((lo, _)), Some((_, hi))) =
-                        (self.infer_bounds(&min_e), self.infer_bounds(&max_e))
-                    {
-                        self.set_var_bounds_i128(&sym_v, lo, hi.saturating_sub(1));
-                    }
-                    let min_s = self.lower_sym(&min_e)?;
-                    let max_s = self.lower_sym(&max_e)?;
-                    self.assertions.push(format!("(>= {} {})", sym_v, min_s));
-                    self.assertions.push(format!("(< {} {})", sym_v, max_s));
+                    let Ok(min_e) = parse_contract_expr(&dom.min_expr) else {
+                        return (hi_idx, false);
+                    };
+                    let Ok(max_e) = parse_contract_expr(&dom.max_exclusive_dim) else {
+                        return (hi_idx, false);
+                    };
+                    let (h1, o1) = self.sym_bv64_profile(&min_e);
+                    let (h2, o2) = self.sym_bv64_profile(&max_e);
+                    (hi_idx || h1 || h2, o1 && o2)
                 } else {
-                    let lo = i128::from(i32::MIN);
-                    let hi = i128::from(i32::MAX);
-                    self.set_var_bounds_i128(&sym_v, lo, hi);
-                    self.assertions
-                        .push(format!("(>= {} {})", sym_v, smt_i128(lo)));
-                    self.assertions
-                        .push(format!("(<= {} {})", sym_v, smt_i128(hi)));
-                    if !self.unconstrained_load_tensors.contains(tensor) {
-                        self.unconstrained_load_tensors.push(tensor.clone());
-                    }
+                    (hi_idx, true)
                 }
-                self.uninterp_cache.insert(u_key, sym_v.clone());
-                Ok(sym_v)
             }
             SymExpr::Ite {
                 cond,
                 then_val,
                 else_val,
             } => {
-                let cs = self.lower_bool(cond)?;
-                let ts = self.lower_sym(then_val)?;
-                let es = self.lower_sym(else_val)?;
-                let ite_term = format!("(ite {} {} {})", cs, ts, es);
-                if let Some(cached_v) = self.term_alias.get(&ite_term) {
-                    return Ok(cached_v.clone());
-                }
-                let v_ite = self.fresh_var("ite");
-                if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds_i128(&v_ite, lo, hi);
-                }
-                self.assertions.push(format!("(= {} {})", v_ite, ite_term));
-                self.term_alias.insert(ite_term, v_ite.clone());
-                Ok(v_ite)
+                let (hc, okc) = self.bool_bv64_profile(cond);
+                let (ht, okt) = self.sym_bv64_profile(then_val);
+                let (he, oke) = self.sym_bv64_profile(else_val);
+                (hc || ht || he, okc && okt && oke)
             }
-            SymExpr::BitAnd(l, r) => {
-                let ls = self.lower_sym(l)?;
-                let rs = self.lower_sym(r)?;
-                let key = format!("(bitand {} {})", ls, rs);
-                if let Some(cached) = self.term_alias.get(&key) {
-                    return Ok(cached.clone());
-                }
-                if let Some(exact_v) =
-                    self.try_lower_exact_bitwise(BitOpKind::And, l, r, &ls, &rs, &key)?
-                {
-                    return Ok(exact_v);
-                }
-                let v = self.fresh_var("bit_and");
-                if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds_i128(&v, lo, hi);
-                    self.assertions.push(format!("(>= {} {})", v, smt_i128(lo)));
-                    self.assertions.push(format!("(<= {} {})", v, smt_i128(hi)));
-                }
-                self.assertions
-                    .push(format!("(=> (or (= {} 0) (= {} 0)) (= {} 0))", ls, rs, v));
-                self.assertions
-                    .push(format!("(=> (= {} {}) (= {} {}))", ls, rs, v, ls));
-                self.assertions
-                    .push(format!("(=> (>= {} 0) (and (>= {} 0) (<= {} {})))", ls, v, v, ls));
-                self.assertions
-                    .push(format!("(=> (>= {} 0) (and (>= {} 0) (<= {} {})))", rs, v, v, rs));
-                let c_l = self.canonicalize_factor(&ls);
-                let c_r = self.canonicalize_factor(&rs);
-                self.bitwise_obligations.push(BitwiseObligation {
-                    kind: BitOpKind::And,
-                    out_var: v.clone(),
-                    lhs_var: c_l,
-                    rhs_var: c_r,
-                });
-                self.term_alias.insert(key, v.clone());
-                Ok(v)
-            }
-            SymExpr::BitOr(l, r) => {
-                let ls = self.lower_sym(l)?;
-                let rs = self.lower_sym(r)?;
-                let key = format!("(bitor {} {})", ls, rs);
-                if let Some(cached) = self.term_alias.get(&key) {
-                    return Ok(cached.clone());
-                }
-                if let Some(exact_v) =
-                    self.try_lower_exact_bitwise(BitOpKind::Or, l, r, &ls, &rs, &key)?
-                {
-                    return Ok(exact_v);
-                }
-                let v = self.fresh_var("bit_or");
-                if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds_i128(&v, lo, hi);
-                    self.assertions.push(format!("(>= {} {})", v, smt_i128(lo)));
-                    self.assertions.push(format!("(<= {} {})", v, smt_i128(hi)));
-                }
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} {}))", rs, v, ls));
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} {}))", ls, v, rs));
-                self.assertions.push(format!(
-                    "(=> (and (>= {} 0) (>= {} 0)) (and (>= {} {}) (>= {} {}) (<= {} (+ {} {}))))",
-                    ls, rs, v, ls, v, rs, v, ls, rs
-                ));
-                let c_l = self.canonicalize_factor(&ls);
-                let c_r = self.canonicalize_factor(&rs);
-                self.bitwise_obligations.push(BitwiseObligation {
-                    kind: BitOpKind::Or,
-                    out_var: v.clone(),
-                    lhs_var: c_l,
-                    rhs_var: c_r,
-                });
-                self.term_alias.insert(key, v.clone());
-                Ok(v)
-            }
-            SymExpr::BitXor(l, r) => {
-                let ls = self.lower_sym(l)?;
-                let rs = self.lower_sym(r)?;
-                let key = format!("(bitxor {} {})", ls, rs);
-                if let Some(cached) = self.term_alias.get(&key) {
-                    return Ok(cached.clone());
-                }
-                if let Some(exact_v) =
-                    self.try_lower_exact_bitwise(BitOpKind::Xor, l, r, &ls, &rs, &key)?
-                {
-                    return Ok(exact_v);
-                }
-                let v = self.fresh_var("bit_xor");
-                if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds_i128(&v, lo, hi);
-                    self.assertions.push(format!("(>= {} {})", v, smt_i128(lo)));
-                    self.assertions.push(format!("(<= {} {})", v, smt_i128(hi)));
-                }
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} {}))", rs, v, ls));
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} {}))", ls, v, rs));
-                self.assertions
-                    .push(format!("(=> (= {} {}) (= {} 0))", ls, rs, v));
-                self.assertions.push(format!(
-                    "(=> (and (>= {} 0) (>= {} 0)) (and (>= {} 0) (<= {} (+ {} {}))))",
-                    ls, rs, v, v, ls, rs
-                ));
-                if let (Some((llo, _)), Some((rlo, rhi))) =
-                    (self.infer_bounds(l), self.infer_bounds(r))
-                {
-                    if llo >= 0 && rlo >= 0 && rhi < 65536 {
-                        let tile = ((rhi as u64) + 1).next_power_of_two() as i64;
-                        if tile >= 2 {
-                            let (ql, _) =
-                                self.decompose_euclid(&ls, &format!("xor_l_{}", ls), tile)?;
-                            let (qv, _) =
-                                self.decompose_euclid(&v, &format!("xor_v_{}", v), tile)?;
-                            self.assertions.push(format!("(= {} {})", qv, ql));
-                        }
-                    }
-                }
-                let c_l = self.canonicalize_factor(&ls);
-                let c_r = self.canonicalize_factor(&rs);
-                self.xor_obligations
-                    .push((v.clone(), c_l.clone(), c_r.clone()));
-                self.bitwise_obligations.push(BitwiseObligation {
-                    kind: BitOpKind::Xor,
-                    out_var: v.clone(),
-                    lhs_var: c_l,
-                    rhs_var: c_r,
-                });
-                self.term_alias.insert(key, v.clone());
-                Ok(v)
-            }
-            SymExpr::BitShl(l, r) => {
-                let ls = self.lower_sym(l)?;
-                if let SymExpr::Const(sh) = **r {
-                    if sh == 0 {
-                        return Ok(ls);
-                    }
-                    if (1..=30).contains(&sh) {
-                        return Ok(format!("(* {} {})", smt_int(1i64 << sh), ls));
-                    }
-                }
-                let rs = self.lower_sym(r)?;
-                let key = format!("(bitshl {} {})", ls, rs);
-                if let Some(cached) = self.term_alias.get(&key) {
-                    return Ok(cached.clone());
-                }
-                let v = self.fresh_var("bit_shl");
-                if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds_i128(&v, lo, hi);
-                    self.assertions.push(format!("(>= {} {})", v, smt_i128(lo)));
-                    self.assertions.push(format!("(<= {} {})", v, smt_i128(hi)));
-                }
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} {}))", rs, v, ls));
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} 0))", ls, v));
-                for sh in 1..=12 {
-                    self.assertions.push(format!(
-                        "(=> (= {} {}) (= {} (* {} {})))",
-                        rs,
-                        sh,
-                        v,
-                        1i64 << sh,
-                        ls
-                    ));
-                }
-                self.assertions.push(format!(
-                    "(=> (and (>= {} 0) (>= {} 0)) (>= {} {}))",
-                    ls, rs, v, ls
-                ));
-                let exact_covered = self
-                    .infer_bounds(r)
-                    .is_some_and(|(rlo, rhi)| rlo >= 0 && rhi <= 12);
-                if !exact_covered {
-                    let c_l = self.canonicalize_factor(&ls);
-                    let c_r = self.canonicalize_factor(&rs);
-                    self.bitwise_obligations.push(BitwiseObligation {
-                        kind: BitOpKind::Shl,
-                        out_var: v.clone(),
-                        lhs_var: c_l,
-                        rhs_var: c_r,
-                    });
-                }
-                self.term_alias.insert(key, v.clone());
-                Ok(v)
-            }
-            SymExpr::BitShr(l, r) => {
-                let ls = self.lower_sym(l)?;
-                let l_nonneg = self.infer_bounds(l).is_some_and(|(llo, _)| llo >= 0);
-                if let SymExpr::Const(sh) = **r {
-                    if sh == 0 {
-                        return Ok(ls);
-                    }
-                    if l_nonneg && (1..=30).contains(&sh) {
-                        let (q, _) = self.decompose_euclid(&ls, &ls, 1i64 << sh)?;
-                        return Ok(q);
-                    }
-                }
-                let rs = self.lower_sym(r)?;
-                let key = format!("(bitshr {} {})", ls, rs);
-                if let Some(cached) = self.term_alias.get(&key) {
-                    return Ok(cached.clone());
-                }
-                let v = self.fresh_var("bit_shr");
-                if let Some((lo, hi)) = self.infer_bounds(expr) {
-                    self.set_var_bounds_i128(&v, lo, hi);
-                    self.assertions.push(format!("(>= {} {})", v, smt_i128(lo)));
-                    self.assertions.push(format!("(<= {} {})", v, smt_i128(hi)));
-                }
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} {}))", rs, v, ls));
-                self.assertions
-                    .push(format!("(=> (= {} 0) (= {} 0))", ls, v));
-                self.assertions.push(format!(
-                    "(=> (and (>= {} 0) (>= {} 0)) (and (>= {} 0) (<= {} {})))",
-                    ls, rs, v, v, ls
-                ));
-                let mut exact_covered = false;
-                if l_nonneg {
-                    if let Some((rlo, rhi)) = self.infer_bounds(r) {
-                        if rlo >= 0 && rhi <= 12 {
-                            for sh in (rlo.max(1) as u32)..=(rhi as u32) {
-                                let (q_sh, _) = self.decompose_euclid(
-                                    &ls,
-                                    &format!("shr_euclid_{}_{}", sh, ls),
-                                    1i64 << sh,
-                                )?;
-                                self.assertions
-                                    .push(format!("(=> (= {} {}) (= {} {}))", rs, sh, v, q_sh));
-                            }
-                            exact_covered = true;
-                        }
-                    }
-                }
-                if !exact_covered {
-                    let c_l = self.canonicalize_factor(&ls);
-                    let c_r = self.canonicalize_factor(&rs);
-                    self.bitwise_obligations.push(BitwiseObligation {
-                        kind: BitOpKind::Shr,
-                        out_var: v.clone(),
-                        lhs_var: c_l,
-                        rhs_var: c_r,
-                    });
-                }
-                self.term_alias.insert(key, v.clone());
-                Ok(v)
-            }
-            SymExpr::UnknownVal(_) => {
-                Err(format!("Non-lowerable expression in SMT context: {:?}", expr))
-            }
+            SymExpr::UnknownVal(_) => (false, false),
         }
     }
 
-    pub fn lower_bool(&mut self, bexpr: &BoolExpr) -> Result<String, String> {
+    fn bool_bv64_profile(&self, bexpr: &BoolExpr) -> (bool, bool) {
         match bexpr {
-            BoolExpr::Lit(true) => Ok("true".to_string()),
-            BoolExpr::Lit(false) => Ok("false".to_string()),
-            BoolExpr::Not(a) => Ok(format!("(not {})", self.lower_bool(a)?)),
-            BoolExpr::And(l, r) => Ok(format!(
-                "(and {} {})",
-                self.lower_bool(l)?,
-                self.lower_bool(r)?
-            )),
-            BoolExpr::Or(l, r) => Ok(format!(
-                "(or {} {})",
-                self.lower_bool(l)?,
-                self.lower_bool(r)?
-            )),
-            BoolExpr::Xor(l, r) => Ok(format!(
-                "(xor {} {})",
-                self.lower_bool(l)?,
-                self.lower_bool(r)?
-            )),
-            BoolExpr::Cmp { op, lhs, rhs } => {
-                let ls = self.lower_sym(lhs)?;
-                let rs = self.lower_sym(rhs)?;
-                if *op == CmpOp::Ne {
-                    Ok(format!("(not (= {} {}))", ls, rs))
-                } else {
-                    Ok(format!("({} {} {})", op.as_smt(), ls, rs))
-                }
+            BoolExpr::Lit(_) => (false, true),
+            BoolExpr::Not(a) => self.bool_bv64_profile(a),
+            BoolExpr::And(l, r) | BoolExpr::Or(l, r) | BoolExpr::Xor(l, r) => {
+                let (hl, okl) = self.bool_bv64_profile(l);
+                let (hr, okr) = self.bool_bv64_profile(r);
+                (hl || hr, okl && okr)
             }
-            BoolExpr::Var(v) | BoolExpr::UnknownPred(v) => {
-                Err(format!("Unresolved predicate '{}' in SMT context", v))
+            BoolExpr::Cmp { lhs, rhs, .. } => {
+                let (hl, okl) = self.sym_bv64_profile(lhs);
+                let (hr, okr) = self.sym_bv64_profile(rhs);
+                (hl || hr, okl && okr)
             }
+            BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => (false, false),
         }
     }
 
-    fn build_assertions_smt2(
-        &self,
-        extra_assertions: &[String],
-        include_exact_products: bool,
-    ) -> String {
-        let mut s = String::new();
-        for v in &self.declared_vars {
-            s.push_str(&format!("(declare-const {} Int)\n", v));
-        }
-        for a in &self.assertions {
-            s.push_str(&format!("(assert {})\n", a));
-        }
-        for ea in extra_assertions {
-            s.push_str(&format!("(assert {})\n", ea));
-        }
-        for i in 0..self.xor_obligations.len() {
-            for j in (i + 1)..self.xor_obligations.len() {
-                let (v1, a1, b1) = &self.xor_obligations[i];
-                let (v2, a2, b2) = &self.xor_obligations[j];
-                s.push_str(&format!(
-                    "(assert (=> (and (= {} {}) (= {} {})) (= {} {})))\n",
-                    a1, a2, b1, b2, v1, v2
-                ));
-                s.push_str(&format!(
-                    "(assert (=> (and (= {} {}) (not (= {} {}))) (not (= {} {}))))\n",
-                    b1, b2, a1, a2, v1, v2
-                ));
-                s.push_str(&format!(
-                    "(assert (=> (and (= {} {}) (not (= {} {}))) (not (= {} {}))))\n",
-                    a1, a2, b1, b2, v1, v2
-                ));
+    fn obligation_uses_bv64<M>(&self, ob: &BatchObligation<M>) -> bool {
+        let mut any_bw = false;
+        for ec in &self.exec_constraints {
+            let (h, ok) = self.bool_bv64_profile(ec);
+            if !ok {
+                return false;
             }
+            any_bw = any_bw || h;
         }
-        if include_exact_products {
-            for (p, x, y) in &self.bilinear_obligations {
-                s.push_str(&format!("(assert (= {} (* {} {})))\n", p, x, y));
+        let (hg, okg) = self.bool_bv64_profile(&ob.guard);
+        let (hv, okv) = self.bool_bv64_profile(&ob.violation);
+        if !okg || !okv {
+            return false;
+        }
+        any_bw = any_bw || hg || hv;
+        for (_, pe) in &ob.probe_exprs {
+            let (hp, okp) = self.sym_bv64_profile(pe);
+            if !okp {
+                return false;
             }
-        } else {
-            for (p, x, y) in &self.bilinear_obligations {
-                s.push_str(&format!("(assert (=> (= {} 0) (= {} 0)))\n", x, p));
-                s.push_str(&format!("(assert (=> (= {} 0) (= {} 0)))\n", y, p));
-                s.push_str(&format!("(assert (=> (= {} 1) (= {} {})))\n", x, p, y));
-                s.push_str(&format!("(assert (=> (= {} 1) (= {} {})))\n", y, p, x));
-                s.push_str(&format!(
-                    "(assert (=> (and (>= {} 1) (>= {} 1)) (and (>= {} {}) (>= {} {}))))\n",
-                    x, y, p, x, p, y
-                ));
-            }
-            for i in 0..self.bilinear_obligations.len() {
-                for j in (i + 1)..self.bilinear_obligations.len() {
-                    let (p1, a1, b1) = &self.bilinear_obligations[i];
-                    let (p2, a2, b2) = &self.bilinear_obligations[j];
-                    let shared = if b1 == b2 {
-                        Some((b1.as_str(), a1.as_str(), a2.as_str()))
-                    } else if a1 == a2 {
-                        Some((a1.as_str(), b1.as_str(), b2.as_str()))
-                    } else if a1 == b2 {
-                        Some((a1.as_str(), b1.as_str(), a2.as_str()))
-                    } else if b1 == a2 {
-                        Some((b1.as_str(), a1.as_str(), b2.as_str()))
-                    } else {
-                        None
-                    };
-                    if let Some((yf, x1, x2)) = shared {
-                        s.push_str(&format!("(assert (=> (= {} {}) (= {} {})))\n", x1, x2, p1, p2));
-                        s.push_str(&format!(
-                            "(assert (=> (and (>= {} 1) (>= (- {} {}) 1)) (>= (- {} {}) {})))\n",
-                            yf, x1, x2, p1, p2, yf
-                        ));
-                        s.push_str(&format!(
-                            "(assert (=> (and (>= {} 1) (>= (- {} {}) 1)) (>= (- {} {}) {})))\n",
-                            yf, x2, x1, p2, p1, yf
-                        ));
+            any_bw = any_bw || hp;
+        }
+        if !any_bw {
+            return false;
+        }
+        let mut used = BTreeSet::new();
+        for ec in &self.exec_constraints {
+            self.collect_expanded_bool_vars(ec, &mut used);
+        }
+        self.collect_expanded_bool_vars(&ob.guard, &mut used);
+        self.collect_expanded_bool_vars(&ob.violation, &mut used);
+        for d_name in &self.contract.dim_order {
+            if used.contains(d_name) {
+                if let Some(dcs) = self.dim_constraints.get(d_name) {
+                    for dc in dcs {
+                        let (_, okd) = self.bool_bv64_profile(dc);
+                        if !okd {
+                            return false;
+                        }
                     }
                 }
             }
         }
-        s
+        true
     }
 
-    fn format_certificate_chunk(logic: Option<&str>, timeout_ms: u32, body: &str) -> String {
-        let mut s = String::new();
-        s.push_str("(reset)\n");
-        s.push_str("(set-option :produce-models true)\n");
-        s.push_str(&format!("(set-option :timeout {})\n", timeout_ms));
-        if let Some(lg) = logic {
-            s.push_str(&format!("(set-logic {})\n", lg));
-        }
-        s.push_str(body);
-        s.push_str("(check-sat)\n");
-        s
-    }
-
-    pub fn check_sat(
+    pub fn check_single(
         &self,
         z3: &mut Z3Process,
-        extra_assertions: &[String],
+        guard: &BoolExpr,
+        violation: &BoolExpr,
         witness_vars: &[&str],
     ) -> Result<SatOutcome, String> {
-        let mut query_vars: Vec<String> = self.contract.dim_order.clone();
-        for &wv in witness_vars {
-            if self.declared_vars.contains(wv) && !query_vars.iter().any(|x| x == wv) {
-                query_vars.push(wv.to_string());
-            }
+        let ob = BatchObligation {
+            guard: guard.clone(),
+            violation: violation.clone(),
+            witness_vars: witness_vars.iter().map(|s| (*s).to_string()).collect(),
+            probe_exprs: Vec::new(),
+            meta: (),
+        };
+        match self.check_batch(z3, vec![ob])? {
+            BatchOutcome::AllUnsat => Ok(SatOutcome::Unsat),
+            BatchOutcome::Hit { witness, .. } => Ok(SatOutcome::Sat(witness)),
+            BatchOutcome::Unknown(msg) => Ok(SatOutcome::Unknown(msg)),
         }
-        for (_, u_var) in &self.uninterp_cache {
-            if !query_vars.contains(u_var) {
-                query_vars.push(u_var.clone());
-            }
+    }
+
+    pub fn check_range_violation(
+        &self,
+        z3: &mut Z3Process,
+        guard: &BoolExpr,
+        lo_expr: &SymExpr,
+        hi_expr: &SymExpr,
+        min_v: i128,
+        max_v: i128,
+        witness_vars: &[&str],
+        probe_expr: Option<&SymExpr>,
+    ) -> Result<RangeOutcome, String> {
+        if self.domain_empty && !z3.record_transcript {
+            return Ok(RangeOutcome::Unsat);
         }
-        let mut eval_vars = query_vars.clone();
-        for (p, x, y) in &self.bilinear_obligations {
-            for term in &[p, x, y] {
-                if self.declared_vars.contains(*term) && !eval_vars.contains(*term) {
-                    eval_vars.push((*term).clone());
+        if !z3.record_transcript {
+            if self.eval_static_bool(guard) == Some(false) {
+                return Ok(RangeOutcome::Unsat);
+            }
+            if let (Some((lo_b, _)), Some((_, hi_b))) =
+                (self.infer_bounds(lo_expr), self.infer_bounds(hi_expr))
+            {
+                if lo_b >= min_v && hi_b <= max_v {
+                    return Ok(RangeOutcome::Unsat);
                 }
             }
         }
 
-        let (lia_timeout_ms, nia_timeout_ms): (u32, u64) =
-            if z3.has_refutation || z3.timeout_strikes >= 2 {
-                (150, 80)
-            } else if z3.timeout_strikes == 1 {
-                (300, 150)
-            } else {
-                (950, 500)
+        if min_v >= i128::from(i64::MIN) && max_v <= i128::from(i64::MAX) {
+            let viol = BoolExpr::or(
+                BoolExpr::cmp(CmpOp::Lt, lo_expr.clone(), SymExpr::Const(min_v as i64)),
+                BoolExpr::cmp(CmpOp::Gt, hi_expr.clone(), SymExpr::Const(max_v as i64)),
+            );
+            let mut probes = Vec::new();
+            if let Some(pe) = probe_expr {
+                probes.push(("__range_probe".to_string(), pe.clone()));
+            }
+            let ob = BatchObligation {
+                guard: guard.clone(),
+                violation: viol,
+                witness_vars: witness_vars.iter().map(|s| (*s).to_string()).collect(),
+                probe_exprs: probes,
+                meta: (),
             };
-
-        let lia_body = self.build_assertions_smt2(extra_assertions, false);
-        let saved_transcript_len = z3.transcript.len();
-        if z3.record_transcript {
-            z3.transcript.push(Self::format_certificate_chunk(
-                Some("QF_LIA"),
-                lia_timeout_ms,
-                &lia_body,
-            ));
+            return match self.check_batch(z3, vec![ob])? {
+                BatchOutcome::AllUnsat => Ok(RangeOutcome::Unsat),
+                BatchOutcome::Hit {
+                    witness, probes, ..
+                } => {
+                    let pv = probes.get("__range_probe").copied().map_or(0, |v| v);
+                    Ok(RangeOutcome::Sat {
+                        witness,
+                        probed: pv,
+                    })
+                }
+                BatchOutcome::Unknown(msg) => Ok(RangeOutcome::Unknown(msg)),
+            };
         }
 
-        let lia_solver = match Solver::new_for_logic(&z3.ctx, "QF_LIA") {
-            Some(s) => s,
-            None => Solver::new(&z3.ctx),
-        };
-        let mut lia_params = Params::new(&z3.ctx);
-        lia_params.set_u32("timeout", lia_timeout_ms);
-        lia_solver.set_params(&lia_params);
-        lia_solver.from_string(lia_body);
+        let unconstrained = self
+            .find_any_unconstrained_in_env()
+            .or_else(|| self.find_unconstrained_bool(guard))
+            .or_else(|| self.find_unconstrained_sym(lo_expr))
+            .or_else(|| self.find_unconstrained_sym(hi_expr));
 
-        let mut lia_model_opt: Option<z3::Model<'_>> = None;
-        for _cegar_step in 0..=16 {
+        let mut used = BTreeSet::new();
+        for ec in &self.exec_constraints {
+            self.collect_expanded_bool_vars(ec, &mut used);
+        }
+        self.collect_expanded_bool_vars(guard, &mut used);
+        self.collect_expanded_sym_vars(lo_expr, &mut used);
+        self.collect_expanded_sym_vars(hi_expr, &mut used);
+        let mut base = Vec::new();
+        for d_name in &self.contract.dim_order {
+            if z3.record_transcript || used.contains(d_name) {
+                if let Some(dcs) = self.dim_constraints.get(d_name) {
+                    base.extend(dcs.iter().cloned());
+                }
+            }
+        }
+        base.extend(self.exec_constraints.iter().cloned());
+
+        let record_tr = z3.record_transcript;
+        let z3_ctx = &z3.ctx;
+        let run_wide = |exact_products: bool, timeout_ms: u32| -> Result<(Solver<'_>, IntCompiler<'_, '_>), String> {
+            let mut comp = IntCompiler::new(z3_ctx, self, exact_products);
+            for bc in &base {
+                let ba = comp.compile_bool(bc)?;
+                comp.aux_assertions.push(ba);
+            }
+            let g_ast = comp.compile_bool(guard)?;
+            let lo_ast = comp.compile_sym(lo_expr)?;
+            let hi_ast = comp.compile_sym(hi_expr)?;
+            let min_ast = int_from_i128(z3_ctx, min_v)?;
+            let max_ast = int_from_i128(z3_ctx, max_v)?;
+            let viol_ast = Bool::or(z3_ctx, &[&lo_ast.lt(&min_ast), &hi_ast.gt(&max_ast)]);
+            comp.aux_assertions.push(g_ast);
+            comp.aux_assertions.push(viol_ast);
+            comp.emit_shared_factor_axioms();
+
+            let solver = if !exact_products && !comp.used_bv_bridge {
+                match Solver::new_for_logic(z3_ctx, "QF_LIA") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                }
+            } else {
+                Solver::new(z3_ctx)
+            };
+            let mut params = Params::new(z3_ctx);
+            params.set_u32("timeout", timeout_ms);
+            solver.set_params(&params);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+            Ok((solver, comp))
+        };
+
+        let mut cert_opt: Option<String> = None;
+        let out = {
+            let (lia_solver, mut lia_comp) = run_wide(false, 500)?;
             match lia_solver.check() {
-                SatResult::Unsat => return Ok(SatOutcome::Unsat),
+                SatResult::Unsat => {
+                    if record_tr {
+                        cert_opt = Some(format_solver_certificate(&lia_solver));
+                    }
+                    RangeOutcome::Unsat
+                }
                 SatResult::Unknown => {
-                    z3.timeout_strikes += 1;
                     let reason = match lia_solver.get_reason_unknown() {
                         Some(r) => r,
                         None => "unknown".to_string(),
                     };
-                    return Ok(SatOutcome::Unknown(format!("Z3 returned unknown ({})", reason)));
+                    RangeOutcome::Unknown(format!("Z3 returned unknown ({})", reason))
                 }
-                SatResult::Sat => {}
-            }
-            let cand_model = lia_solver
-                .get_model()
-                .ok_or_else(|| "Missing Z3 model on SAT outcome".to_string())?;
-            let mut refinements = Vec::new();
-            let mut unevaluatable = false;
-            for bo in &self.bitwise_obligations {
-                match (
-                    eval_model_i128(&cand_model, &z3.ctx, &bo.out_var),
-                    eval_model_i128(&cand_model, &z3.ctx, &bo.lhs_var),
-                    eval_model_i128(&cand_model, &z3.ctx, &bo.rhs_var),
-                ) {
-                    (Some(ov), Some(lv), Some(rv)) => match eval_exact_bitop(bo.kind, lv, rv) {
-                        Some(exact_v) => {
-                            if ov != exact_v {
-                                refinements.push(format!(
-                                    "(assert (=> (and (= {} {}) (= {} {})) (= {} {})))\n",
-                                    bo.lhs_var,
-                                    smt_i128(lv),
-                                    bo.rhs_var,
-                                    smt_i128(rv),
-                                    bo.out_var,
-                                    smt_i128(exact_v)
-                                ));
+                SatResult::Sat => {
+                    let model = lia_solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 model on SAT outcome".to_string())?;
+                    if lia_comp.bilinear_is_exact(&model) {
+                        if let Some(t_unc) = unconstrained {
+                            RangeOutcome::Unknown(format!(
+                                "Missing index_domain contract on indirect tensor '{}'",
+                                t_unc
+                            ))
+                        } else {
+                            let probed = match probe_expr {
+                                Some(pe) => {
+                                    let pa = lia_comp.compile_sym(pe)?;
+                                    eval_int_ast_i64(&model, &pa).map_or(0, |v| v)
+                                }
+                                None => 0,
+                            };
+                            let witness = self.extract_int_witness(&model, &lia_comp, witness_vars);
+                            RangeOutcome::Sat { witness, probed }
+                        }
+                    } else {
+                        let (nia_solver, mut nia_comp) = run_wide(true, 600)?;
+                        match nia_solver.check() {
+                            SatResult::Unsat => {
+                                if record_tr {
+                                    cert_opt = Some(format_solver_certificate(&nia_solver));
+                                }
+                                RangeOutcome::Unsat
+                            }
+                            SatResult::Unknown => {
+                                let reason = match nia_solver.get_reason_unknown() {
+                                    Some(r) => r,
+                                    None => "unknown".to_string(),
+                                };
+                                RangeOutcome::Unknown(format!(
+                                    "Z3 QF_NIA returned unknown ({})",
+                                    reason
+                                ))
+                            }
+                            SatResult::Sat => {
+                                if let Some(t_unc) = unconstrained {
+                                    RangeOutcome::Unknown(format!(
+                                        "Missing index_domain contract on indirect tensor '{}'",
+                                        t_unc
+                                    ))
+                                } else {
+                                    let nia_model = nia_solver.get_model().ok_or_else(|| {
+                                        "Missing Z3 QF_NIA model on SAT outcome".to_string()
+                                    })?;
+                                    let probed = match probe_expr {
+                                        Some(pe) => {
+                                            let pa = nia_comp.compile_sym(pe)?;
+                                            eval_int_ast_i64(&nia_model, &pa).map_or(0, |v| v)
+                                        }
+                                        None => 0,
+                                    };
+                                    let witness = self.extract_int_witness(
+                                        &nia_model,
+                                        &nia_comp,
+                                        witness_vars,
+                                    );
+                                    RangeOutcome::Sat { witness, probed }
+                                }
                             }
                         }
-                        None => {
-                            unevaluatable = true;
-                            break;
-                        }
-                    },
-                    _ => {
-                        unevaluatable = true;
-                        break;
                     }
                 }
-            }
-            if unevaluatable {
-                z3.timeout_strikes += 1;
-                return Ok(SatOutcome::Unknown(
-                    "Bitwise abstraction model exceeded evaluable integer domain".to_string(),
-                ));
-            }
-            if refinements.is_empty() {
-                lia_model_opt = Some(cand_model);
-                break;
-            }
-            for r_smt in &refinements {
-                lia_solver.from_string(r_smt.clone());
-            }
-        }
-        let lia_model = match lia_model_opt {
-            Some(m) => m,
-            None => {
-                z3.timeout_strikes += 1;
-                return Ok(SatOutcome::Unknown(
-                    "Bitwise abstraction inconclusive after CEGAR refinement".to_string(),
-                ));
             }
         };
+        if let Some(c_str) = cert_opt {
+            z3.transcript.push(c_str);
+        }
+        Ok(out)
+    }
 
-        let extract_vals = |model: &z3::Model<'_>| -> BTreeMap<String, i64> {
-            let mut out = BTreeMap::new();
-            for v_name in &eval_vars {
-                let ast = Int::new_const(&z3.ctx, v_name.as_str());
-                if let Some(iv) = model.eval(&ast, true).and_then(|e| e.as_i64()) {
-                    out.insert(v_name.clone(), iv);
-                }
-            }
-            out
-        };
-
-        let raw_vals = extract_vals(&lia_model);
-        let mut bilinear_exact = true;
-        for (p, x, y) in &self.bilinear_obligations {
-            let pv = eval_model_i128(&lia_model, &z3.ctx, p);
-            let xv = eval_model_i128(&lia_model, &z3.ctx, x);
-            let yv = eval_model_i128(&lia_model, &z3.ctx, y);
-            let xyv = match (xv, yv) {
-                (Some(a), Some(b)) => a.checked_mul(b),
-                _ => None,
-            };
-            if pv.is_none() || pv != xyv {
-                bilinear_exact = false;
-                break;
-            }
+    pub fn check_batch<M>(
+        &self,
+        z3: &mut Z3Process,
+        obligations: Vec<BatchObligation<M>>,
+    ) -> Result<BatchOutcome<M>, String> {
+        if obligations.is_empty() {
+            return Ok(BatchOutcome::AllUnsat);
+        }
+        if self.domain_empty && !z3.record_transcript {
+            return Ok(BatchOutcome::AllUnsat);
         }
 
-        let final_vals = if bilinear_exact {
-            raw_vals
-        } else {
-            z3.transcript.truncate(saved_transcript_len);
-            let nia_body = self.build_assertions_smt2(extra_assertions, true);
-            if z3.record_transcript {
-                z3.transcript.push(Self::format_certificate_chunk(
-                    None,
-                    nia_timeout_ms as u32,
-                    &nia_body,
-                ));
-            }
+        let env_unconstrained = self.find_any_unconstrained_in_env();
+        let mut constrained_bv: Vec<BatchObligation<M>> = Vec::new();
+        let mut constrained_int: Vec<BatchObligation<M>> = Vec::new();
+        let mut unconstrained_obs: Vec<(String, BatchObligation<M>)> = Vec::new();
 
-            let mut candidate_dim_pins: Vec<Vec<(String, i64)>> = Vec::new();
-            if !self.contract.dim_order.is_empty() {
-                let mut lia_dim_pin = Vec::new();
-                for d in &self.contract.dim_order {
-                    if let Some(&dv) = raw_vals.get(d) {
-                        lia_dim_pin.push((d.clone(), dv));
-                    }
-                }
-                if lia_dim_pin.len() == self.contract.dim_order.len() {
-                    candidate_dim_pins.push(lia_dim_pin);
-                }
-                let mut max_dim_pin = Vec::new();
-                for d in &self.contract.dim_order {
-                    if let Some(db) = self.contract.dims.get(d) {
-                        let div = db.divisible_by.max(1);
-                        let aligned_max = if div <= 1 {
-                            db.max_val
-                        } else {
-                            let q = db.max_val.div_euclid(div);
-                            (q * div).max(db.min_val)
-                        };
-                        if aligned_max >= db.min_val && aligned_max <= db.max_val {
-                            max_dim_pin.push((d.clone(), aligned_max));
-                        }
-                    }
-                }
-                if max_dim_pin.len() == self.contract.dim_order.len()
-                    && !candidate_dim_pins.contains(&max_dim_pin)
+        for ob in obligations {
+            if !z3.record_transcript {
+                if self.eval_static_bool(&ob.guard) == Some(false)
+                    || self.eval_static_bool(&ob.violation) == Some(false)
                 {
-                    candidate_dim_pins.push(max_dim_pin);
+                    continue;
+                }
+                let joint = BoolExpr::and(ob.guard.clone(), ob.violation.clone());
+                if self.eval_static_bool(&joint) == Some(false) {
+                    continue;
                 }
             }
+            let unc = env_unconstrained
+                .clone()
+                .or_else(|| self.find_unconstrained_bool(&ob.guard))
+                .or_else(|| self.find_unconstrained_bool(&ob.violation));
+            if let Some(t_name) = unc {
+                unconstrained_obs.push((t_name, ob));
+            } else if self.obligation_uses_bv64(&ob) {
+                constrained_bv.push(ob);
+            } else {
+                constrained_int.push(ob);
+            }
+        }
 
-            let extract_vals_on_ctx = |model: &z3::Model<'_>, c_ctx: &Context| -> BTreeMap<String, i64> {
-                let mut out = BTreeMap::new();
-                for v_name in &eval_vars {
-                    let ast = Int::new_const(c_ctx, v_name.as_str());
-                    if let Some(iv) = model.eval(&ast, true).and_then(|e| e.as_i64()) {
-                        out.insert(v_name.clone(), iv);
-                    }
-                }
-                out
-            };
+        let mut first_unknown: Option<String> = None;
 
-            let run_bounded_nia = |extra_pins: &[(String, i64)], timeout_ms: u64| -> Result<Option<SatOutcome>, String> {
-                let mut nia_cfg = Config::new();
-                nia_cfg.set_model_generation(true);
-                nia_cfg.set_timeout_msec(timeout_ms);
-                let nia_ctx = Context::new(&nia_cfg);
-                let nia_solver = Solver::new(&nia_ctx);
-                let mut full_smt = nia_body.clone();
-                for (dn, dv) in extra_pins {
-                    full_smt.push_str(&format!("(assert (= {} {}))\n", dn, smt_int(*dv)));
+        let mut bv_drain = constrained_bv.into_iter();
+        loop {
+            let chunk: Vec<BatchObligation<M>> = bv_drain.by_ref().take(16).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            match self.solve_bv64_chunk(z3, chunk, 350)? {
+                ChunkResult::Unsat => {}
+                ChunkResult::Hit {
+                    meta,
+                    witness,
+                    probes,
+                } => {
+                    return Ok(BatchOutcome::Hit {
+                        meta,
+                        witness,
+                        probes,
+                    });
                 }
-                nia_solver.from_string(full_smt);
-                for _cegar_step in 0..=16 {
-                    match nia_solver.check() {
-                        SatResult::Unsat => return Ok(Some(SatOutcome::Unsat)),
-                        SatResult::Unknown => {
-                            let reason = match nia_solver.get_reason_unknown() {
-                                Some(r) => r,
-                                None => "unknown".to_string(),
-                            };
-                            return Ok(Some(SatOutcome::Unknown(format!(
-                                "Z3 QF_NIA returned unknown ({})",
-                                reason
-                            ))));
+                ChunkResult::NeedSplit(mut items, reason) => {
+                    if items.len() <= 1 {
+                        if first_unknown.is_none() {
+                            first_unknown = Some(reason);
                         }
-                        SatResult::Sat => {}
-                    }
-                    let cand_model = nia_solver
-                        .get_model()
-                        .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
-                    let mut refinements = Vec::new();
-                    let mut unevaluatable = false;
-                    for bo in &self.bitwise_obligations {
-                        match (
-                            eval_model_i128(&cand_model, &nia_ctx, &bo.out_var),
-                            eval_model_i128(&cand_model, &nia_ctx, &bo.lhs_var),
-                            eval_model_i128(&cand_model, &nia_ctx, &bo.rhs_var),
-                        ) {
-                            (Some(ov), Some(lv), Some(rv)) => {
-                                match eval_exact_bitop(bo.kind, lv, rv) {
-                                    Some(exact_v) => {
-                                        if ov != exact_v {
-                                            refinements.push(format!(
-                                                "(assert (=> (and (= {} {}) (= {} {})) (= {} {})))\n",
-                                                bo.lhs_var,
-                                                smt_i128(lv),
-                                                bo.rhs_var,
-                                                smt_i128(rv),
-                                                bo.out_var,
-                                                smt_i128(exact_v)
-                                            ));
-                                        }
-                                    }
-                                    None => {
-                                        unevaluatable = true;
-                                        break;
+                    } else {
+                        let mid = items.len() / 2;
+                        let right = items.split_off(mid);
+                        for sub in [items, right] {
+                            match self.solve_bv64_chunk(z3, sub, 120)? {
+                                ChunkResult::Unsat => {}
+                                ChunkResult::Hit {
+                                    meta,
+                                    witness,
+                                    probes,
+                                } => {
+                                    return Ok(BatchOutcome::Hit {
+                                        meta,
+                                        witness,
+                                        probes,
+                                    });
+                                }
+                                ChunkResult::NeedSplit(_, r2) => {
+                                    if first_unknown.is_none() {
+                                        first_unknown = Some(r2);
                                     }
                                 }
                             }
-                            _ => {
-                                unevaluatable = true;
-                                break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut int_drain = constrained_int.into_iter();
+        loop {
+            let chunk: Vec<BatchObligation<M>> = int_drain.by_ref().take(24).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            match self.solve_int_chunk(z3, chunk, 350, true)? {
+                ChunkResult::Unsat => {}
+                ChunkResult::Hit {
+                    meta,
+                    witness,
+                    probes,
+                } => {
+                    return Ok(BatchOutcome::Hit {
+                        meta,
+                        witness,
+                        probes,
+                    });
+                }
+                ChunkResult::NeedSplit(mut items, reason) => {
+                    if items.len() <= 1 {
+                        if first_unknown.is_none() {
+                            first_unknown = Some(reason);
+                        }
+                    } else {
+                        let mid = items.len() / 2;
+                        let right = items.split_off(mid);
+                        for sub in [items, right] {
+                            match self.solve_int_chunk(z3, sub, 120, false)? {
+                                ChunkResult::Unsat => {}
+                                ChunkResult::Hit {
+                                    meta,
+                                    witness,
+                                    probes,
+                                } => {
+                                    return Ok(BatchOutcome::Hit {
+                                        meta,
+                                        witness,
+                                        probes,
+                                    });
+                                }
+                                ChunkResult::NeedSplit(_, r2) => {
+                                    if first_unknown.is_none() {
+                                        first_unknown = Some(r2);
+                                    }
+                                }
                             }
                         }
                     }
-                    if unevaluatable {
-                        return Ok(None);
-                    }
-                    if refinements.is_empty() {
-                        return Ok(Some(SatOutcome::Sat(extract_vals_on_ctx(
-                            &cand_model,
-                            &nia_ctx,
-                        ))));
-                    }
-                    for r_smt in &refinements {
-                        nia_solver.from_string(r_smt.clone());
-                    }
                 }
-                Ok(None)
-            };
+            }
+        }
 
-            let mut pinned_sat: Option<BTreeMap<String, i64>> = None;
-            if !z3.has_refutation && z3.timeout_strikes < 2 {
-                for pin_set in &candidate_dim_pins {
-                    if let Some(SatOutcome::Sat(vals)) = run_bounded_nia(pin_set, 60)? {
-                        pinned_sat = Some(vals);
-                        break;
+        if let Some(u_msg) = first_unknown {
+            return Ok(BatchOutcome::Unknown(u_msg));
+        }
+
+        for (t_name, u_ob) in unconstrained_obs {
+            let single_res = if self.obligation_uses_bv64(&u_ob) {
+                self.solve_bv64_chunk(z3, vec![u_ob], 250)?
+            } else {
+                self.solve_int_chunk(z3, vec![u_ob], 250, true)?
+            };
+            match single_res {
+                ChunkResult::Unsat => {}
+                ChunkResult::Hit { .. } => {
+                    return Ok(BatchOutcome::Unknown(format!(
+                        "Missing index_domain contract on indirect tensor '{}'",
+                        t_name
+                    )));
+                }
+                ChunkResult::NeedSplit(_, r) => {
+                    return Ok(BatchOutcome::Unknown(r));
+                }
+            }
+        }
+
+        Ok(BatchOutcome::AllUnsat)
+    }
+
+    fn solve_bv64_chunk<M>(
+        &self,
+        z3: &mut Z3Process,
+        mut chunk: Vec<BatchObligation<M>>,
+        timeout_ms: u32,
+    ) -> Result<ChunkResult<M>, String> {
+        let refs: Vec<&BatchObligation<M>> = chunk.iter().collect();
+        let base = self.build_active_base_constraints(&refs, z3.record_transcript);
+        let record_tr = z3.record_transcript;
+        let mut cert_opt: Option<String> = None;
+        let res = {
+            let z3_ctx = &z3.ctx;
+            let mut comp = BvCompiler::new(z3_ctx, self);
+            for bc in &base {
+                let ba = comp.compile_bool(bc)?;
+                comp.aux_assertions.push(ba);
+            }
+
+            let mut indicators: Vec<Bool<'_>> = Vec::with_capacity(chunk.len());
+            if chunk.len() == 1 {
+                let ga = comp.compile_bool(&chunk[0].guard)?;
+                let va = comp.compile_bool(&chunk[0].violation)?;
+                comp.aux_assertions.push(ga);
+                comp.aux_assertions.push(va);
+            } else {
+                for (idx, ob) in chunk.iter().enumerate() {
+                    let ga = comp.compile_bool(&ob.guard)?;
+                    let va = comp.compile_bool(&ob.violation)?;
+                    let conj = Bool::and(z3_ctx, &[&ga, &va]);
+                    let ind = Bool::new_const(z3_ctx, format!("__bv_ind_{}", idx));
+                    comp.aux_assertions.push(ind._eq(&conj));
+                    indicators.push(ind);
+                }
+                let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
+                comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
+            }
+
+            let solver = match Solver::new_for_logic(z3_ctx, "QF_BV") {
+                Some(s) => s,
+                None => Solver::new(z3_ctx),
+            };
+            let mut params = Params::new(z3_ctx);
+            params.set_u32("timeout", timeout_ms);
+            solver.set_params(&params);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+
+            match solver.check() {
+                SatResult::Unsat => {
+                    if record_tr {
+                        cert_opt = Some(format_solver_certificate(&solver));
+                    }
+                    ChunkResult::Unsat
+                }
+                SatResult::Unknown => {
+                    let reason = match solver.get_reason_unknown() {
+                        Some(r) => r,
+                        None => "unknown".to_string(),
+                    };
+                    ChunkResult::NeedSplit(chunk, format!("Z3 QF_BV returned unknown ({})", reason))
+                }
+                SatResult::Sat => {
+                    let model = solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 QF_BV model on SAT outcome".to_string())?;
+                    let hit_idx = if chunk.len() == 1 {
+                        0usize
+                    } else {
+                        let mut found = 0usize;
+                        for (idx, ind) in indicators.iter().enumerate() {
+                            if model.eval(ind, true).and_then(|b| b.as_bool()) == Some(true) {
+                                found = idx;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let hit_ob = chunk.swap_remove(hit_idx);
+                    let mut probes = BTreeMap::new();
+                    for (pname, pexpr) in &hit_ob.probe_exprs {
+                        let past = comp.compile_sym(pexpr)?;
+                        if let Some(pv) = eval_bv_ast_i64(&model, &past) {
+                            probes.insert(pname.clone(), pv);
+                        }
+                    }
+                    let witness_refs: Vec<&str> =
+                        hit_ob.witness_vars.iter().map(|s| s.as_str()).collect();
+                    let witness = self.extract_bv_witness(&model, &comp, &witness_refs);
+                    ChunkResult::Hit {
+                        meta: hit_ob.meta,
+                        witness,
+                        probes,
                     }
                 }
             }
-            match pinned_sat {
-                Some(vals) => vals,
-                None => match run_bounded_nia(&[], nia_timeout_ms)? {
-                    Some(SatOutcome::Unsat) => return Ok(SatOutcome::Unsat),
-                    Some(SatOutcome::Unknown(msg)) => {
-                        z3.timeout_strikes += 1;
-                        return Ok(SatOutcome::Unknown(msg));
+        };
+        if let Some(c_str) = cert_opt {
+            z3.transcript.push(c_str);
+        }
+        Ok(res)
+    }
+
+    fn build_candidate_dim_pins(&self, lia_dim_pin: &[(String, i64)]) -> Vec<Vec<(String, i64)>> {
+        let mut candidate_pins: Vec<Vec<(String, i64)>> = Vec::new();
+        if self.contract.dim_order.is_empty() {
+            return candidate_pins;
+        }
+        if lia_dim_pin.len() == self.contract.dim_order.len() {
+            candidate_pins.push(lia_dim_pin.to_vec());
+        }
+        let mut min_pin = Vec::new();
+        let mut max_pin = Vec::new();
+        for d in &self.contract.dim_order {
+            if let Some(&dv) = self.dim_defaults.get(d) {
+                min_pin.push((d.clone(), dv));
+            }
+            if let Some(db) = self.contract.dims.get(d) {
+                let div = db.divisible_by.max(1);
+                let aligned_max = if div <= 1 {
+                    db.max_val
+                } else {
+                    (db.max_val.div_euclid(div) * div).max(db.min_val)
+                };
+                if aligned_max >= db.min_val && aligned_max <= db.max_val {
+                    max_pin.push((d.clone(), aligned_max));
+                }
+            }
+        }
+        if max_pin.len() == self.contract.dim_order.len() && !candidate_pins.contains(&max_pin) {
+            candidate_pins.push(max_pin);
+        }
+        if min_pin.len() == self.contract.dim_order.len() && !candidate_pins.contains(&min_pin) {
+            candidate_pins.push(min_pin);
+        }
+        candidate_pins
+    }
+
+    fn solve_int_chunk<M>(
+        &self,
+        z3: &mut Z3Process,
+        mut chunk: Vec<BatchObligation<M>>,
+        timeout_ms: u32,
+        allow_split: bool,
+    ) -> Result<ChunkResult<M>, String> {
+        let refs: Vec<&BatchObligation<M>> = chunk.iter().collect();
+        let base = self.build_active_base_constraints(&refs, z3.record_transcript);
+        let record_tr = z3.record_transcript;
+        let mut cert_opt: Option<String> = None;
+        let mut fallback_nia: Option<(Vec<(String, i64)>, Option<String>)> = None;
+
+        let initial_res = {
+            let z3_ctx = &z3.ctx;
+            let mut comp = IntCompiler::new(z3_ctx, self, false);
+            for bc in &base {
+                let ba = comp.compile_bool(bc)?;
+                comp.aux_assertions.push(ba);
+            }
+
+            let mut indicators: Vec<Bool<'_>> = Vec::with_capacity(chunk.len());
+            if chunk.len() == 1 {
+                let ga = comp.compile_bool(&chunk[0].guard)?;
+                let va = comp.compile_bool(&chunk[0].violation)?;
+                comp.aux_assertions.push(ga);
+                comp.aux_assertions.push(va);
+            } else {
+                for (idx, ob) in chunk.iter().enumerate() {
+                    let ga = comp.compile_bool(&ob.guard)?;
+                    let va = comp.compile_bool(&ob.violation)?;
+                    let conj = Bool::and(z3_ctx, &[&ga, &va]);
+                    let ind = Bool::new_const(z3_ctx, format!("__int_ind_{}", idx));
+                    comp.aux_assertions.push(ind._eq(&conj));
+                    indicators.push(ind);
+                }
+                let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
+                comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
+            }
+            comp.emit_shared_factor_axioms();
+
+            let solver = if !comp.used_bv_bridge {
+                match Solver::new_for_logic(z3_ctx, "QF_LIA") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                }
+            } else {
+                Solver::new(z3_ctx)
+            };
+            let mut params = Params::new(z3_ctx);
+            params.set_u32("timeout", timeout_ms);
+            solver.set_params(&params);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+
+            match solver.check() {
+                SatResult::Unsat => {
+                    if record_tr {
+                        cert_opt = Some(format_solver_certificate(&solver));
                     }
-                    Some(SatOutcome::Sat(vals)) => vals,
-                    None => {
-                        z3.timeout_strikes += 1;
-                        return Ok(SatOutcome::Unknown(
-                            "QF_NIA bitwise abstraction inconclusive after CEGAR refinement"
-                                .to_string(),
-                        ));
+                    Some(ChunkResult::Unsat)
+                }
+                SatResult::Unknown => {
+                    let reason = match solver.get_reason_unknown() {
+                        Some(r) => r,
+                        None => "unknown".to_string(),
+                    };
+                    fallback_nia = Some((Vec::new(), Some(format!("Z3 returned unknown ({})", reason))));
+                    None
+                }
+                SatResult::Sat => {
+                    let model = solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 model on SAT outcome".to_string())?;
+                    if comp.bilinear_is_exact(&model) {
+                        let hit_idx = if chunk.len() == 1 {
+                            0usize
+                        } else {
+                            let mut found = 0usize;
+                            for (idx, ind) in indicators.iter().enumerate() {
+                                if model.eval(ind, true).and_then(|b| b.as_bool()) == Some(true) {
+                                    found = idx;
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        let hit_ob = chunk.swap_remove(hit_idx);
+                        let mut probes = BTreeMap::new();
+                        for (pname, pexpr) in &hit_ob.probe_exprs {
+                            let past = comp.compile_sym(pexpr)?;
+                            if let Some(pv) = eval_int_ast_i64(&model, &past) {
+                                probes.insert(pname.clone(), pv);
+                            }
+                        }
+                        let witness_refs: Vec<&str> =
+                            hit_ob.witness_vars.iter().map(|s| s.as_str()).collect();
+                        let witness = self.extract_int_witness(&model, &comp, &witness_refs);
+                        Some(ChunkResult::Hit {
+                            meta: hit_ob.meta,
+                            witness,
+                            probes,
+                        })
+                    } else {
+                        let mut lia_dim_pin = Vec::new();
+                        for d in &self.contract.dim_order {
+                            if let Some(d_ast) = comp.var_map.get(d) {
+                                if let Some(dv) = eval_int_ast_i64(&model, d_ast) {
+                                    lia_dim_pin.push((d.clone(), dv));
+                                }
+                            } else if let Some(&dv) = self.dim_defaults.get(d) {
+                                lia_dim_pin.push((d.clone(), dv));
+                            }
+                        }
+                        fallback_nia = Some((lia_dim_pin, None));
+                        None
                     }
-                },
+                }
             }
         };
 
-        if let Some(t_unconstrained) = self.unconstrained_load_tensors.first() {
-            return Ok(SatOutcome::Unknown(format!(
-                "Missing index_domain contract on indirect tensor '{}'",
-                t_unconstrained
-            )));
+        if let Some(c_str) = cert_opt {
+            z3.transcript.push(c_str);
+        }
+        if let Some(done) = initial_res {
+            return Ok(done);
         }
 
+        let (lia_dim_pin, lia_timeout_reason) = match fallback_nia {
+            Some(pair) => pair,
+            None => (Vec::new(), None),
+        };
+        let candidate_pins = self.build_candidate_dim_pins(&lia_dim_pin);
+
+        let mut nia_cert: Option<String> = None;
+        let out = {
+            let z3_ctx = &z3.ctx;
+            let try_batch_nia = |items: &[BatchObligation<M>],
+                                 pins: &[(String, i64)],
+                                 t_ms: u32|
+             -> Result<
+                (
+                    SatResult,
+                    Solver<'_>,
+                    IntCompiler<'_, '_>,
+                    Vec<Bool<'_>>,
+                ),
+                String,
+            > {
+                let mut comp = IntCompiler::new(z3_ctx, self, true);
+                for bc in &base {
+                    let ba = comp.compile_bool(bc)?;
+                    comp.aux_assertions.push(ba);
+                }
+                let mut indicators: Vec<Bool<'_>> = Vec::with_capacity(items.len());
+                if items.len() == 1 {
+                    let ga = comp.compile_bool(&items[0].guard)?;
+                    let va = comp.compile_bool(&items[0].violation)?;
+                    comp.aux_assertions.push(ga);
+                    comp.aux_assertions.push(va);
+                } else {
+                    for (idx, ob) in items.iter().enumerate() {
+                        let ga = comp.compile_bool(&ob.guard)?;
+                        let va = comp.compile_bool(&ob.violation)?;
+                        let conj = Bool::and(z3_ctx, &[&ga, &va]);
+                        let ind = Bool::new_const(z3_ctx, format!("__nia_ind_{}", idx));
+                        comp.aux_assertions.push(ind._eq(&conj));
+                        indicators.push(ind);
+                    }
+                    let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
+                    comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
+                }
+                for (dn, dv) in pins {
+                    let d_ast = comp.get_or_declare_var(dn);
+                    comp.aux_assertions
+                        .push(d_ast._eq(&Int::from_i64(z3_ctx, *dv)));
+                }
+                let solver = Solver::new(z3_ctx);
+                let mut params = Params::new(z3_ctx);
+                params.set_u32("timeout", t_ms);
+                solver.set_params(&params);
+                for a in &comp.aux_assertions {
+                    solver.assert(a);
+                }
+                let res = solver.check();
+                Ok((res, solver, comp, indicators))
+            };
+
+            let mut pin_hit = None;
+            for pin_set in &candidate_pins {
+                let (res, solver, mut comp, indicators) = try_batch_nia(&chunk, pin_set, 45)?;
+                if res == SatResult::Sat {
+                    let model = solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
+                    let hit_idx = if chunk.len() == 1 {
+                        0usize
+                    } else {
+                        let mut found = 0usize;
+                        for (idx, ind) in indicators.iter().enumerate() {
+                            if model.eval(ind, true).and_then(|b| b.as_bool()) == Some(true) {
+                                found = idx;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let mut probes = BTreeMap::new();
+                    for (pname, pexpr) in &chunk[hit_idx].probe_exprs {
+                        let past = comp.compile_sym(pexpr)?;
+                        if let Some(pv) = eval_int_ast_i64(&model, &past) {
+                            probes.insert(pname.clone(), pv);
+                        }
+                    }
+                    let witness_refs: Vec<&str> =
+                        chunk[hit_idx].witness_vars.iter().map(|s| s.as_str()).collect();
+                    let witness = self.extract_int_witness(&model, &comp, &witness_refs);
+                    pin_hit = Some((hit_idx, witness, probes));
+                    break;
+                }
+            }
+
+            if let Some((hit_idx, witness, probes)) = pin_hit {
+                let hit_ob = chunk.swap_remove(hit_idx);
+                ChunkResult::Hit {
+                    meta: hit_ob.meta,
+                    witness,
+                    probes,
+                }
+            } else if let Some(lia_reason) = lia_timeout_reason {
+                let rest = if allow_split { chunk } else { Vec::new() };
+                ChunkResult::NeedSplit(rest, lia_reason)
+            } else {
+                let (res, solver, mut comp, indicators) = try_batch_nia(&chunk, &[], 450)?;
+                match res {
+                    SatResult::Unsat => {
+                        if record_tr {
+                            nia_cert = Some(format_solver_certificate(&solver));
+                        }
+                        ChunkResult::Unsat
+                    }
+                    SatResult::Unknown => {
+                        let reason = match solver.get_reason_unknown() {
+                            Some(r) => r,
+                            None => "unknown".to_string(),
+                        };
+                        let rest = if allow_split { chunk } else { Vec::new() };
+                        ChunkResult::NeedSplit(
+                            rest,
+                            format!("Z3 QF_NIA returned unknown ({})", reason),
+                        )
+                    }
+                    SatResult::Sat => {
+                        let model = solver
+                            .get_model()
+                            .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
+                        let hit_idx = if chunk.len() == 1 {
+                            0usize
+                        } else {
+                            let mut found = 0usize;
+                            for (idx, ind) in indicators.iter().enumerate() {
+                                if model.eval(ind, true).and_then(|b| b.as_bool()) == Some(true) {
+                                    found = idx;
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        let hit_ob = chunk.swap_remove(hit_idx);
+                        let mut probes = BTreeMap::new();
+                        for (pname, pexpr) in &hit_ob.probe_exprs {
+                            let past = comp.compile_sym(pexpr)?;
+                            if let Some(pv) = eval_int_ast_i64(&model, &past) {
+                                probes.insert(pname.clone(), pv);
+                            }
+                        }
+                        let witness_refs: Vec<&str> =
+                            hit_ob.witness_vars.iter().map(|s| s.as_str()).collect();
+                        let witness = self.extract_int_witness(&model, &comp, &witness_refs);
+                        ChunkResult::Hit {
+                            meta: hit_ob.meta,
+                            witness,
+                            probes,
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(c_str) = nia_cert {
+            z3.transcript.push(c_str);
+        }
+        Ok(out)
+    }
+
+    fn extract_bv_witness<'ctx>(
+        &self,
+        model: &z3::Model<'ctx>,
+        comp: &BvCompiler<'ctx, '_>,
+        witness_vars: &[&str],
+    ) -> BTreeMap<String, i64> {
         let mut witness = BTreeMap::new();
         for d in &self.contract.dim_order {
-            if let Some(&v) = final_vals.get(d) {
-                witness.insert(d.clone(), v);
+            if let Some(ast) = comp.var_map.get(d) {
+                if let Some(v) = eval_bv_ast_i64(model, ast) {
+                    witness.insert(d.clone(), v);
+                    continue;
+                }
+            }
+            if let Some(&def_v) = self.dim_defaults.get(d) {
+                witness.insert(d.clone(), def_v);
             }
         }
         for &wv in witness_vars {
-            if let Some(&v) = final_vals.get(wv) {
-                witness.insert(wv.to_string(), v);
+            if !witness.contains_key(wv) {
+                if let Some(ast) = comp.var_map.get(wv) {
+                    if let Some(v) = eval_bv_ast_i64(model, ast) {
+                        witness.insert(wv.to_string(), v);
+                    }
+                }
             }
         }
-        for ((t_name, _), u_var) in &self.uninterp_cache {
-            if let Some(&v) = final_vals.get(u_var) {
+        for ((t_name, _), ast) in &comp.uninterp_map {
+            if let Some(v) = eval_bv_ast_i64(model, ast) {
                 witness.insert(format!("load({})", t_name), v);
             }
         }
-        Ok(SatOutcome::Sat(witness))
+        witness
     }
 
-    pub fn minimize_dims(
+    fn extract_int_witness<'ctx>(
+        &self,
+        model: &z3::Model<'ctx>,
+        comp: &IntCompiler<'ctx, '_>,
+        witness_vars: &[&str],
+    ) -> BTreeMap<String, i64> {
+        let mut witness = BTreeMap::new();
+        for d in &self.contract.dim_order {
+            if let Some(ast) = comp.var_map.get(d) {
+                if let Some(v) = eval_int_ast_i64(model, ast) {
+                    witness.insert(d.clone(), v);
+                    continue;
+                }
+            }
+            if let Some(&def_v) = self.dim_defaults.get(d) {
+                witness.insert(d.clone(), def_v);
+            }
+        }
+        for &wv in witness_vars {
+            if !witness.contains_key(wv) {
+                if let Some(ast) = comp.var_map.get(wv) {
+                    if let Some(v) = eval_int_ast_i64(model, ast) {
+                        witness.insert(wv.to_string(), v);
+                    }
+                }
+            }
+        }
+        for ((t_name, _), ast) in &comp.uninterp_map {
+            if let Some(v) = eval_int_ast_i64(model, ast) {
+                witness.insert(format!("load({})", t_name), v);
+            }
+        }
+        witness
+    }
+
+    pub fn minimize_dims_exprs(
         &self,
         _z3: &mut Z3Process,
-        extra_assertions: &[String],
+        constraints: &[BoolExpr],
+        i128_eq: Option<(&SymExpr, i128)>,
     ) -> Result<Option<BTreeMap<String, i64>>, String> {
-        if self.contract.dim_order.is_empty() {
+        if self.contract.dim_order.is_empty() || self.domain_empty {
             return Ok(None);
         }
         let mut cfg = Config::new();
         cfg.set_model_generation(true);
-        cfg.set_timeout_msec(1500);
+        cfg.set_timeout_msec(1000);
         let opt_ctx = Context::new(&cfg);
+        let mut comp = IntCompiler::new(&opt_ctx, self, true);
+        for d_name in &self.contract.dim_order {
+            comp.get_or_declare_var(d_name);
+            if let Some(dcs) = self.dim_constraints.get(d_name) {
+                for dc in dcs {
+                    let a = comp.compile_bool(dc)?;
+                    comp.aux_assertions.push(a);
+                }
+            }
+        }
+        for ec in &self.exec_constraints {
+            let a = comp.compile_bool(ec)?;
+            comp.aux_assertions.push(a);
+        }
+        for c in constraints {
+            let a = comp.compile_bool(c)?;
+            comp.aux_assertions.push(a);
+        }
+        if let Some((se, target_v)) = i128_eq {
+            let lhs = comp.compile_sym(se)?;
+            let rhs = int_from_i128(&opt_ctx, target_v)?;
+            comp.aux_assertions.push(lhs._eq(&rhs));
+        }
+
         let opt = Optimize::new(&opt_ctx);
-        let body = self.build_assertions_smt2(extra_assertions, true);
-        opt.from_string(body);
+        for a in &comp.aux_assertions {
+            opt.assert(a);
+        }
 
         let dim_asts: Vec<Int<'_>> = self
             .contract
             .dim_order
             .iter()
-            .map(|d| Int::new_const(&opt_ctx, d.as_str()))
+            .map(|d| comp.get_or_declare_var(d))
             .collect();
         let dim_refs: Vec<&Int<'_>> = dim_asts.iter().collect();
         let sum_ast = Int::add(&opt_ctx, &dim_refs);
@@ -1950,7 +2110,7 @@ impl<'a> SmtContext<'a> {
         };
         let mut sol = BTreeMap::new();
         for (d_name, d_ast) in self.contract.dim_order.iter().zip(dim_asts.iter()) {
-            match model.eval(d_ast, true).and_then(|e| e.as_i64()) {
+            match eval_int_ast_i64(&model, d_ast) {
                 Some(v) => {
                     sol.insert(d_name.clone(), v);
                 }
@@ -1958,5 +2118,1145 @@ impl<'a> SmtContext<'a> {
             }
         }
         Ok(Some(sol))
+    }
+}
+
+enum ChunkResult<M> {
+    Unsat,
+    Hit {
+        meta: M,
+        witness: BTreeMap<String, i64>,
+        probes: BTreeMap<String, i64>,
+    },
+    NeedSplit(Vec<BatchObligation<M>>, String),
+}
+
+struct BvCompiler<'ctx, 'a> {
+    ctx: &'ctx Context,
+    env: &'a SmtContext<'a>,
+    var_map: BTreeMap<String, BV<'ctx>>,
+    sym_memo: BTreeMap<SymExpr, BV<'ctx>>,
+    bool_memo: BTreeMap<BoolExpr, Bool<'ctx>>,
+    uninterp_map: BTreeMap<(String, SymExpr), BV<'ctx>>,
+    aux_assertions: Vec<Bool<'ctx>>,
+    fresh_seq: usize,
+}
+
+impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
+    fn new(ctx: &'ctx Context, env: &'a SmtContext<'a>) -> Self {
+        Self {
+            ctx,
+            env,
+            var_map: BTreeMap::new(),
+            sym_memo: BTreeMap::new(),
+            bool_memo: BTreeMap::new(),
+            uninterp_map: BTreeMap::new(),
+            aux_assertions: Vec::new(),
+            fresh_seq: 0,
+        }
+    }
+
+    fn fresh_bv(&mut self, prefix: &str) -> BV<'ctx> {
+        self.fresh_seq += 1;
+        BV::new_const(self.ctx, format!("__{}_{}", prefix, self.fresh_seq), 64)
+    }
+
+    fn get_or_declare_var(&mut self, name: &str) -> BV<'ctx> {
+        if let Some(v) = self.var_map.get(name) {
+            return v.clone();
+        }
+        let ast = BV::new_const(self.ctx, name, 64);
+        if name.starts_with("__f2i_") {
+            self.aux_assertions
+                .push(ast.bvsge(&BV::from_i64(self.ctx, 0, 64)));
+            self.aux_assertions
+                .push(ast.bvsle(&BV::from_i64(self.ctx, i64::from(i32::MAX), 64)));
+        } else if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
+            if lo >= BV_SAFE_LO && hi <= BV_SAFE_HI {
+                self.aux_assertions
+                    .push(ast.bvsge(&BV::from_i64(self.ctx, lo as i64, 64)));
+                self.aux_assertions
+                    .push(ast.bvsle(&BV::from_i64(self.ctx, hi as i64, 64)));
+            }
+            if let Some(db) = self.env.contract.dims.get(name) {
+                if db.divisible_by > 1 {
+                    let zero = BV::from_i64(self.ctx, 0, 64);
+                    if (db.divisible_by as u64).is_power_of_two() {
+                        let mask = BV::from_i64(self.ctx, db.divisible_by - 1, 64);
+                        self.aux_assertions.push(ast.bvand(&mask)._eq(&zero));
+                    } else {
+                        let div_bv = BV::from_i64(self.ctx, db.divisible_by, 64);
+                        self.aux_assertions.push(ast.bvsmod(&div_bv)._eq(&zero));
+                    }
+                }
+            }
+        }
+        self.var_map.insert(name.to_string(), ast.clone());
+        ast
+    }
+
+    fn compile_euclid_const(&mut self, n: &SymExpr, d: i64) -> Result<(BV<'ctx>, BV<'ctx>), String> {
+        if d <= 0 {
+            return Err(format!("Non-positive Euclidean divisor {}", d));
+        }
+        let na = self.compile_sym(n)?;
+        let n_bounds = self.env.infer_bounds(n);
+        if let Some((lo, hi)) = n_bounds {
+            if lo >= 0 && hi < i128::from(d) {
+                return Ok((BV::from_i64(self.ctx, 0, 64), na));
+            }
+            if lo == hi {
+                let q = lo.div_euclid(i128::from(d)) as i64;
+                let r = lo.rem_euclid(i128::from(d)) as i64;
+                return Ok((
+                    BV::from_i64(self.ctx, q, 64),
+                    BV::from_i64(self.ctx, r, 64),
+                ));
+            }
+        }
+        if (d as u64).is_power_of_two() {
+            let sh = BV::from_u64(self.ctx, u64::from((d as u64).trailing_zeros()), 64);
+            let q = if n_bounds.is_some_and(|(lo, _)| lo >= 0) {
+                na.bvlshr(&sh)
+            } else {
+                na.bvashr(&sh)
+            };
+            let r = na.bvand(&BV::from_i64(self.ctx, d - 1, 64));
+            return Ok((q, r));
+        }
+        let d_bv = BV::from_i64(self.ctx, d, 64);
+        if n_bounds.is_some_and(|(lo, _)| lo >= 0) {
+            Ok((na.bvudiv(&d_bv), na.bvurem(&d_bv)))
+        } else {
+            let r = na.bvsmod(&d_bv);
+            let q = na.bvsub(&r).bvsdiv(&d_bv);
+            Ok((q, r))
+        }
+    }
+
+    fn compile_sym(&mut self, expr: &SymExpr) -> Result<BV<'ctx>, String> {
+        if let Some(cached) = self.sym_memo.get(expr) {
+            return Ok(cached.clone());
+        }
+        let built = match expr {
+            SymExpr::Const(v) => BV::from_i64(self.ctx, *v, 64),
+            SymExpr::Var(n) => {
+                if n.starts_with("__f2i_") {
+                    self.get_or_declare_var(n)
+                } else if let Some(se) = self.env.scalar_exprs.get(n) {
+                    self.compile_sym(se)?
+                } else if !self.env.allowed_symbols.contains(n) {
+                    return Err(format!(
+                        "Unbound symbolic identifier '{}' outside closed contract environment",
+                        n
+                    ));
+                } else {
+                    self.get_or_declare_var(n)
+                }
+            }
+            SymExpr::NarrowCast { expr: inner, .. } => self.compile_sym(inner)?,
+            SymExpr::Add(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvadd(&rb)
+            }
+            SymExpr::Sub(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvsub(&rb)
+            }
+            SymExpr::Mul(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvmul(&rb)
+            }
+            SymExpr::FloorDiv(n, d) => self.compile_euclid_const(n, *d)?.0,
+            SymExpr::Mod(n, d) => {
+                if *d > 0 {
+                    if (*d as u64).is_power_of_two() && self.env.known_pow2_align(n) >= *d {
+                        BV::from_i64(self.ctx, 0, 64)
+                    } else if let SymExpr::Var(vn) = n.strip_narrow() {
+                        if self
+                            .env
+                            .contract
+                            .dims
+                            .get(vn)
+                            .is_some_and(|db| db.divisible_by > 1 && db.divisible_by % *d == 0)
+                        {
+                            BV::from_i64(self.ctx, 0, 64)
+                        } else {
+                            self.compile_euclid_const(n, *d)?.1
+                        }
+                    } else {
+                        self.compile_euclid_const(n, *d)?.1
+                    }
+                } else {
+                    return Err(format!("Non-positive Euclidean divisor {}", d));
+                }
+            }
+            SymExpr::CeilDiv(n, d) => {
+                let (q, r) = self.compile_euclid_const(n, *d)?;
+                let zero = BV::from_i64(self.ctx, 0, 64);
+                let one = BV::from_i64(self.ctx, 1, 64);
+                r._eq(&zero).ite(&q, &q.bvadd(&one))
+            }
+            SymExpr::AlignUp(e, a) => {
+                if *a <= 1 {
+                    self.compile_sym(e)?
+                } else if (*a as u64).is_power_of_two() {
+                    let ea = self.compile_sym(e)?;
+                    ea.bvadd(&BV::from_i64(self.ctx, *a - 1, 64))
+                        .bvand(&BV::from_i64(self.ctx, -(*a), 64))
+                } else {
+                    let (q, r) = self.compile_euclid_const(e, *a)?;
+                    let zero = BV::from_i64(self.ctx, 0, 64);
+                    let one = BV::from_i64(self.ctx, 1, 64);
+                    let q_up = r._eq(&zero).ite(&q, &q.bvadd(&one));
+                    q_up.bvmul(&BV::from_i64(self.ctx, *a, 64))
+                }
+            }
+            SymExpr::SymDiv(n, d) => {
+                if let SymExpr::Const(c) = d.strip_narrow() {
+                    self.compile_euclid_const(n, *c)?.0
+                } else {
+                    let na = self.compile_sym(n)?;
+                    let db = self.compile_sym(d)?;
+                    self.aux_assertions
+                        .push(db.bvsge(&BV::from_i64(self.ctx, 1, 64)));
+                    if self.env.infer_bounds(n).is_some_and(|(lo, _)| lo >= 0) {
+                        na.bvudiv(&db)
+                    } else {
+                        let r = na.bvsmod(&db);
+                        na.bvsub(&r).bvsdiv(&db)
+                    }
+                }
+            }
+            SymExpr::SymMod(n, d) => {
+                if let SymExpr::Const(c) = d.strip_narrow() {
+                    self.compile_euclid_const(n, *c)?.1
+                } else {
+                    let na = self.compile_sym(n)?;
+                    let db = self.compile_sym(d)?;
+                    self.aux_assertions
+                        .push(db.bvsge(&BV::from_i64(self.ctx, 1, 64)));
+                    if self.env.infer_bounds(n).is_some_and(|(lo, _)| lo >= 0) {
+                        na.bvurem(&db)
+                    } else {
+                        na.bvsmod(&db)
+                    }
+                }
+            }
+            SymExpr::BitAnd(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvand(&rb)
+            }
+            SymExpr::BitOr(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvor(&rb)
+            }
+            SymExpr::BitXor(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvxor(&rb)
+            }
+            SymExpr::BitShl(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                la.bvshl(&rb)
+            }
+            SymExpr::BitShr(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                if self.env.infer_bounds(l).is_some_and(|(lo, _)| lo >= 0) {
+                    la.bvlshr(&rb)
+                } else {
+                    la.bvashr(&rb)
+                }
+            }
+            SymExpr::UninterpretedLoad { tensor, index } => {
+                let key = (tensor.clone(), (**index).clone());
+                if let Some(existing) = self.uninterp_map.get(&key) {
+                    return Ok(existing.clone());
+                }
+                let _ = self.compile_sym(index)?;
+                let sym = self.fresh_bv(&format!("load_{}", tensor));
+                if let Some(dom) = self
+                    .env
+                    .contract
+                    .tensors
+                    .get(tensor)
+                    .and_then(|tb| tb.index_domain.as_ref())
+                {
+                    let min_e = parse_contract_expr(&dom.min_expr)?;
+                    let max_e = parse_contract_expr(&dom.max_exclusive_dim)?;
+                    let min_bv = self.compile_sym(&min_e)?;
+                    let max_bv = self.compile_sym(&max_e)?;
+                    self.aux_assertions.push(sym.bvsge(&min_bv));
+                    self.aux_assertions.push(sym.bvslt(&max_bv));
+                } else {
+                    self.aux_assertions
+                        .push(sym.bvsge(&BV::from_i64(self.ctx, i64::from(i32::MIN), 64)));
+                    self.aux_assertions
+                        .push(sym.bvsle(&BV::from_i64(self.ctx, i64::from(i32::MAX), 64)));
+                }
+                self.uninterp_map.insert(key, sym.clone());
+                sym
+            }
+            SymExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let cb = self.compile_bool(cond)?;
+                let tv = self.compile_sym(then_val)?;
+                let ev = self.compile_sym(else_val)?;
+                cb.ite(&tv, &ev)
+            }
+            SymExpr::UnknownVal(_) => {
+                return Err(format!("Non-lowerable expression in SMT context: {:?}", expr));
+            }
+        };
+        self.sym_memo.insert(expr.clone(), built.clone());
+        Ok(built)
+    }
+
+    fn compile_bool(&mut self, bexpr: &BoolExpr) -> Result<Bool<'ctx>, String> {
+        if let Some(cached) = self.bool_memo.get(bexpr) {
+            return Ok(cached.clone());
+        }
+        let built = match bexpr {
+            BoolExpr::Lit(v) => Bool::from_bool(self.ctx, *v),
+            BoolExpr::Not(a) => self.compile_bool(a)?.not(),
+            BoolExpr::And(l, r) => {
+                let la = self.compile_bool(l)?;
+                let rb = self.compile_bool(r)?;
+                Bool::and(self.ctx, &[&la, &rb])
+            }
+            BoolExpr::Or(l, r) => {
+                let la = self.compile_bool(l)?;
+                let rb = self.compile_bool(r)?;
+                Bool::or(self.ctx, &[&la, &rb])
+            }
+            BoolExpr::Xor(l, r) => {
+                let la = self.compile_bool(l)?;
+                let rb = self.compile_bool(r)?;
+                la.xor(&rb)
+            }
+            BoolExpr::Cmp { op, lhs, rhs } => {
+                let la = self.compile_sym(lhs)?;
+                let rb = self.compile_sym(rhs)?;
+                match op {
+                    CmpOp::Eq => la._eq(&rb),
+                    CmpOp::Ne => la._eq(&rb).not(),
+                    CmpOp::Lt => la.bvslt(&rb),
+                    CmpOp::Le => la.bvsle(&rb),
+                    CmpOp::Gt => la.bvsgt(&rb),
+                    CmpOp::Ge => la.bvsge(&rb),
+                }
+            }
+            BoolExpr::Var(v) | BoolExpr::UnknownPred(v) => {
+                return Err(format!("Unresolved predicate '{}' in SMT context", v));
+            }
+        };
+        self.bool_memo.insert(bexpr.clone(), built.clone());
+        Ok(built)
+    }
+}
+
+struct IntCompiler<'ctx, 'a> {
+    ctx: &'ctx Context,
+    env: &'a SmtContext<'a>,
+    exact_products: bool,
+    used_bv_bridge: bool,
+    var_map: BTreeMap<String, Int<'ctx>>,
+    sym_memo: BTreeMap<SymExpr, Int<'ctx>>,
+    bool_memo: BTreeMap<BoolExpr, Bool<'ctx>>,
+    euclid_memo: BTreeMap<(SymExpr, i64), (Int<'ctx>, Int<'ctx>)>,
+    sym_euclid_memo: BTreeMap<(SymExpr, SymExpr), (Int<'ctx>, Int<'ctx>)>,
+    prod_memo: BTreeMap<(SymExpr, SymExpr), Int<'ctx>>,
+    uninterp_map: BTreeMap<(String, SymExpr), Int<'ctx>>,
+    bilinear_obligations: Vec<(Int<'ctx>, Int<'ctx>, Int<'ctx>)>,
+    aux_assertions: Vec<Bool<'ctx>>,
+    fresh_seq: usize,
+}
+
+impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
+    fn new(ctx: &'ctx Context, env: &'a SmtContext<'a>, exact_products: bool) -> Self {
+        Self {
+            ctx,
+            env,
+            exact_products,
+            used_bv_bridge: false,
+            var_map: BTreeMap::new(),
+            sym_memo: BTreeMap::new(),
+            bool_memo: BTreeMap::new(),
+            euclid_memo: BTreeMap::new(),
+            sym_euclid_memo: BTreeMap::new(),
+            prod_memo: BTreeMap::new(),
+            uninterp_map: BTreeMap::new(),
+            bilinear_obligations: Vec::new(),
+            aux_assertions: Vec::new(),
+            fresh_seq: 0,
+        }
+    }
+
+    fn fresh_int(&mut self, prefix: &str) -> Int<'ctx> {
+        self.fresh_seq += 1;
+        Int::new_const(self.ctx, format!("__{}_{}", prefix, self.fresh_seq))
+    }
+
+    fn get_or_declare_var(&mut self, name: &str) -> Int<'ctx> {
+        if let Some(v) = self.var_map.get(name) {
+            return v.clone();
+        }
+        let ast = Int::new_const(self.ctx, name);
+        if name.starts_with("__f2i_") {
+            self.aux_assertions
+                .push(ast.ge(&Int::from_i64(self.ctx, 0)));
+            self.aux_assertions
+                .push(ast.le(&Int::from_i64(self.ctx, i64::from(i32::MAX))));
+        } else if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
+            if let Ok(lo_a) = int_from_i128(self.ctx, lo) {
+                self.aux_assertions.push(ast.ge(&lo_a));
+            }
+            if let Ok(hi_a) = int_from_i128(self.ctx, hi) {
+                self.aux_assertions.push(ast.le(&hi_a));
+            }
+            if let Some(db) = self.env.contract.dims.get(name) {
+                if db.divisible_by > 1 {
+                    let q = self.fresh_int(&format!("dim_q_{}", name));
+                    let div_i128 = i128::from(db.divisible_by);
+                    let q_lo = (lo + div_i128 - 1).div_euclid(div_i128);
+                    let q_hi = hi.div_euclid(div_i128);
+                    if let Ok(qlo_a) = int_from_i128(self.ctx, q_lo) {
+                        self.aux_assertions.push(q.ge(&qlo_a));
+                    }
+                    if let Ok(qhi_a) = int_from_i128(self.ctx, q_hi) {
+                        self.aux_assertions.push(q.le(&qhi_a));
+                    }
+                    let dv = Int::from_i64(self.ctx, db.divisible_by);
+                    self.aux_assertions
+                        .push(ast._eq(&Int::mul(self.ctx, &[&dv, &q])));
+                    self.euclid_memo.insert(
+                        (SymExpr::Var(name.to_string()), db.divisible_by),
+                        (q, Int::from_i64(self.ctx, 0)),
+                    );
+                }
+            }
+        }
+        self.var_map.insert(name.to_string(), ast.clone());
+        ast
+    }
+
+    fn has_known_zero_rem(&self, expr: &SymExpr, divisor: i64) -> bool {
+        if divisor <= 1 {
+            return true;
+        }
+        if (divisor as u64).is_power_of_two() && self.env.known_pow2_align(expr) >= divisor {
+            return true;
+        }
+        if let SymExpr::Var(vn) = expr.strip_narrow() {
+            if self
+                .env
+                .contract
+                .dims
+                .get(vn)
+                .is_some_and(|db| db.divisible_by > 1 && db.divisible_by % divisor == 0)
+            {
+                return true;
+            }
+            if let Some(se) = self.env.scalar_exprs.get(vn) {
+                return self.has_known_zero_rem(se, divisor);
+            }
+        }
+        false
+    }
+
+    fn decompose_euclid_const(
+        &mut self,
+        num_e: &SymExpr,
+        divisor: i64,
+    ) -> Result<(Int<'ctx>, Int<'ctx>), String> {
+        if divisor <= 0 {
+            return Err(format!("Non-positive Euclidean divisor {}", divisor));
+        }
+        let canon = num_e.strip_narrow().clone();
+        if divisor == 1 {
+            let na = self.compile_sym(&canon)?;
+            return Ok((na, Int::from_i64(self.ctx, 0)));
+        }
+        if let SymExpr::Var(ref vn) = canon {
+            if let Some(db) = self.env.contract.dims.get(vn) {
+                if db.divisible_by > 1 && db.divisible_by % divisor == 0 {
+                    let _ = self.get_or_declare_var(vn);
+                    if let Some((dim_q, _)) = self
+                        .euclid_memo
+                        .get(&(SymExpr::Var(vn.clone()), db.divisible_by))
+                        .cloned()
+                    {
+                        let mult = db.divisible_by / divisor;
+                        let q_scaled = if mult == 1 {
+                            dim_q
+                        } else {
+                            let ma = Int::from_i64(self.ctx, mult);
+                            Int::mul(self.ctx, &[&ma, &dim_q])
+                        };
+                        return Ok((q_scaled, Int::from_i64(self.ctx, 0)));
+                    }
+                }
+            }
+        }
+        if let Some(bounds) = self.env.infer_bounds(&canon) {
+            if bounds.0 >= 0 && bounds.1 < i128::from(divisor) {
+                let na = self.compile_sym(&canon)?;
+                return Ok((Int::from_i64(self.ctx, 0), na));
+            }
+            if bounds.0 == bounds.1 {
+                let qv = bounds.0.div_euclid(i128::from(divisor));
+                let rv = bounds.0.rem_euclid(i128::from(divisor));
+                return Ok((
+                    int_from_i128(self.ctx, qv)?,
+                    int_from_i128(self.ctx, rv)?,
+                ));
+            }
+        }
+        let key = (canon.clone(), divisor);
+        if let Some(pair) = self.euclid_memo.get(&key) {
+            return Ok(pair.clone());
+        }
+        let na = self.compile_sym(&canon)?;
+        if self.has_known_zero_rem(&canon, divisor) {
+            let q = self.fresh_int(&format!("q_{}", divisor));
+            let r = Int::from_i64(self.ctx, 0);
+            let d_ast = Int::from_i64(self.ctx, divisor);
+            let dq = Int::mul(self.ctx, &[&d_ast, &q]);
+            self.aux_assertions.push(na._eq(&dq));
+            self.euclid_memo.insert(key, (q.clone(), r.clone()));
+            return Ok((q, r));
+        }
+        let q = self.fresh_int(&format!("q_{}", divisor));
+        let r = self.fresh_int(&format!("r_{}", divisor));
+        let d_ast = Int::from_i64(self.ctx, divisor);
+        let dq = Int::mul(self.ctx, &[&d_ast, &q]);
+        let rhs = Int::add(self.ctx, &[&dq, &r]);
+        self.aux_assertions.push(na._eq(&rhs));
+        self.aux_assertions
+            .push(r.ge(&Int::from_i64(self.ctx, 0)));
+        self.aux_assertions.push(r.lt(&d_ast));
+        self.euclid_memo.insert(key, (q.clone(), r.clone()));
+        Ok((q, r))
+    }
+
+    fn decompose_euclid_sym(
+        &mut self,
+        num_e: &SymExpr,
+        den_e: &SymExpr,
+    ) -> Result<(Int<'ctx>, Int<'ctx>), String> {
+        if let SymExpr::Const(c) = den_e.strip_narrow() {
+            return self.decompose_euclid_const(num_e, *c);
+        }
+        let key = (num_e.strip_narrow().clone(), den_e.strip_narrow().clone());
+        if let Some(pair) = self.sym_euclid_memo.get(&key) {
+            return Ok(pair.clone());
+        }
+        let num_a = self.compile_sym(num_e)?;
+        let den_a = self.compile_sym(den_e)?;
+        let (n_lo, n_hi) = self.env.infer_bounds(num_e).ok_or_else(|| {
+            format!("Unbounded numerator in symbolic division: {:?}", num_e)
+        })?;
+        let (d_lo, d_hi) = self.env.infer_bounds(den_e).ok_or_else(|| {
+            format!("Unbounded denominator in symbolic division: {:?}", den_e)
+        })?;
+        let q = self.fresh_int("sym_q");
+        let r = self.fresh_int("sym_r");
+        let q_lo = if n_lo >= 0 { 0 } else { n_lo.min(-n_hi) };
+        let q_hi = n_hi.abs().max(n_lo.abs());
+        let q_lo_a = int_from_i128(self.ctx, q_lo)?;
+        let q_hi_a = int_from_i128(self.ctx, q_hi)?;
+        self.aux_assertions.push(den_a.ge(&Int::from_i64(self.ctx, 1)));
+        self.aux_assertions.push(q.ge(&q_lo_a));
+        self.aux_assertions.push(q.le(&q_hi_a));
+        self.aux_assertions.push(r.ge(&Int::from_i64(self.ctx, 0)));
+        self.aux_assertions.push(r.lt(&den_a));
+
+        let prod_a = self.build_mccormick_ast(
+            &q,
+            &den_a,
+            (q_lo, q_hi),
+            (d_lo.max(1), d_hi.max(1)),
+            &SymExpr::Var("__sym_q".to_string()),
+            den_e,
+        )?;
+        let sum_a = Int::add(self.ctx, &[&prod_a, &r]);
+        self.aux_assertions.push(num_a._eq(&sum_a));
+        self.sym_euclid_memo.insert(key, (q.clone(), r.clone()));
+        Ok((q, r))
+    }
+
+    fn build_mccormick_ast(
+        &mut self,
+        x_ast: &Int<'ctx>,
+        y_ast: &Int<'ctx>,
+        x_bounds: (i128, i128),
+        y_bounds: (i128, i128),
+        lhs_e: &SymExpr,
+        rhs_e: &SymExpr,
+    ) -> Result<Int<'ctx>, String> {
+        for (ep, ex, ey) in &self.bilinear_obligations {
+            if (ex == x_ast && ey == y_ast) || (ex == y_ast && ey == x_ast) {
+                return Ok(ep.clone());
+            }
+        }
+        let (x_lo, x_hi) = x_bounds;
+        let (y_lo, y_hi) = y_bounds;
+        let p = self.fresh_int("mccormick_prod");
+
+        let p00 = x_lo.checked_mul(y_lo).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+        let p11 = x_hi.checked_mul(y_hi).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+        let p10 = x_hi.checked_mul(y_lo).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+        let p01 = x_lo.checked_mul(y_hi).ok_or_else(|| {
+            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+        })?;
+
+        let p_lo = p00.min(p11).min(p10).min(p01);
+        let p_hi = p00.max(p11).max(p10).max(p01);
+
+        self.aux_assertions
+            .push(p.ge(&int_from_i128(self.ctx, p_lo)?));
+        self.aux_assertions
+            .push(p.le(&int_from_i128(self.ctx, p_hi)?));
+
+        let xlo_a = int_from_i128(self.ctx, x_lo)?;
+        let xhi_a = int_from_i128(self.ctx, x_hi)?;
+        let ylo_a = int_from_i128(self.ctx, y_lo)?;
+        let yhi_a = int_from_i128(self.ctx, y_hi)?;
+
+        let plane = |ax: &Int<'ctx>, ay: &Int<'ctx>, c: i128| -> Result<Int<'ctx>, String> {
+            let t1 = Int::mul(self.ctx, &[ax, y_ast]);
+            let t2 = Int::mul(self.ctx, &[ay, x_ast]);
+            let s12 = Int::add(self.ctx, &[&t1, &t2]);
+            let ca = int_from_i128(self.ctx, c)?;
+            Ok(Int::sub(self.ctx, &[&s12, &ca]))
+        };
+
+        self.aux_assertions.push(p.ge(&plane(&xlo_a, &ylo_a, p00)?));
+        self.aux_assertions.push(p.ge(&plane(&xhi_a, &yhi_a, p11)?));
+        self.aux_assertions.push(p.le(&plane(&xhi_a, &ylo_a, p10)?));
+        self.aux_assertions.push(p.le(&plane(&xlo_a, &yhi_a, p01)?));
+
+        if self.exact_products {
+            self.aux_assertions
+                .push(p._eq(&Int::mul(self.ctx, &[x_ast, y_ast])));
+        } else {
+            let zero = Int::from_i64(self.ctx, 0);
+            let one = Int::from_i64(self.ctx, 1);
+            self.aux_assertions
+                .push(x_ast._eq(&zero).implies(&p._eq(&zero)));
+            self.aux_assertions
+                .push(y_ast._eq(&zero).implies(&p._eq(&zero)));
+            self.aux_assertions
+                .push(x_ast._eq(&one).implies(&p._eq(y_ast)));
+            self.aux_assertions
+                .push(y_ast._eq(&one).implies(&p._eq(x_ast)));
+            let both_pos = Bool::and(self.ctx, &[&x_ast.ge(&one), &y_ast.ge(&one)]);
+            let ge_both = Bool::and(self.ctx, &[&p.ge(x_ast), &p.ge(y_ast)]);
+            self.aux_assertions.push(both_pos.implies(&ge_both));
+        }
+
+        self.bilinear_obligations
+            .push((p.clone(), x_ast.clone(), y_ast.clone()));
+        Ok(p)
+    }
+
+    fn emit_shared_factor_axioms(&mut self) {
+        if self.exact_products {
+            return;
+        }
+        let one = Int::from_i64(self.ctx, 1);
+        let n = self.bilinear_obligations.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (p1, x1a, y1a) = &self.bilinear_obligations[i];
+                let (p2, x2a, y2a) = &self.bilinear_obligations[j];
+                let shared = if y1a == y2a {
+                    Some((y1a.clone(), x1a.clone(), x2a.clone(), p1.clone(), p2.clone()))
+                } else if x1a == x2a {
+                    Some((x1a.clone(), y1a.clone(), y2a.clone(), p1.clone(), p2.clone()))
+                } else if x1a == y2a {
+                    Some((x1a.clone(), y1a.clone(), x2a.clone(), p1.clone(), p2.clone()))
+                } else if y1a == x2a {
+                    Some((y1a.clone(), x1a.clone(), y2a.clone(), p1.clone(), p2.clone()))
+                } else {
+                    None
+                };
+                if let Some((yf, a1, a2, pa1, pa2)) = shared {
+                    self.aux_assertions
+                        .push(a1._eq(&a2).implies(&pa1._eq(&pa2)));
+                    let d12 = Int::sub(self.ctx, &[&a1, &a2]);
+                    let dp12 = Int::sub(self.ctx, &[&pa1, &pa2]);
+                    let c12 = Bool::and(self.ctx, &[&yf.ge(&one), &d12.ge(&one)]);
+                    self.aux_assertions.push(c12.implies(&dp12.ge(&yf)));
+
+                    let d21 = Int::sub(self.ctx, &[&a2, &a1]);
+                    let dp21 = Int::sub(self.ctx, &[&pa2, &pa1]);
+                    let c21 = Bool::and(self.ctx, &[&yf.ge(&one), &d21.ge(&one)]);
+                    self.aux_assertions.push(c21.implies(&dp21.ge(&yf)));
+                }
+            }
+        }
+    }
+
+    fn bilinear_is_exact(&self, model: &z3::Model<'ctx>) -> bool {
+        if self.exact_products {
+            return true;
+        }
+        for (p, x, y) in &self.bilinear_obligations {
+            let pv = eval_int_ast_i128(model, p);
+            let xv = eval_int_ast_i128(model, x);
+            let yv = eval_int_ast_i128(model, y);
+            let xyv = match (xv, yv) {
+                (Some(a), Some(b)) => a.checked_mul(b),
+                _ => None,
+            };
+            if pv.is_none() || pv != xyv {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn compile_bv_bridge_op(
+        &mut self,
+        l: &SymExpr,
+        r: &SymExpr,
+        la: &Int<'ctx>,
+        rb: &Int<'ctx>,
+        op: fn(&BV<'ctx>, &BV<'ctx>) -> BV<'ctx>,
+    ) -> Int<'ctx> {
+        self.used_bv_bridge = true;
+        let bl = self.env.infer_bounds(l);
+        let br = self.env.infer_bounds(r);
+        if let (Some((llo, lhi)), Some((rlo, rhi))) = (bl, br) {
+            if llo >= 0 && rlo >= 0 && lhi < (1i128 << 30) && rhi < (1i128 << 30) {
+                let max_v = lhi.max(rhi) as u64;
+                let mut width = 1u32;
+                while width < 31 && (1u64 << width) <= max_v {
+                    width += 1;
+                }
+                let lbv = BV::from_int(la, width);
+                let rbv = BV::from_int(rb, width);
+                let obv = op(&lbv, &rbv);
+                return Int::from_bv(&obv, false);
+            }
+        }
+        let lbv = BV::from_int(la, 64);
+        let rbv = BV::from_int(rb, 64);
+        let obv = op(&lbv, &rbv);
+        Int::from_bv(&obv, true)
+    }
+
+    fn collect_mul_factors(&self, expr: &SymExpr, scale: &mut i128, factors: &mut Vec<SymExpr>) {
+        match expr {
+            SymExpr::Const(c) => {
+                *scale = scale.saturating_mul(i128::from(*c));
+            }
+            SymExpr::NarrowCast { expr: inner, .. } => {
+                self.collect_mul_factors(inner, scale, factors);
+            }
+            SymExpr::Var(vn) => {
+                if !vn.starts_with("__f2i_") {
+                    if let Some(se) = self.env.scalar_exprs.get(vn) {
+                        self.collect_mul_factors(se, scale, factors);
+                        return;
+                    }
+                }
+                factors.push(SymExpr::Var(vn.clone()));
+            }
+            SymExpr::Mul(l, r) => {
+                self.collect_mul_factors(l, scale, factors);
+                self.collect_mul_factors(r, scale, factors);
+            }
+            other => {
+                factors.push(other.clone());
+            }
+        }
+    }
+
+    fn try_compile_const_bitand(
+        &mut self,
+        x: &SymExpr,
+        x_ast: &Int<'ctx>,
+        m: i64,
+    ) -> Result<Option<Int<'ctx>>, String> {
+        if m == 0 {
+            return Ok(Some(Int::from_i64(self.ctx, 0)));
+        }
+        if m == -1 {
+            return Ok(Some(x_ast.clone()));
+        }
+        if m < 0 && ((-m) as u64).is_power_of_two() {
+            let (_, rem) = self.decompose_euclid_const(x, -m)?;
+            return Ok(Some(Int::sub(self.ctx, &[x_ast, &rem])));
+        }
+        if m > 0 {
+            let mu = m as u64;
+            let tz = mu.trailing_zeros();
+            if tz < 62 {
+                let shifted = mu >> tz;
+                if shifted < u64::MAX && (shifted + 1).is_power_of_two() {
+                    let ones = (shifted + 1).trailing_zeros();
+                    let top_bit = tz + ones;
+                    if top_bit <= 62 {
+                        let low_top = self.decompose_euclid_const(x, 1i64 << top_bit)?.1;
+                        if tz == 0 {
+                            return Ok(Some(low_top));
+                        }
+                        let rem = self.decompose_euclid_const(x, 1i64 << tz)?.1;
+                        return Ok(Some(Int::sub(self.ctx, &[&low_top, &rem])));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn compile_sym(&mut self, expr: &SymExpr) -> Result<Int<'ctx>, String> {
+        if let Some(cached) = self.sym_memo.get(expr) {
+            return Ok(cached.clone());
+        }
+        let built = match expr {
+            SymExpr::Const(v) => Int::from_i64(self.ctx, *v),
+            SymExpr::Var(n) => {
+                if n.starts_with("__f2i_") {
+                    self.get_or_declare_var(n)
+                } else if let Some(se) = self.env.scalar_exprs.get(n) {
+                    self.compile_sym(se)?
+                } else if !self.env.allowed_symbols.contains(n) {
+                    return Err(format!(
+                        "Unbound symbolic identifier '{}' outside closed contract environment",
+                        n
+                    ));
+                } else {
+                    self.get_or_declare_var(n)
+                }
+            }
+            SymExpr::NarrowCast { expr: inner, .. } => self.compile_sym(inner)?,
+            SymExpr::Add(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                Int::add(self.ctx, &[&la, &rb])
+            }
+            SymExpr::Sub(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                Int::sub(self.ctx, &[&la, &rb])
+            }
+            SymExpr::Mul(_, _) => {
+                let mut scale: i128 = 1;
+                let mut factors: Vec<SymExpr> = Vec::new();
+                self.collect_mul_factors(expr, &mut scale, &mut factors);
+                let mut factor_asts: Vec<(SymExpr, Int<'ctx>)> =
+                    Vec::with_capacity(factors.len());
+                factors.sort();
+                for f in factors {
+                    let fa = self.compile_sym(&f)?;
+                    factor_asts.push((f, fa));
+                }
+                if scale == 0 || factor_asts.is_empty() {
+                    int_from_i128(self.ctx, if scale == 0 { 0 } else { scale })?
+                } else {
+                    let mut iter = factor_asts.into_iter();
+                    let (mut acc_expr, mut acc_ast) = match iter.next() {
+                        Some(pair) => pair,
+                        None => return int_from_i128(self.ctx, scale),
+                    };
+                    for (next_expr, next_ast) in iter {
+                        let key = if acc_expr <= next_expr {
+                            (acc_expr.clone(), next_expr.clone())
+                        } else {
+                            (next_expr.clone(), acc_expr.clone())
+                        };
+                        let p = if let Some(cached_p) = self.prod_memo.get(&key) {
+                            cached_p.clone()
+                        } else {
+                            match (
+                                self.env.infer_bounds(&acc_expr),
+                                self.env.infer_bounds(&next_expr),
+                            ) {
+                                (Some(bl), Some(br)) => {
+                                    let built_p = self.build_mccormick_ast(
+                                        &acc_ast, &next_ast, bl, br, &acc_expr, &next_expr,
+                                    )?;
+                                    self.prod_memo.insert(key, built_p.clone());
+                                    built_p
+                                }
+                                _ if self.exact_products => {
+                                    let built_p = Int::mul(self.ctx, &[&acc_ast, &next_ast]);
+                                    self.prod_memo.insert(key, built_p.clone());
+                                    built_p
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "Unbounded symbolic product: {:?} * {:?}",
+                                        acc_expr, next_expr
+                                    ));
+                                }
+                            }
+                        };
+                        acc_ast = p;
+                        acc_expr = SymExpr::Mul(Box::new(acc_expr), Box::new(next_expr));
+                    }
+                    if scale == 1 {
+                        acc_ast
+                    } else {
+                        let sa = int_from_i128(self.ctx, scale)?;
+                        Int::mul(self.ctx, &[&sa, &acc_ast])
+                    }
+                }
+            }
+            SymExpr::FloorDiv(n, d) => self.decompose_euclid_const(n, *d)?.0,
+            SymExpr::Mod(n, d) => {
+                if *d > 0 {
+                    if self.has_known_zero_rem(n, *d) {
+                        Int::from_i64(self.ctx, 0)
+                    } else {
+                        self.decompose_euclid_const(n, *d)?.1
+                    }
+                } else {
+                    return Err(format!("Non-positive Euclidean divisor {}", d));
+                }
+            }
+            SymExpr::SymDiv(n, d) => self.decompose_euclid_sym(n, d)?.0,
+            SymExpr::SymMod(n, d) => self.decompose_euclid_sym(n, d)?.1,
+            SymExpr::CeilDiv(n, d) => {
+                if *d > 0 && self.has_known_zero_rem(n, *d) {
+                    self.decompose_euclid_const(n, *d)?.0
+                } else {
+                    let (q, r) = self.decompose_euclid_const(n, *d)?;
+                    let zero = Int::from_i64(self.ctx, 0);
+                    let one = Int::from_i64(self.ctx, 1);
+                    let q1 = Int::add(self.ctx, &[&q, &one]);
+                    r._eq(&zero).ite(&q, &q1)
+                }
+            }
+            SymExpr::AlignUp(e, a) => {
+                if *a <= 1 || self.has_known_zero_rem(e, *a) {
+                    self.compile_sym(e)?
+                } else {
+                    let (q, r) = self.decompose_euclid_const(e, *a)?;
+                    let zero = Int::from_i64(self.ctx, 0);
+                    let one = Int::from_i64(self.ctx, 1);
+                    let aa = Int::from_i64(self.ctx, *a);
+                    let q1 = Int::add(self.ctx, &[&q, &one]);
+                    let t0 = Int::mul(self.ctx, &[&aa, &q]);
+                    let t1 = Int::mul(self.ctx, &[&aa, &q1]);
+                    r._eq(&zero).ite(&t0, &t1)
+                }
+            }
+            SymExpr::BitAnd(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                if let SymExpr::Const(m) = r.strip_narrow() {
+                    if let Some(res) = self.try_compile_const_bitand(l, &la, *m)? {
+                        return Ok(res);
+                    }
+                }
+                if let SymExpr::Const(m) = l.strip_narrow() {
+                    if let Some(res) = self.try_compile_const_bitand(r, &rb, *m)? {
+                        return Ok(res);
+                    }
+                }
+                let align_l = self.env.known_pow2_align(l);
+                let align_r = self.env.known_pow2_align(r);
+                if let (Some((llo, lhi)), Some((rlo, rhi))) =
+                    (self.env.infer_bounds(l), self.env.infer_bounds(r))
+                {
+                    if llo >= 0
+                        && rlo >= 0
+                        && ((align_l >= 2 && rhi < i128::from(align_l))
+                            || (align_r >= 2 && lhi < i128::from(align_r)))
+                    {
+                        return Ok(Int::from_i64(self.ctx, 0));
+                    }
+                }
+                self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvand)
+            }
+            SymExpr::BitOr(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                let align_l = self.env.known_pow2_align(l);
+                let align_r = self.env.known_pow2_align(r);
+                if let (Some((llo, lhi)), Some((rlo, rhi))) =
+                    (self.env.infer_bounds(l), self.env.infer_bounds(r))
+                {
+                    if llo >= 0 && rlo >= 0 {
+                        if lhi == 0 {
+                            return Ok(rb);
+                        }
+                        if rhi == 0 {
+                            return Ok(la);
+                        }
+                        if (align_l >= 2 && rhi < i128::from(align_l))
+                            || (align_r >= 2 && lhi < i128::from(align_r))
+                        {
+                            return Ok(Int::add(self.ctx, &[&la, &rb]));
+                        }
+                    }
+                }
+                self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvor)
+            }
+            SymExpr::BitXor(l, r) => {
+                let la = self.compile_sym(l)?;
+                let rb = self.compile_sym(r)?;
+                let align_l = self.env.known_pow2_align(l);
+                let align_r = self.env.known_pow2_align(r);
+                if let (Some((llo, lhi)), Some((rlo, rhi))) =
+                    (self.env.infer_bounds(l), self.env.infer_bounds(r))
+                {
+                    if llo >= 0 && rlo >= 0 {
+                        if lhi == 0 {
+                            return Ok(rb);
+                        }
+                        if rhi == 0 {
+                            return Ok(la);
+                        }
+                        if (align_l >= 2 && rhi < i128::from(align_l))
+                            || (align_r >= 2 && lhi < i128::from(align_r))
+                        {
+                            return Ok(Int::add(self.ctx, &[&la, &rb]));
+                        }
+                    }
+                }
+                self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvxor)
+            }
+            SymExpr::BitShl(l, r) => {
+                let la = self.compile_sym(l)?;
+                if let SymExpr::Const(sh) = **r {
+                    if sh == 0 {
+                        return Ok(la);
+                    }
+                    if (1..=30).contains(&sh) {
+                        let scale = Int::from_i64(self.ctx, 1i64 << sh);
+                        return Ok(Int::mul(self.ctx, &[&scale, &la]));
+                    }
+                }
+                let rb = self.compile_sym(r)?;
+                self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvshl)
+            }
+            SymExpr::BitShr(l, r) => {
+                let la = self.compile_sym(l)?;
+                let l_nonneg = self.env.infer_bounds(l).is_some_and(|(lo, _)| lo >= 0);
+                if let SymExpr::Const(sh) = **r {
+                    if sh == 0 {
+                        return Ok(la);
+                    }
+                    if l_nonneg && (1..=30).contains(&sh) {
+                        return Ok(self.decompose_euclid_const(l, 1i64 << sh)?.0);
+                    }
+                }
+                let rb = self.compile_sym(r)?;
+                if l_nonneg {
+                    self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvlshr)
+                } else {
+                    self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvashr)
+                }
+            }
+            SymExpr::UninterpretedLoad { tensor, index } => {
+                let key = (tensor.clone(), (**index).clone());
+                if let Some(existing) = self.uninterp_map.get(&key) {
+                    return Ok(existing.clone());
+                }
+                let _ = self.compile_sym(index)?;
+                let sym = self.fresh_int(&format!("load_{}", tensor));
+                if let Some(dom) = self
+                    .env
+                    .contract
+                    .tensors
+                    .get(tensor)
+                    .and_then(|tb| tb.index_domain.as_ref())
+                {
+                    let min_e = parse_contract_expr(&dom.min_expr)?;
+                    let max_e = parse_contract_expr(&dom.max_exclusive_dim)?;
+                    let min_a = self.compile_sym(&min_e)?;
+                    let max_a = self.compile_sym(&max_e)?;
+                    self.aux_assertions.push(sym.ge(&min_a));
+                    self.aux_assertions.push(sym.lt(&max_a));
+                } else {
+                    self.aux_assertions
+                        .push(sym.ge(&Int::from_i64(self.ctx, i64::from(i32::MIN))));
+                    self.aux_assertions
+                        .push(sym.le(&Int::from_i64(self.ctx, i64::from(i32::MAX))));
+                }
+                self.uninterp_map.insert(key, sym.clone());
+                sym
+            }
+            SymExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let cb = self.compile_bool(cond)?;
+                let tv = self.compile_sym(then_val)?;
+                let ev = self.compile_sym(else_val)?;
+                let v_ite = self.fresh_int("ite");
+                self.aux_assertions.push(v_ite._eq(&cb.ite(&tv, &ev)));
+                v_ite
+            }
+            SymExpr::UnknownVal(_) => {
+                return Err(format!("Non-lowerable expression in SMT context: {:?}", expr));
+            }
+        };
+        self.sym_memo.insert(expr.clone(), built.clone());
+        Ok(built)
+    }
+
+    fn compile_bool(&mut self, bexpr: &BoolExpr) -> Result<Bool<'ctx>, String> {
+        if let Some(cached) = self.bool_memo.get(bexpr) {
+            return Ok(cached.clone());
+        }
+        let built = match bexpr {
+            BoolExpr::Lit(v) => Bool::from_bool(self.ctx, *v),
+            BoolExpr::Not(a) => self.compile_bool(a)?.not(),
+            BoolExpr::And(l, r) => {
+                let la = self.compile_bool(l)?;
+                let rb = self.compile_bool(r)?;
+                Bool::and(self.ctx, &[&la, &rb])
+            }
+            BoolExpr::Or(l, r) => {
+                let la = self.compile_bool(l)?;
+                let rb = self.compile_bool(r)?;
+                Bool::or(self.ctx, &[&la, &rb])
+            }
+            BoolExpr::Xor(l, r) => {
+                let la = self.compile_bool(l)?;
+                let rb = self.compile_bool(r)?;
+                la.xor(&rb)
+            }
+            BoolExpr::Cmp { op, lhs, rhs } => {
+                let la = self.compile_sym(lhs)?;
+                let rb = self.compile_sym(rhs)?;
+                match op {
+                    CmpOp::Eq => la._eq(&rb),
+                    CmpOp::Ne => la._eq(&rb).not(),
+                    CmpOp::Lt => la.lt(&rb),
+                    CmpOp::Le => la.le(&rb),
+                    CmpOp::Gt => la.gt(&rb),
+                    CmpOp::Ge => la.ge(&rb),
+                }
+            }
+            BoolExpr::Var(v) | BoolExpr::UnknownPred(v) => {
+                return Err(format!("Unresolved predicate '{}' in SMT context", v));
+            }
+        };
+        self.bool_memo.insert(bexpr.clone(), built.clone());
+        Ok(built)
     }
 }

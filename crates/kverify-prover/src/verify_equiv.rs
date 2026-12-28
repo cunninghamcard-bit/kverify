@@ -5,7 +5,7 @@ use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::KernelContract;
 use kverify_core::report::Finding;
 use kverify_ir::cfg::MemKind;
-use kverify_ir::expr::{SymExpr, ValueExpr};
+use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
 use kverify_middle::model::{AnalyzedKernel, LoweredMemOp};
 
 use crate::smt::{SatOutcome, SmtContext, Z3Process};
@@ -232,18 +232,22 @@ pub fn verify_schedule_isomorphism(
                 Some(lp) => lp.trip_count.clone(),
                 None => SymExpr::Const(1),
             };
-            let trip_b = ctx.lower_sym(&trip_b_e)?;
-            let trip_c = ctx.lower_sym(&trip_c_e)?;
-            let blo = ctx.lower_sym(&b_op.logical_lo)?;
-            let bhi = ctx.lower_sym(&b_op.logical_hi)?;
-            let clo = ctx.lower_sym(&c_op.logical_lo)?;
-            let chi = ctx.lower_sym(&c_op.logical_hi)?;
-
-            let diff = format!(
-                "(or (not (= {} {})) (not (= {} {})) (not (= {} {})))",
-                trip_b, trip_c, blo, clo, bhi, chi
+            let diff = BoolExpr::or(
+                BoolExpr::cmp(CmpOp::Ne, trip_b_e, trip_c_e),
+                BoolExpr::or(
+                    BoolExpr::cmp(
+                        CmpOp::Ne,
+                        b_op.logical_lo.clone(),
+                        c_op.logical_lo.clone(),
+                    ),
+                    BoolExpr::cmp(
+                        CmpOp::Ne,
+                        b_op.logical_hi.clone(),
+                        c_op.logical_hi.clone(),
+                    ),
+                ),
             );
-            match ctx.check_sat(z3, &[diff], &["block_idx", "step"])? {
+            match ctx.check_single(z3, &BoolExpr::Lit(true), &diff, &["block_idx", "step"])? {
                 SatOutcome::Unsat => {}
                 SatOutcome::Unknown(r) => {
                     unknowns.push(format!(

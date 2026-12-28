@@ -32,14 +32,8 @@ pub fn verify_ir_file(
     let has_unsupported = !kernel.unsupported_reasons.is_empty();
     let mut z3 = Z3Process::spawn(dump_smt2.is_some())?;
     let (mem_findings, mem_unknowns) = verify_memory_safety(&kernel, &contract, &arch, &mut z3);
-    if !has_unsupported && !mem_findings.is_empty() {
-        z3.has_refutation = true;
-    }
     let (sync_findings, sync_unknowns) =
         verify_synchronization(&kernel, &contract, &arch, &mut z3);
-    if !has_unsupported && !sync_findings.is_empty() {
-        z3.has_refutation = true;
-    }
     let (num_findings, num_unknowns) =
         verify_numerical_domain(&raw_cfg, &kernel, &contract, &arch, &mut z3);
 
@@ -106,6 +100,7 @@ pub fn verify_ir_file(
     } else if has_unsupported || !all_unknowns.is_empty() {
         (Verdict::Unknown, Vec::new())
     } else {
+        z3.ensure_nonempty_certificate();
         z3.record_transcript = false;
         let syn = synthesize_critical_shapes(&kernel, &contract, &arch, &mut z3);
         (Verdict::Proved, syn)

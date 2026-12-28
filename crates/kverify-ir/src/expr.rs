@@ -347,6 +347,25 @@ pub fn cancel_affine_difference(a: &SymExpr, b: &SymExpr) -> SymExpr {
 }
 
 impl BoolExpr {
+    pub fn cmp(op: CmpOp, lhs: SymExpr, rhs: SymExpr) -> BoolExpr {
+        if let (SymExpr::Const(a), SymExpr::Const(b)) = (&lhs, &rhs) {
+            let v = match op {
+                CmpOp::Eq => a == b,
+                CmpOp::Ne => a != b,
+                CmpOp::Lt => a < b,
+                CmpOp::Le => a <= b,
+                CmpOp::Gt => a > b,
+                CmpOp::Ge => a >= b,
+            };
+            return BoolExpr::Lit(v);
+        }
+        BoolExpr::Cmp {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
     pub fn and(a: BoolExpr, b: BoolExpr) -> BoolExpr {
         match (&a, &b) {
             (BoolExpr::Lit(false), _) | (_, BoolExpr::Lit(false)) => BoolExpr::Lit(false),

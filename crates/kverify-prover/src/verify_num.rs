@@ -1350,11 +1350,16 @@ pub fn verify_numerical_domain(
                                 None => &[],
                             };
                             ctx.bind_exec_domain(arch, kernel, active_l)?;
-                            let g_str = match mop_opt {
-                                Some(m) => ctx.lower_bool(&m.guard)?,
-                                None => "true".to_string(),
+                            let g_expr = match mop_opt {
+                                Some(m) => m.guard.clone(),
+                                None => BoolExpr::Lit(true),
                             };
-                            match ctx.check_sat(z3, &[g_str], &["block_idx", "step"])? {
+                            match ctx.check_single(
+                                z3,
+                                &BoolExpr::Lit(true),
+                                &g_expr,
+                                &["block_idx", "step"],
+                            )? {
                                 SatOutcome::Unsat => Ok(None),
                                 SatOutcome::Sat(w) => Ok(Some(w)),
                                 SatOutcome::Unknown(r) => Err(format!(
