@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_release_tag:
+        description: "Publish existing GitHub Release wheels (e.g. v0.1.0) directly to PyPI"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -12,6 +18,7 @@ permissions:
 jobs:
   build-linux-wheels:
     name: Build Wheel (${{ matrix.target }})
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_release_tag == ''
     strategy:
       fail-fast: false
       matrix:
@@ -58,10 +65,46 @@ jobs:
           name: wheel-linux-${{ matrix.target }}
           path: dist/*.whl
 
+  build-macos-wheel:
+    name: Build Wheel (macos-arm64)
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_release_tag == ''
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3
+        run: brew install z3
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v4
+      - name: Build and delocate macOS arm64 binary wheel
+        run: |
+          Z3_PREFIX="$(brew --prefix z3)"
+          export Z3_SYS_Z3_HEADER="${Z3_PREFIX}/include/z3.h"
+          export LIBRARY_PATH="${Z3_PREFIX}/lib"
+          export DYLD_LIBRARY_PATH="${Z3_PREFIX}/lib"
+          uvx maturin build --release --out dist_raw
+          uvx --from delocate delocate-wheel -w dist -v dist_raw/*.whl
+          ls -lh dist/
+      - name: Smoke-test pip wheel in clean venv without Homebrew Z3 or archs dir
+        run: |
+          brew uninstall --ignore-dependencies z3
+          uv venv /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python dist/*.whl
+          WORK="$(pwd)"
+          cd /tmp
+          /tmp/smoke-venv/bin/kverify --version
+          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/vadd_hivm_sync_after.mlir" \
+            --contract "${WORK}/corpus/cann91_bishengir/vadd_hivm.contract.json" \
+            --arch ascend_dav_c220 > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/*.whl
+
   publish-release:
     name: Publish Wheels to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux-wheels]
+    needs: [build-linux-wheels, build-macos-wheel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -83,14 +126,14 @@ jobs:
             Self-contained Python binary wheels (`pip` / `uv`, zero runtime dependencies — `libz3` and all declarative `archs/*.toml` silicon specs are bundled directly inside the wheel):
 
             ```bash
-            pip install -f https://github.com/cunninghamcard-bit/kverify/releases/expanded_assets/${{ github.ref_name }} kverify
+            pip install kverify
             kverify check kernel.mlir --contract kernel.contract.json --arch ascend_dav_c220_hivm
             ```
 
   publish-pypi:
     name: Publish to PyPI (OIDC Trusted Publishing)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux-wheels]
+    needs: [build-linux-wheels, build-macos-wheel]
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:
@@ -101,6 +144,30 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
+  publish-existing-release-pypi:
+    name: Publish Existing GitHub Release to PyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download and verify release wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          mkdir -p dist
+          gh release download "${REL_TAG}" --repo "${{ github.repository }}" -p '*.whl' -p 'SHA256SUMS.txt' -D dist
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          ls -lh
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
