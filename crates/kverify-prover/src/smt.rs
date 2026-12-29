@@ -2966,7 +2966,11 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     let ones = (shifted + 1).trailing_zeros();
                     let top_bit = tz + ones;
                     if top_bit <= 62 {
-                        let low_top = self.decompose_euclid_const(x, 1i64 << top_bit)?.1;
+                        let cap = 1i64 << top_bit;
+                        let low_top = match self.env.infer_bounds(x) {
+                            Some((lo, hi)) if lo >= 0 && hi < i128::from(cap) => x_ast.clone(),
+                            _ => self.decompose_euclid_const(x, cap)?.1,
+                        };
                         if tz == 0 {
                             return Ok(Some(low_top));
                         }
