@@ -40,7 +40,7 @@ All silicon parameters reside exclusively in declarative architecture specificat
 
 ### Option A: Prebuilt Binaries (Zero Dependencies, Bundled Z3)
 
-Download the standalone archive for Linux `x86_64` (`glibc >= 2.35`), Linux `aarch64` (Kunpeng / ARM64 servers), or macOS `arm64` from [GitHub Releases](https://github.com/cunninghamcard-bit/kverify/releases/latest):
+Download the standalone archive for Linux `x86_64`, Linux `aarch64` (Kunpeng / ARM64 servers), or macOS `arm64` from [GitHub Releases](https://github.com/cunninghamcard-bit/kverify/releases/latest):
 
 ```bash
 # Target triples: x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin
