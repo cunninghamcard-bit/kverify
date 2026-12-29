@@ -135,7 +135,6 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-linux-wheels, build-macos-wheel]
     runs-on: ubuntu-latest
-    continue-on-error: true
     permissions:
       id-token: write
       contents: read

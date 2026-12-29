@@ -6148,9 +6148,13 @@ pub fn parse_ptx_to_cfg(
                         }
                         if !has_idx_dom {
                             for (d_idx, d_each) in all_dsts.into_iter().enumerate() {
+                                let lane_off = SymExpr::add(
+                                    pi.byte_offset.clone(),
+                                    SymExpr::Const((d_idx as i64) * lane_step),
+                                );
                                 let base_in = ValueExpr::Input {
                                     tensor: pi.buffer.clone(),
-                                    byte_offset: pi.byte_offset.clone(),
+                                    byte_offset: lane_off,
                                 };
                                 let val = if sst.pred_reg.is_some() {
                                     let prev_opt = raw_dsts

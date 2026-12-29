@@ -99,7 +99,6 @@ pub fn verify_ir_file(
     } else if has_unsupported || !all_unknowns.is_empty() {
         (Verdict::Unknown, Vec::new())
     } else {
-        z3.ensure_nonempty_certificate();
         z3.record_transcript = false;
         let syn = synthesize_critical_shapes(&kernel, &contract, &arch, &mut z3);
         (Verdict::Proved, syn)

@@ -1773,7 +1773,22 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 Some(p) => p.clone(),
                 None => "PIPE_MTE3".to_string(),
             };
-            let mode_v = extract_attr_int(&meta, "mode").map_or(2, |v| v);
+            let dst_pipe_v = match pipes.get(1) {
+                Some(p) => p.clone(),
+                None => pipe_v.clone(),
+            };
+            let mode_v = match extract_attr_int(&meta, "mode") {
+                Some(v) => v,
+                None => {
+                    if meta.contains("CUBE") {
+                        0
+                    } else if meta.contains("VECTOR") {
+                        1
+                    } else {
+                        2
+                    }
+                }
+            };
             let flag_v = extract_attr_int(&meta, "flag").map_or(0, |v| v);
             let legal_mix_flag = flag_v >= 0
                 && flag_v <= b.arch.max_crosscore_flag_id
@@ -1790,14 +1805,14 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         SyncKind::Wait
                     },
                     src_unit: if is_sig {
-                        pipe_v.clone()
+                        pipe_v
                     } else {
                         "CROSSCORE".to_string()
                     },
                     dst_unit: if is_sig {
                         "CROSSCORE".to_string()
                     } else {
-                        pipe_v
+                        dst_pipe_v
                     },
                     channel: format!("cc_m{}_f{}", mode_v, flag_v),
                     slot_index: None,
@@ -5114,6 +5129,14 @@ pub fn parse_mlir_to_cfg(
                         .trim_matches(|c: char| c == '<' || c == '>')
                         .trim()
                         .to_string();
+                    let wait_pipe_raw = segs[2].trim_matches(|c: char| c == '<' || c == '>').trim();
+                    let dst_pipe_v = if wait_pipe_raw.is_empty()
+                        || wait_pipe_raw.chars().all(|c| c.is_ascii_digit())
+                    {
+                        pipe_v.clone()
+                    } else {
+                        wait_pipe_raw.to_string()
+                    };
                     let flag_v = match extract_attr_int(ln, "flag") {
                         Some(fv) => fv,
                         None => segs[2].trim().parse::<i64>().map_or(0, |v| v),
@@ -5134,14 +5157,14 @@ pub fn parse_mlir_to_cfg(
                             SyncKind::Wait
                         },
                         src_unit: if is_sig {
-                            pipe_v.clone()
+                            pipe_v
                         } else {
                             "CROSSCORE".to_string()
                         },
                         dst_unit: if is_sig {
                             "CROSSCORE".to_string()
                         } else {
-                            pipe_v
+                            dst_pipe_v
                         },
                         channel: format!("cc_m{}_f{}", mode_v, flag_v),
                         slot_index: None,

@@ -65,13 +65,13 @@ impl Z3Process {
             record_transcript,
         })
     }
+}
 
-    pub fn ensure_nonempty_certificate(&mut self) {
-        if self.record_transcript && self.transcript.is_empty() {
-            self.transcript
-                .push("(reset)\n(assert false)\n(check-sat)\n".to_string());
-        }
-    }
+pub fn f32_bits_to_smt2(bits: u32) -> String {
+    let sign = (bits >> 31) & 1;
+    let exp = (bits >> 23) & 0xff;
+    let sig = bits & 0x007f_ffff;
+    format!("(fp #b{} #x{:02x} #b{:023b})", sign, exp, sig)
 }
 
 fn format_solver_certificate(solver: &Solver<'_>) -> String {
@@ -227,6 +227,15 @@ impl<'a> SmtContext<'a> {
     pub fn declare_var(&mut self, name: &str) -> String {
         self.allowed_symbols.insert(name.to_string());
         name.to_string()
+    }
+
+    pub fn can_compile_sym(&self, expr: &SymExpr) -> bool {
+        if expr.first_unknown().is_some() {
+            return false;
+        }
+        let mut vars = BTreeSet::new();
+        collect_sym_vars(expr, &mut vars);
+        vars.iter().all(|v| self.allowed_symbols.contains(v))
     }
 
     pub fn set_var_bounds_i128(&mut self, name: &str, lo: i128, hi: i128) {
@@ -1283,7 +1292,7 @@ impl<'a> SmtContext<'a> {
 
         let mut cert_opt: Option<String> = None;
         let out = {
-            let (lia_solver, mut lia_comp) = run_wide(false, 500)?;
+            let (lia_solver, mut lia_comp) = run_wide(false, 2500)?;
             match lia_solver.check() {
                 SatResult::Unsat => {
                     if record_tr {
@@ -1345,9 +1354,15 @@ impl<'a> SmtContext<'a> {
                                         t_unc
                                     ))
                                 } else {
+                                    if record_tr {
+                                        cert_opt = Some(format_solver_certificate(&nia_solver));
+                                    }
                                     let nia_model = nia_solver.get_model().ok_or_else(|| {
                                         "Missing Z3 QF_NIA model on SAT outcome".to_string()
                                     })?;
+                                    if record_tr {
+                                        cert_opt = Some(format_solver_certificate(&lia_solver));
+                                    }
                                     let probed = match probe_expr {
                                         Some(pe) => {
                                             let pa = nia_comp.compile_sym(pe)?;
@@ -1614,6 +1629,9 @@ impl<'a> SmtContext<'a> {
                     ChunkResult::NeedSplit(chunk, format!("Z3 QF_BV returned unknown ({})", reason))
                 }
                 SatResult::Sat => {
+                    if record_tr {
+                        cert_opt = Some(format_solver_certificate(&solver));
+                    }
                     let model = solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 QF_BV model on SAT outcome".to_string())?;
@@ -1764,10 +1782,16 @@ impl<'a> SmtContext<'a> {
                     None
                 }
                 SatResult::Sat => {
+                    if record_tr {
+                        cert_opt = Some(format_solver_certificate(&solver));
+                    }
                     let model = solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 model on SAT outcome".to_string())?;
                     if comp.bilinear_is_exact(&model) {
+                        if record_tr {
+                            cert_opt = Some(format_solver_certificate(&solver));
+                        }
                         let hit_idx = if chunk.len() == 1 {
                             0usize
                         } else {
@@ -1880,6 +1904,9 @@ impl<'a> SmtContext<'a> {
             for pin_set in &candidate_pins {
                 let (res, solver, mut comp, indicators) = try_batch_nia(&chunk, pin_set, 45)?;
                 if res == SatResult::Sat {
+                    if record_tr {
+                        nia_cert = Some(format_solver_certificate(&solver));
+                    }
                     let model = solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
@@ -1946,6 +1973,9 @@ impl<'a> SmtContext<'a> {
                         )
                     }
                     SatResult::Sat => {
+                        if record_tr {
+                            nia_cert = Some(format_solver_certificate(&solver));
+                        }
                         let model = solver
                             .get_model()
                             .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
@@ -2055,6 +2085,198 @@ impl<'a> SmtContext<'a> {
             }
         }
         witness
+    }
+
+    pub fn check_qf_fp_with_offsets(
+        &self,
+        z3: &mut Z3Process,
+        guard: &BoolExpr,
+        tensor_leaves: &[(String, String, Option<SymExpr>)],
+        fp_smt2_script: &str,
+        witness_vars: &[&str],
+        timeout_ms: u32,
+    ) -> Result<SatOutcome, String> {
+        if self.domain_empty && !z3.record_transcript {
+            return Ok(SatOutcome::Unsat);
+        }
+        let mut unc = self
+            .find_any_unconstrained_in_env()
+            .or_else(|| self.find_unconstrained_bool(guard));
+        if unc.is_none() {
+            for (_, _, oe_opt) in tensor_leaves {
+                if let Some(oe) = oe_opt {
+                    if let Some(u) = self.find_unconstrained_sym(oe) {
+                        unc = Some(u);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(t_unc) = unc {
+            return Ok(SatOutcome::Unknown(format!(
+                "Missing index_domain contract on indirect tensor '{}'",
+                t_unc
+            )));
+        }
+
+        let record_tr = z3.record_transcript;
+        let mut fp_eq_lines = String::new();
+        let mut neq_witness: Option<BTreeMap<String, i64>> = None;
+        for i in 0..tensor_leaves.len() {
+            for j in (i + 1)..tensor_leaves.len() {
+                if tensor_leaves[i].1 != tensor_leaves[j].1 {
+                    continue;
+                }
+                let (Some(off_i), Some(off_j)) = (&tensor_leaves[i].2, &tensor_leaves[j].2) else {
+                    continue;
+                };
+                if off_i == off_j {
+                    fp_eq_lines.push_str(&format!(
+                        "(assert (= {} {}))\n",
+                        tensor_leaves[i].0, tensor_leaves[j].0
+                    ));
+                    continue;
+                }
+                let neq_cond = BoolExpr::cmp(CmpOp::Ne, off_i.clone(), off_j.clone());
+                z3.record_transcript = false;
+                let sub_res = self.check_single(z3, guard, &neq_cond, witness_vars);
+                z3.record_transcript = record_tr;
+                match sub_res? {
+                    SatOutcome::Unsat => {
+                        fp_eq_lines.push_str(&format!(
+                            "(assert (= {} {}))\n",
+                            tensor_leaves[i].0, tensor_leaves[j].0
+                        ));
+                    }
+                    SatOutcome::Sat(w) => {
+                        if neq_witness.is_none() {
+                            neq_witness = Some(w);
+                        }
+                    }
+                    SatOutcome::Unknown(r) => {
+                        return Ok(SatOutcome::Unknown(r));
+                    }
+                }
+            }
+        }
+
+        let full_fp_script = if fp_eq_lines.is_empty() {
+            fp_smt2_script.to_string()
+        } else {
+            format!("{}{}", fp_eq_lines, fp_smt2_script)
+        };
+
+        let mut probe_lines = String::new();
+        if !tensor_leaves.is_empty() && tensor_leaves.len() <= 4 {
+            let basis_bits: [u32; 10] = [
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                1.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                2.0f32.to_bits(),
+                0.5f32.to_bits(),
+                1.0e10f32.to_bits(),
+                (-1.0e10f32).to_bits(),
+                1.8446744e19f32.to_bits(),
+                (-1.8446744e19f32).to_bits(),
+            ];
+            let basis_lits: Vec<String> = basis_bits.iter().map(|b| f32_bits_to_smt2(*b)).collect();
+            for (fp_var, _, _) in tensor_leaves {
+                let mut opts = Vec::with_capacity(basis_lits.len());
+                for lit in &basis_lits {
+                    opts.push(format!("(= {} {})", fp_var, lit));
+                }
+                probe_lines.push_str(&format!("(assert (or {}))\n", opts.join(" ")));
+            }
+        }
+
+        let mut cert_opt: Option<String> = None;
+        let fp_res = {
+            let z3_ctx = &z3.ctx;
+            let mut quick_sat = false;
+            if !probe_lines.is_empty() {
+                let probe_solver = match Solver::new_for_logic(z3_ctx, "QF_FP") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                };
+                let mut p_params = Params::new(z3_ctx);
+                p_params.set_u32("timeout", 600);
+                probe_solver.set_params(&p_params);
+                let probe_script = format!("{}{}", full_fp_script, probe_lines);
+                probe_solver.from_string(probe_script.as_str());
+                if probe_solver.check() == SatResult::Sat {
+                    quick_sat = true;
+                    if record_tr {
+                        cert_opt = Some(format!("(reset)\n{}(check-sat)\n", probe_script));
+                    }
+                }
+            }
+
+            if quick_sat {
+                Ok(Some(()))
+            } else {
+                let solver = match Solver::new_for_logic(z3_ctx, "QF_FP") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                };
+                let mut params = Params::new(z3_ctx);
+                params.set_u32("timeout", timeout_ms);
+                solver.set_params(&params);
+                solver.from_string(full_fp_script.as_str());
+
+                match solver.check() {
+                    SatResult::Unsat => {
+                        if record_tr {
+                            cert_opt = Some(format!("(reset)\n{}(check-sat)\n", full_fp_script));
+                        }
+                        Ok(None)
+                    }
+                    SatResult::Unknown => {
+                        let reason = match solver.get_reason_unknown() {
+                            Some(r) => r,
+                            None => "unknown".to_string(),
+                        };
+                        Err(format!("Z3 QF_FP returned unknown ({})", reason))
+                    }
+                    SatResult::Sat => {
+                        if record_tr {
+                            cert_opt = Some(format!("(reset)\n{}(check-sat)\n", full_fp_script));
+                        }
+                        Ok(Some(()))
+                    }
+                }
+            }
+        };
+
+        match fp_res {
+            Ok(None) => {
+                if let Some(c_str) = cert_opt {
+                    z3.transcript.push(c_str);
+                }
+                Ok(SatOutcome::Unsat)
+            }
+            Err(r) => Ok(SatOutcome::Unknown(r)),
+            Ok(Some(())) => {
+                let witness = match neq_witness {
+                    Some(w) => w,
+                    None => {
+                        z3.record_transcript = false;
+                        let g_res =
+                            self.check_single(z3, &BoolExpr::Lit(true), guard, witness_vars);
+                        z3.record_transcript = record_tr;
+                        match g_res? {
+                            SatOutcome::Unsat => return Ok(SatOutcome::Unsat),
+                            SatOutcome::Unknown(r) => return Ok(SatOutcome::Unknown(r)),
+                            SatOutcome::Sat(w) => w,
+                        }
+                    }
+                };
+                if let Some(c_str) = cert_opt {
+                    z3.transcript.push(c_str);
+                }
+                Ok(SatOutcome::Sat(witness))
+            }
+        }
     }
 
     pub fn minimize_dims_exprs(

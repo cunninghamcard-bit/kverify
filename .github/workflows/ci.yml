@@ -31,7 +31,7 @@ jobs:
       - name: Build all targets (warnings denied)
         run: cargo check --workspace --all-targets
       - name: Run full test and mechanical governance suite
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=2
 
   verify-macos:
     name: macOS (arm64, Z3 + Governance + E2E)
@@ -52,4 +52,4 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run full test and mechanical governance suite
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=2

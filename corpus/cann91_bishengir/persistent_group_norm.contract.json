@@ -12,6 +12,11 @@
   "scalar_bindings": {
     "arg9": "8",
     "arg10": "B * 8",
+    "arg11": {
+      "expr": "1",
+      "value_domain": "positive_finite",
+      "max_abs": 1.0
+    },
     "arg12": "40",
     "arg13": "1",
     "arg14": "1"
@@ -29,7 +34,8 @@
       "elem_bytes": 4,
       "total_elements_expr": "B * 8 * 64",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "Mean": {
       "access": "read_write",
@@ -50,14 +56,16 @@
       "elem_bytes": 4,
       "total_elements_expr": "8 * 2",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "Bias": {
       "access": "read_only",
       "elem_bytes": 4,
       "total_elements_expr": "8 * 2",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     }
   }
 }

@@ -830,22 +830,39 @@ pub fn verify_synchronization(
             continue;
         }
 
-        if (sigs.len() as i64) > max_cap {
-            if let Some(last_sig) = sigs.last() {
-                if wts.iter().all(|w| w.op_id > last_sig.op_id) {
-                    findings.push(Finding {
-                        category: "sync".to_string(),
-                        rule_id: "SEMAPHORE_CAPACITY_OVERFLOW".to_string(),
-                        message: format!(
-                            "Channel '{}' issues {} back-to-back signals exceeding capacity {}",
-                            chan,
-                            sigs.len(),
-                            max_cap
-                        ),
-                        witness: BTreeMap::new(),
-                    });
-                }
+        let mut ordered_uncond: Vec<(usize, i64)> = Vec::new();
+        for s_item in &sigs {
+            if s_item.guard == BoolExpr::Lit(true) {
+                ordered_uncond.push((s_item.op_id, 1));
             }
+        }
+        for w_item in &wts {
+            if w_item.guard == BoolExpr::Lit(true) {
+                ordered_uncond.push((w_item.op_id, -1));
+            }
+        }
+        ordered_uncond.sort_by_key(|(oid, delta)| (*oid, -*delta));
+        let mut running_cnt = 0i64;
+        let mut peak_static_cnt = 0i64;
+        for (_, delta) in &ordered_uncond {
+            running_cnt += *delta;
+            if running_cnt < 0 {
+                running_cnt = 0;
+            }
+            if running_cnt > peak_static_cnt {
+                peak_static_cnt = running_cnt;
+            }
+        }
+        if peak_static_cnt > max_cap {
+            findings.push(Finding {
+                category: "sync".to_string(),
+                rule_id: "SEMAPHORE_CAPACITY_OVERFLOW".to_string(),
+                message: format!(
+                    "Channel '{}' reaches {} concurrent in-flight signals exceeding capacity {}",
+                    chan, peak_static_cnt, max_cap
+                ),
+                witness: BTreeMap::new(),
+            });
         }
 
         let same_phase_seq = sigs.len() == wts.len()
@@ -1099,6 +1116,243 @@ pub fn verify_synchronization(
                             None => cand,
                         });
                     }
+                }
+            }
+        }
+    }
+
+    let active_tp_units = arch
+        .thread_parallel_units
+        .iter()
+        .filter(|u| kernel.units_used.contains(*u))
+        .count();
+    let mut reported_cap_channels: BTreeSet<String> = BTreeSet::new();
+    for f in &findings {
+        if f.rule_id == "SEMAPHORE_CAPACITY_OVERFLOW" {
+            for k in signals_by_chan.keys() {
+                if f.message.contains(&format!("'{}'", k)) {
+                    reported_cap_channels.insert(k.clone());
+                }
+            }
+        }
+    }
+    for (chan, raw_sigs) in &signals_by_chan {
+        if reported_cap_channels.contains(chan) {
+            continue;
+        }
+        let Some(raw_wts) = waits_by_chan.get(chan) else {
+            continue;
+        };
+        if raw_sigs.is_empty() || raw_wts.is_empty() {
+            continue;
+        }
+        let sem_cls = &raw_sigs[0].sem_class;
+        let max_cap = match arch.semaphores.get(sem_cls) {
+            Some(sp) => sp.max_capacity,
+            None => 1,
+        };
+        let s_pre_uncond = raw_sigs
+            .iter()
+            .filter(|s| s.phase == PhaseTag::Prologue && s.guard == BoolExpr::Lit(true))
+            .count() as i64;
+        let w_pre_all = raw_wts
+            .iter()
+            .filter(|w| w.phase == PhaseTag::Prologue)
+            .count() as i64;
+        let pre_inflight = (s_pre_uncond - w_pre_all).max(0);
+
+        for (lp_idx, lp) in kernel.loops.iter().enumerate() {
+            if reported_cap_channels.contains(chan) {
+                break;
+            }
+            let cand_loop_sigs: Vec<&LoweredSyncOp> = raw_sigs
+                .iter()
+                .copied()
+                .filter(|s| s.active_loops.contains(&lp_idx))
+                .collect();
+            if cand_loop_sigs.is_empty() {
+                continue;
+            }
+            let mut u_sigs: Vec<&LoweredSyncOp> = Vec::new();
+            for s in cand_loop_sigs {
+                if s.guard == BoolExpr::Lit(true) {
+                    u_sigs.push(s);
+                    continue;
+                }
+                let saved_tr = z3.record_transcript;
+                z3.record_transcript = false;
+                let every_trip_on_cta0 = (|| -> Result<bool, String> {
+                    let mut c0 = SmtContext::new(contract)?;
+                    c0.bind_exec_domain(arch, kernel, &s.active_loops)?;
+                    c0.add_constraint(BoolExpr::cmp(
+                        CmpOp::Eq,
+                        SymExpr::Var("block_idx".to_string()),
+                        SymExpr::Const(0),
+                    ));
+                    c0.add_constraint(BoolExpr::cmp(
+                        CmpOp::Eq,
+                        SymExpr::Var("tid".to_string()),
+                        SymExpr::Const(0),
+                    ));
+                    c0.add_constraint(BoolExpr::cmp(
+                        CmpOp::Eq,
+                        SymExpr::Var("sub_block_idx".to_string()),
+                        SymExpr::Const(0),
+                    ));
+                    if contract.has_nd_grid() {
+                        for ax in ["ctaid_x", "ctaid_y", "ctaid_z"] {
+                            c0.add_constraint(BoolExpr::cmp(
+                                CmpOp::Eq,
+                                SymExpr::Var(ax.to_string()),
+                                SymExpr::Const(0),
+                            ));
+                        }
+                    }
+                    let can_exec = c0.check_single(z3, &BoolExpr::Lit(true), &s.guard, &[])?;
+                    if !matches!(can_exec, SatOutcome::Sat(_)) {
+                        return Ok(false);
+                    }
+                    let can_skip = c0.check_single(
+                        z3,
+                        &BoolExpr::Lit(true),
+                        &BoolExpr::not(s.guard.clone()),
+                        &[],
+                    )?;
+                    Ok(matches!(can_skip, SatOutcome::Unsat))
+                })();
+                z3.record_transcript = saved_tr;
+                if matches!(every_trip_on_cta0, Ok(true)) {
+                    u_sigs.push(s);
+                }
+            }
+            if u_sigs.is_empty() {
+                continue;
+            }
+            let l_wts: Vec<&LoweredSyncOp> = raw_wts
+                .iter()
+                .copied()
+                .filter(|w| w.active_loops.contains(&lp_idx))
+                .collect();
+            let rate = u_sigs.len() as i64;
+            let w_rate = l_wts.len() as i64;
+
+            let net_unbounded_per_trip = if rate > w_rate {
+                Some(rate - w_rate)
+            } else if max_cap > 1 {
+                let mut worst_rev_lag: Option<i64> = Some(0);
+                let mut any_missing_backpressure = false;
+                for s_op in &u_sigs {
+                    let has_prior_wait_on_us = kernel.sync_ops.iter().any(|x| {
+                        x.kind == SyncKind::Wait
+                            && x.dst_unit == s_op.src_unit
+                            && x.active_loops.contains(&lp_idx)
+                            && x.op_id < s_op.op_id
+                    });
+                    let mut best_for_sig: Option<i64> = None;
+                    for w_op in &l_wts {
+                        let same_iter_hb = match ev_reach.get(&w_op.op_id) {
+                            Some(r) => r.contains(&s_op.op_id),
+                            None => false,
+                        };
+                        let cand_lag: Option<i64> = if same_iter_hb {
+                            Some(0)
+                        } else if w_op.dst_unit == s_op.src_unit {
+                            Some(if w_op.op_id < s_op.op_id { 0 } else { 1 })
+                        } else if arch.is_thread_parallel_unit(&w_op.dst_unit)
+                            && arch.is_async_dma_unit(&s_op.src_unit)
+                            && active_tp_units <= 1
+                        {
+                            Some(if w_op.op_id < s_op.op_id { 0 } else { 1 })
+                        } else {
+                            match (unit_idx.get(&w_op.dst_unit), unit_idx.get(&s_op.src_unit)) {
+                                (Some(&wi), Some(&si)) => match min_lag[wi][si] {
+                                    Some(d) => {
+                                        if has_prior_wait_on_us {
+                                            Some(d.max(1))
+                                        } else {
+                                            Some(d.saturating_add(1))
+                                        }
+                                    }
+                                    None => None,
+                                },
+                                _ => None,
+                            }
+                        };
+                        if let Some(cl) = cand_lag {
+                            best_for_sig = Some(match best_for_sig {
+                                Some(cur) => cur.min(cl),
+                                None => cl,
+                            });
+                        }
+                    }
+                    match best_for_sig {
+                        Some(bl) => {
+                            if let Some(cur_w) = worst_rev_lag {
+                                worst_rev_lag = Some(cur_w.max(bl));
+                            }
+                        }
+                        None => {
+                            any_missing_backpressure = true;
+                            worst_rev_lag = None;
+                        }
+                    }
+                }
+                if any_missing_backpressure {
+                    Some(rate)
+                } else if let Some(max_l) = worst_rev_lag {
+                    let steady_peak = pre_inflight.saturating_add(rate.saturating_mul(max_l));
+                    if steady_peak > max_cap {
+                        Some(rate)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(step_growth) = net_unbounded_per_trip {
+                let res_cap: Result<(), String> = (|| {
+                    let mut ctx = SmtContext::new(contract)?;
+                    ctx.bind_exec_domain(arch, kernel, &[lp_idx])?;
+                    let total_inflight = SymExpr::add(
+                        SymExpr::Const(pre_inflight),
+                        SymExpr::mul(SymExpr::Const(step_growth), lp.trip_count.clone()),
+                    );
+                    let viol = BoolExpr::cmp(CmpOp::Gt, total_inflight, SymExpr::Const(max_cap));
+                    let wvars = vec![
+                        "block_idx".to_string(),
+                        "sub_block_idx".to_string(),
+                        lp.iv_name.clone(),
+                    ];
+                    let wref: Vec<&str> = wvars.iter().map(|s| s.as_str()).collect();
+                    match ctx.check_single(z3, &BoolExpr::Lit(true), &viol, &wref)? {
+                        SatOutcome::Unsat => {}
+                        SatOutcome::Unknown(r) => {
+                            unknowns.push(format!(
+                                "Inconclusive cross-iteration semaphore capacity check on {}: {}",
+                                chan, r
+                            ));
+                        }
+                        SatOutcome::Sat(witness) => {
+                            reported_cap_channels.insert(chan.clone());
+                            findings.push(Finding {
+                                category: "sync".to_string(),
+                                rule_id: "SEMAPHORE_CAPACITY_OVERFLOW".to_string(),
+                                message: format!(
+                                    "Channel '{}' accumulates unthrottled cross-iteration signals exceeding capacity {}",
+                                    chan, max_cap
+                                ),
+                                witness,
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res_cap {
+                    unknowns.push(e);
                 }
             }
         }

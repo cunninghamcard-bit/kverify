@@ -17,18 +17,30 @@
   "scalar_bindings": {
     "flashinfer_rmsnorm_f32x4_param_3": "d",
     "flashinfer_rmsnorm_f32x4_param_4": "d",
-    "flashinfer_rmsnorm_f32x4_param_5": "d"
+    "flashinfer_rmsnorm_f32x4_param_5": "d",
+    "flashinfer_rmsnorm_f32x4_param_6": {
+      "expr": "0",
+      "value_domain": "finite",
+      "max_abs": 65504.0
+    },
+    "flashinfer_rmsnorm_f32x4_param_7": {
+      "expr": "1",
+      "value_domain": "positive_finite",
+      "max_abs": 1.0
+    }
   },
   "tensors": {
     "Input": {
       "access": "read_only",
       "elem_bytes": 4,
-      "total_elements_expr": "num_tokens * d"
+      "total_elements_expr": "num_tokens * d",
+      "max_abs": 65504.0
     },
     "Weight": {
       "access": "read_only",
       "elem_bytes": 4,
-      "total_elements_expr": "d"
+      "total_elements_expr": "d",
+      "max_abs": 65504.0
     },
     "Output": {
       "access": "read_write",

@@ -17,7 +17,12 @@
   "scalar_bindings": {
     "param_1": "N",
     "param_3": "N",
-    "param_8": "N"
+    "param_8": "N",
+    "param_9": {
+      "expr": "1",
+      "value_domain": "positive_finite",
+      "max_abs": 1.0
+    }
   },
   "tensors": {
     "Y": {
@@ -32,21 +37,24 @@
       "elem_bytes": 4,
       "total_elements_expr": "M * N",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "W": {
       "access": "read_only",
       "elem_bytes": 4,
       "total_elements_expr": "N",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "B": {
       "access": "read_only",
       "elem_bytes": 4,
       "total_elements_expr": "N",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "Mean": {
       "access": "read_write",

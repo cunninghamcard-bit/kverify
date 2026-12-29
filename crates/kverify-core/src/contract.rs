@@ -150,6 +150,13 @@ pub struct ScalarBinding {
     pub expr: String,
     pub abi_type: Option<AbiIntType>,
     pub value_domain: Option<FloatValueDomain>,
+    pub max_abs_f32_bits: Option<u32>,
+}
+
+impl ScalarBinding {
+    pub fn max_abs_f32(&self) -> Option<f32> {
+        self.max_abs_f32_bits.map(f32::from_bits)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +185,13 @@ pub struct TensorBinding {
     pub must_read: Option<bool>,
     pub index_domain: Option<IndexValueDomain>,
     pub value_domain: Option<FloatValueDomain>,
+    pub max_abs_f32_bits: Option<u32>,
+}
+
+impl TensorBinding {
+    pub fn max_abs_f32(&self) -> Option<f32> {
+        self.max_abs_f32_bits.map(f32::from_bits)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +315,7 @@ struct RawTypedScalarBinding {
     expr: String,
     abi_type: Option<String>,
     value_domain: Option<String>,
+    max_abs: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,6 +336,7 @@ struct RawTensorBinding {
     must_read: Option<bool>,
     index_domain: Option<IndexValueDomain>,
     value_domain: Option<String>,
+    max_abs: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,6 +349,27 @@ struct RawContract {
     launch_grid: Option<RawLaunchGrid>,
     threads_per_block: i64,
     tensors: Map<String, serde_json::Value>,
+}
+
+fn parse_opt_max_abs(raw_val: Option<f64>, ctx: &str) -> Result<Option<u32>, String> {
+    match raw_val {
+        None => Ok(None),
+        Some(v) => {
+            if !v.is_finite() || v <= 0.0 || v > f64::from(f32::MAX) {
+                return Err(format!(
+                    "Invalid max_abs '{}' in {} (must lie in (0, {}])",
+                    v,
+                    ctx,
+                    f32::MAX
+                ));
+            }
+            let f = v as f32;
+            if !f.is_finite() || f <= 0.0 {
+                return Err(format!("Out-of-range f32 max_abs '{}' in {}", v, ctx));
+            }
+            Ok(Some(f.to_bits()))
+        }
+    }
 }
 
 fn check_opt_pos_int(val: Option<i64>, key: &str, ctx: &str) -> Result<Option<i64>, String> {
@@ -492,6 +529,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                         expr,
                         abi_type: None,
                         value_domain: None,
+                        max_abs_f32_bits: None,
                     }
                 }
                 RawScalarBinding::Typed(t) => {
@@ -509,11 +547,14 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                             &format!("{}.value_domain", s_ctx),
                         )?),
                     };
+                    let max_abs_f32_bits =
+                        parse_opt_max_abs(t.max_abs, &format!("{}.max_abs", s_ctx))?;
                     ScalarBinding {
                         name: s_name.clone(),
                         expr: t.expr,
                         abi_type,
                         value_domain,
+                        max_abs_f32_bits,
                     }
                 }
             };
@@ -554,6 +595,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 &format!("{}.value_domain", t_ctx),
             )?),
         };
+        let max_abs_f32_bits = parse_opt_max_abs(rt.max_abs, &format!("{}.max_abs", t_ctx))?;
         tensor_order.push(t_name.clone());
         tensors.insert(
             t_name.clone(),
@@ -567,6 +609,7 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
                 must_read: rt.must_read,
                 index_domain: rt.index_domain,
                 value_domain,
+                max_abs_f32_bits,
             },
         );
     }

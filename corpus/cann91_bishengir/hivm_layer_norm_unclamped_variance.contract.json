@@ -32,21 +32,24 @@
       "elem_bytes": 4,
       "total_elements_expr": "M * 256",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "W": {
       "access": "read_only",
       "elem_bytes": 4,
       "total_elements_expr": "256",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "B": {
       "access": "read_only",
       "elem_bytes": 4,
       "total_elements_expr": "256",
       "logical_slice_bytes_per_block_expr": null,
-      "index_domain": null
+      "index_domain": null,
+      "max_abs": 65504.0
     },
     "Mean": {
       "access": "read_write",

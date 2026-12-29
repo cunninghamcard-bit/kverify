@@ -1150,3 +1150,422 @@ fn verify_hivm_strided_workspace_while_and_split_mix_contracts() {
     );
     assert!(rep.findings.is_empty());
 }
+
+#[test]
+fn verify_ieee754_equiv_certificate_and_cutoff_capacity_soundness() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cuda_dir = root.join("corpus").join("cuda13_nvcc");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp_dir = std::env::temp_dir().join("kverify_soundness_suite");
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let base_ptx_path = cuda_dir.join("real_cuda_int64_safe.ptx");
+    let strided_contract_path = cuda_dir.join("real_cuda_strided.contract.json");
+    let base_ptx = fs::read_to_string(&base_ptx_path).expect("read real_cuda_int64_safe.ptx");
+
+    let ptx_const_first = base_ptx.replace(
+        "ld.global.nc.f32 \t%f1, [%rd10];",
+        "ld.global.nc.f32 \t%f1, [%rd8];",
+    );
+    let p_const_first = tmp_dir.join("const_first.ptx");
+    fs::write(&p_const_first, &ptx_const_first).expect("write const_first");
+    let rep_const_first = verify_ir_file(
+        &p_const_first,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("check const_first");
+    assert_eq!(rep_const_first.verdict, Verdict::Proved);
+
+    let ptx_oob_plus4 = base_ptx.replace(
+        "ld.global.nc.f32 \t%f1, [%rd10];",
+        "ld.global.nc.f32 \t%f1, [%rd10+4];",
+    );
+    let p_oob_plus4 = tmp_dir.join("oob_plus4.ptx");
+    fs::write(&p_oob_plus4, &ptx_oob_plus4).expect("write oob_plus4");
+    let rep_oob_plus4 = verify_ir_file(
+        &p_oob_plus4,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("check oob_plus4");
+    assert_eq!(rep_oob_plus4.verdict, Verdict::Refuted);
+    assert!(rep_oob_plus4
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "GM_OUT_OF_BOUNDS"));
+
+    let ptx_sq_sub = base_ptx.replace(
+        "add.f32 \t%f2, %f1, %f1;",
+        "mul.rn.f32 \t%f2, %f1, %f1;\n\tsub.rn.f32 \t%f2, %f2, %f2;",
+    );
+    let p_sq_sub = tmp_dir.join("sq_ovf_self_sub.ptx");
+    fs::write(&p_sq_sub, &ptx_sq_sub).expect("write sq_ovf_self_sub");
+    let cert_sq_sub = tmp_dir.join("sq_ovf_self_sub.smt2");
+    let _ = fs::remove_file(&cert_sq_sub);
+    let out_sq_sub = Command::new(&bin)
+        .arg("check")
+        .arg(&p_sq_sub)
+        .arg("--contract")
+        .arg(&strided_contract_path)
+        .arg("--arch")
+        .arg("cuda_sm90a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&cert_sq_sub)
+        .output()
+        .expect("cli check sq_ovf_self_sub");
+    assert_eq!(out_sq_sub.status.code(), Some(1));
+    let rep_sq_sub = verify_ir_file(
+        &p_sq_sub,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("verify sq_ovf_self_sub");
+    assert_eq!(rep_sq_sub.verdict, Verdict::Refuted);
+    assert!(rep_sq_sub
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "IEEE754_INDETERMINATE_NAN"));
+
+    let ptx_sqrt_self_sub = base_ptx.replace(
+        "add.f32 \t%f2, %f1, %f1;",
+        "sub.rn.f32 \t%f2, %f1, %f1;\n\tsqrt.rn.f32 \t%f2, %f2;",
+    );
+    let p_sqrt_self = tmp_dir.join("sqrt_self_sub.ptx");
+    fs::write(&p_sqrt_self, &ptx_sqrt_self_sub).expect("write sqrt_self_sub");
+    let cert_sqrt_self = tmp_dir.join("sqrt_self_sub.smt2");
+    let _ = fs::remove_file(&cert_sqrt_self);
+    let out_sqrt_self = Command::new(&bin)
+        .arg("check")
+        .arg(&p_sqrt_self)
+        .arg("--contract")
+        .arg(&strided_contract_path)
+        .arg("--arch")
+        .arg("cuda_sm90a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&cert_sqrt_self)
+        .output()
+        .expect("cli check sqrt_self_sub");
+    assert_eq!(
+        out_sqrt_self.status.code(),
+        Some(0),
+        "sqrt(x - x) on finite f32 must be PROVED: {}",
+        String::from_utf8_lossy(&out_sqrt_self.stdout)
+    );
+
+    let ptx_div_self = base_ptx.replace("add.f32 \t%f2, %f1, %f1;", "div.rn.f32 \t%f2, %f1, %f1;");
+    let p_div_self = tmp_dir.join("div_self.ptx");
+    fs::write(&p_div_self, &ptx_div_self).expect("write div_self");
+    let cert_div_self = tmp_dir.join("div_self.smt2");
+    let _ = fs::remove_file(&cert_div_self);
+    let out_div_self = Command::new(&bin)
+        .arg("check")
+        .arg(&p_div_self)
+        .arg("--contract")
+        .arg(&strided_contract_path)
+        .arg("--arch")
+        .arg("cuda_sm90a")
+        .arg("--archs-dir")
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&cert_div_self)
+        .output()
+        .expect("cli check div_self");
+    assert_eq!(out_div_self.status.code(), Some(1));
+
+    let smt_sqrt_text = fs::read_to_string(&cert_sqrt_self).expect("read cert_sqrt_self");
+    let smt_sq_text = fs::read_to_string(&cert_sq_sub).expect("read cert_sq_sub");
+    let smt_div_text = fs::read_to_string(&cert_div_self).expect("read cert_div_self");
+    assert!(!smt_sqrt_text.contains("(assert false)"));
+    assert!(!smt_sq_text.contains("(assert false)"));
+    assert!(!smt_div_text.contains("(assert false)"));
+    assert!(smt_sqrt_text.contains("FloatingPoint 8 24"));
+    assert!(smt_sq_text.contains("FloatingPoint 8 24"));
+    assert!(smt_div_text.contains("FloatingPoint 8 24"));
+    assert_ne!(smt_sqrt_text, smt_div_text);
+    assert_ne!(smt_sq_text, smt_div_text);
+
+    let z3_sqrt = Command::new("z3")
+        .arg(&cert_sqrt_self)
+        .output()
+        .expect("z3 replay sqrt_self_sub");
+    assert!(z3_sqrt.status.success());
+    let sqrt_lines: Vec<String> = String::from_utf8(z3_sqrt.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!sqrt_lines.is_empty());
+    assert!(sqrt_lines.iter().all(|l| l == "unsat"));
+
+    for ref_cert in [&cert_sq_sub, &cert_div_self] {
+        let z3_ref = Command::new("z3")
+            .arg(ref_cert)
+            .output()
+            .expect("z3 replay refuted certificate");
+        assert!(z3_ref.status.success());
+        let ref_lines: Vec<String> = String::from_utf8(z3_ref.stdout)
+            .expect("utf8")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(
+            ref_lines.iter().any(|l| l == "sat"),
+            "Refuted certificate must replay at least one sat counterexample obligation, got {:?}",
+            ref_lines
+        );
+    }
+
+    let eq_diff_load = verify_equivalence_files(
+        &base_ptx_path,
+        &p_const_first,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+    )
+    .expect("equiv inp[i]+inp[i] vs inp[0]+inp[0]");
+    assert_eq!(
+        eq_diff_load.verdict,
+        Verdict::Refuted,
+        "inp[i]+inp[i] vs inp[0]+inp[0] must be REFUTED: {:?}",
+        eq_diff_load
+    );
+    assert_eq!(eq_diff_load.exit_code, 1);
+    assert!(eq_diff_load
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "OBSERVATIONAL_VALUE_DIVERGENCE"
+            && f.witness.get("tid").copied().is_some_and(|t| t >= 1)));
+
+    let ptx_mul_two = base_ptx.replace(
+        "add.f32 \t%f2, %f1, %f1;",
+        "mul.rn.f32 \t%f2, %f1, 0f40000000;",
+    );
+    let p_mul_two = tmp_dir.join("mul_two.ptx");
+    fs::write(&p_mul_two, &ptx_mul_two).expect("write mul_two");
+    let eq_x_plus_x = verify_equivalence_files(
+        &base_ptx_path,
+        &p_mul_two,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+    )
+    .expect("equiv x+x vs 2*x");
+    assert_eq!(
+        eq_x_plus_x.verdict,
+        Verdict::Proved,
+        "IEEE-754 x + x == 2.0 * x must be PROVED via QF_FP: {:?}",
+        eq_x_plus_x
+    );
+    assert_eq!(eq_x_plus_x.exit_code, 0);
+
+    let wide_regs_ptx = base_ptx.replace(".reg .f32 \t%f<3>;", ".reg .f32 \t%f<8>;");
+    let ptx_assoc_l = wide_regs_ptx.replace(
+        "ld.global.nc.f32 \t%f1, [%rd10];\n\tadd.f32 \t%f2, %f1, %f1;",
+        "ld.global.nc.f32 \t%f1, [%rd10];\n\tld.global.nc.f32 \t%f3, [%rd8];\n\tld.global.nc.f32 \t%f4, [%rd8+4];\n\tadd.rn.f32 \t%f5, %f1, %f3;\n\tadd.rn.f32 \t%f2, %f5, %f4;",
+    );
+    let ptx_assoc_r = wide_regs_ptx.replace(
+        "ld.global.nc.f32 \t%f1, [%rd10];\n\tadd.f32 \t%f2, %f1, %f1;",
+        "ld.global.nc.f32 \t%f1, [%rd10];\n\tld.global.nc.f32 \t%f3, [%rd8];\n\tld.global.nc.f32 \t%f4, [%rd8+4];\n\tadd.rn.f32 \t%f5, %f3, %f4;\n\tadd.rn.f32 \t%f2, %f1, %f5;",
+    );
+    let p_assoc_l = tmp_dir.join("assoc_left.ptx");
+    let p_assoc_r = tmp_dir.join("assoc_right.ptx");
+    fs::write(&p_assoc_l, &ptx_assoc_l).expect("write assoc_left");
+    fs::write(&p_assoc_r, &ptx_assoc_r).expect("write assoc_right");
+    let eq_assoc = verify_equivalence_files(
+        &p_assoc_l,
+        &p_assoc_r,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+    )
+    .expect("equiv float associativity");
+    assert_eq!(eq_assoc.verdict, Verdict::Refuted);
+    assert!(eq_assoc
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "OBSERVATIONAL_VALUE_DIVERGENCE"));
+
+    let ptx_v2_lane0 = wide_regs_ptx.replace(
+        "ld.global.nc.f32 \t%f1, [%rd10];\n\tadd.f32 \t%f2, %f1, %f1;",
+        "ld.global.v2.f32 \t{%f1, %f3}, [%rd8];\n\tadd.rn.f32 \t%f2, %f1, %f1;",
+    );
+    let ptx_v2_lane1 = wide_regs_ptx.replace(
+        "ld.global.nc.f32 \t%f1, [%rd10];\n\tadd.f32 \t%f2, %f1, %f1;",
+        "ld.global.v2.f32 \t{%f1, %f3}, [%rd8];\n\tadd.rn.f32 \t%f2, %f3, %f3;",
+    );
+    let p_v2_0 = tmp_dir.join("v2_lane0.ptx");
+    let p_v2_1 = tmp_dir.join("v2_lane1.ptx");
+    fs::write(&p_v2_0, &ptx_v2_lane0).expect("write v2_lane0");
+    fs::write(&p_v2_1, &ptx_v2_lane1).expect("write v2_lane1");
+    let eq_v2 = verify_equivalence_files(
+        &p_v2_0,
+        &p_v2_1,
+        &strided_contract_path,
+        "cuda_sm90a",
+        Some(&archs_dir),
+    )
+    .expect("equiv vector load lane0 vs lane1");
+    assert_eq!(eq_v2.verdict, Verdict::Refuted);
+    assert!(eq_v2
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "OBSERVATIONAL_VALUE_DIVERGENCE"));
+
+    let unidir_mlir = r#"func.func @_cutoff_unidir_crosscore(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>>, %arg4: memref<?xf32, #hivm.address_space<gm>>, %arg5: i32) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, hivm.func_core_type = #hivm.func_core_type<AIC>, hivm.storage_aligned, mix_mode = "mix", parallel_mode = "simd"} {
+  %c0_i64 = arith.constant 0 : i64
+  %c64_i64 = arith.constant 64 : i64
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  hivm.hir.set_mask_norm
+  %bid = hivm.hir.get_block_idx -> i64
+  %off_base = arith.muli %bid, %c64_i64 : i64
+  %off_idx = arith.index_cast %off_base : i64 to index
+  %in_sub = memref.reinterpret_cast %arg3 to offset: [%off_idx], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  %ub_buf = hivm.hir.pointer_cast(%c0_i64) : memref<64xf32, #hivm.address_space<ub>>
+  hivm.hir.load ins(%in_sub : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>) outs(%ub_buf : memref<64xf32, #hivm.address_space<ub>>)
+  hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE3>, <EVENT_ID0>]
+  scf.for %it = %c0_i32 to %arg5 step %c1_i32 : i32 {
+    hivm.hir.sync_block_set[<CUBE>, <PIPE_M>, <PIPE_V>] flag = 2
+    hivm.hir.sync_block_wait[<CUBE>, <PIPE_M>, <PIPE_V>] flag = 2
+  }
+  hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE3>, <EVENT_ID0>]
+  %out_sub = memref.reinterpret_cast %arg4 to offset: [%off_idx], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.store ins(%ub_buf : memref<64xf32, #hivm.address_space<ub>>) outs(%out_sub : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>)
+  return
+}
+"#;
+    let bidir_mlir = r#"func.func @_cutoff_bidir_crosscore(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>>, %arg4: memref<?xf32, #hivm.address_space<gm>>, %arg5: i32) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, hivm.func_core_type = #hivm.func_core_type<AIC>, hivm.storage_aligned, mix_mode = "mix", parallel_mode = "simd"} {
+  %c0_i64 = arith.constant 0 : i64
+  %c64_i64 = arith.constant 64 : i64
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  hivm.hir.set_mask_norm
+  %bid = hivm.hir.get_block_idx -> i64
+  %off_base = arith.muli %bid, %c64_i64 : i64
+  %off_idx = arith.index_cast %off_base : i64 to index
+  %in_sub = memref.reinterpret_cast %arg3 to offset: [%off_idx], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  %ub_buf = hivm.hir.pointer_cast(%c0_i64) : memref<64xf32, #hivm.address_space<ub>>
+  hivm.hir.load ins(%in_sub : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>) outs(%ub_buf : memref<64xf32, #hivm.address_space<ub>>)
+  hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE3>, <EVENT_ID0>]
+  hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_M>] flag = 3
+  scf.for %it = %c0_i32 to %arg5 step %c1_i32 : i32 {
+    hivm.hir.sync_block_wait[<VECTOR>, <PIPE_V>, <PIPE_M>] flag = 3
+    hivm.hir.sync_block_set[<CUBE>, <PIPE_M>, <PIPE_V>] flag = 2
+    hivm.hir.sync_block_wait[<CUBE>, <PIPE_M>, <PIPE_V>] flag = 2
+    hivm.hir.sync_block_set[<VECTOR>, <PIPE_V>, <PIPE_M>] flag = 3
+  }
+  hivm.hir.sync_block_wait[<VECTOR>, <PIPE_V>, <PIPE_M>] flag = 3
+  hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE3>, <EVENT_ID0>]
+  %out_sub = memref.reinterpret_cast %arg4 to offset: [%off_idx], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.store ins(%ub_buf : memref<64xf32, #hivm.address_space<ub>>) outs(%out_sub : memref<64xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>)
+  return
+}
+"#;
+    let contract_t3 = r#"{
+  "kernel_name": "_cutoff_unidir_crosscore",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {
+    "T": { "min": 1, "max": 3, "divisible_by": 1 }
+  },
+  "scalar_bindings": { "arg5": "T" },
+  "tensors": {
+    "X": { "access": "read_only", "elem_bytes": 4, "total_elements_expr": "64" },
+    "Y": { "access": "read_write", "elem_bytes": 4, "total_elements_expr": "64" }
+  }
+}"#;
+    let contract_t32 = r#"{
+  "kernel_name": "_cutoff_unidir_crosscore",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {
+    "T": { "min": 1, "max": 32, "divisible_by": 1 }
+  },
+  "scalar_bindings": { "arg5": "T" },
+  "tensors": {
+    "X": { "access": "read_only", "elem_bytes": 4, "total_elements_expr": "64" },
+    "Y": { "access": "read_write", "elem_bytes": 4, "total_elements_expr": "64" }
+  }
+}"#;
+    let contract_bidir_1024 = r#"{
+  "kernel_name": "_cutoff_bidir_crosscore",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {
+    "T": { "min": 1, "max": 1024, "divisible_by": 1 }
+  },
+  "scalar_bindings": { "arg5": "T" },
+  "tensors": {
+    "X": { "access": "read_only", "elem_bytes": 4, "total_elements_expr": "64" },
+    "Y": { "access": "read_write", "elem_bytes": 4, "total_elements_expr": "64" }
+  }
+}"#;
+
+    let p_unidir = tmp_dir.join("cutoff_unidir.mlir");
+    let p_bidir = tmp_dir.join("cutoff_bidir.mlir");
+    let p_ct3 = tmp_dir.join("cutoff_t3.contract.json");
+    let p_ct32 = tmp_dir.join("cutoff_t32.contract.json");
+    let p_cbidir = tmp_dir.join("cutoff_bidir.contract.json");
+    fs::write(&p_unidir, unidir_mlir).expect("write cutoff_unidir");
+    fs::write(&p_bidir, bidir_mlir).expect("write cutoff_bidir");
+    fs::write(&p_ct3, contract_t3).expect("write cutoff_t3");
+    fs::write(&p_ct32, contract_t32).expect("write cutoff_t32");
+    fs::write(&p_cbidir, contract_bidir_1024).expect("write cutoff_bidir_contract");
+
+    let rep_t3 = verify_ir_file(&p_unidir, &p_ct3, "ascend_dav_c220", Some(&archs_dir), None)
+        .expect("verify cutoff unidir T<=3");
+    assert_eq!(
+        rep_t3.verdict,
+        Verdict::Proved,
+        "Unidirectional crosscore_flag (K=15) with T<=3 must be PROVED: {:?}",
+        rep_t3
+    );
+
+    let rep_t32 = verify_ir_file(
+        &p_unidir,
+        &p_ct32,
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("verify cutoff unidir T<=32");
+    assert_eq!(
+        rep_t32.verdict,
+        Verdict::Refuted,
+        "Unidirectional crosscore_flag (K=15) with T<=32 must be REFUTED at T>=16: {:?}",
+        rep_t32
+    );
+    assert!(rep_t32.findings.iter().any(|f| {
+        f.rule_id == "SEMAPHORE_CAPACITY_OVERFLOW"
+            && f.witness.get("T").copied().is_some_and(|t| t >= 16)
+    }));
+
+    let rep_bidir = verify_ir_file(
+        &p_bidir,
+        &p_cbidir,
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("verify cutoff bidir T<=1024");
+    assert_eq!(
+        rep_bidir.verdict,
+        Verdict::Proved,
+        "Backpressured crosscore_flag (K=15) with T<=1024 must be PROVED: {:?}",
+        rep_bidir
+    );
+}
