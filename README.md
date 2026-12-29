@@ -22,7 +22,8 @@ All silicon parameters reside exclusively in declarative architecture specificat
 
 | Silicon Specification | Target Architecture | Primary Frontends | Key Hardware & Protocol Invariants Checked |
 | :--- | :--- | :--- | :--- |
-| `ascend_dav_c220` | Huawei Ascend 910B (Atlas A2) | CANN 9.1 HIVM MLIR, BiSheng CCE LLVM 15 | 7-pipe event flags, `hivm.part_of_mix` cross-core flags, `SyncAll` reserved flags `[11, 13]`, UB `[0, 180224)` vs. top-16KiB system-reserved ceiling, 32B DMA tail races, `PIPE_S` $\leftrightarrow$ `PIPE_MTE2/3` `dcci` coherence, `u16` launch ABI |
+| `ascend_dav_c220` | Huawei Ascend 910B (Atlas A2, Ascend C `TPipe`) | BiSheng CCE LLVM 15, CANN 9.1 HIVM MLIR | 7-pipe event flags, `hivm.part_of_mix` cross-core flags, `SyncAll` reserved flags `[11, 13]`, UB `[0, 180224)` vs. top-16KiB `TPipe`-reserved ceiling, 32B DMA tail races, `PIPE_S` $\leftrightarrow$ `PIPE_MTE2/3` `dcci` coherence, `u16` launch ABI |
+| `ascend_dav_c220_hivm` | Huawei Ascend 910B (Atlas A2, pure HIVM / Triton-Ascend) | CANN 9.1 HIVM MLIR | Full `192 KiB` (`196,608 B`) non-`TPipe` UB budget, 7-pipe event flags, `SyncAll` / SuperKernel reserved cross-core flags `[11, 13]`, `PIPE_S` $\leftrightarrow$ `PIPE_MTE2/3` `dcci` coherence |
 | `ascend_dav_c310` | Huawei Ascend 910C (Atlas A3) | CANN 9.1 HIVM MLIR, BiSheng CCE LLVM 15 | DaVinci C310 SRAM capacities, multi-engine event conservation, cross-core barrier flags, `dcci` coherence |
 | `ascend_dav_m200` | Huawei Ascend 310P | CANN HIVM MLIR, BiSheng CCE LLVM 15 | DaVinci M200 SRAM ceilings, DMA alignment & tail isolation |
 | `cuda_sm80` | NVIDIA Ampere (`SM80`) | CUDA PTX | Shared/Global bounds, inter-block write races, `cp.async` commit/wait ordering, warp-vote masks, 32-bit stride overflow |

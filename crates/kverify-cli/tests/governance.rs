@@ -193,6 +193,7 @@ fn verify_all_declarative_hardware_specs_load_strictly() {
     let root = workspace_root();
     let arch_names = [
         "ascend_dav_c220",
+        "ascend_dav_c220_hivm",
         "ascend_dav_c310",
         "ascend_dav_m200",
         "cuda_sm80",

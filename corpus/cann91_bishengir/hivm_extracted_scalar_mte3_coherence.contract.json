@@ -1,0 +1,56 @@
+{
+  "kernel_name": "_suffix_clear_observed_kernel",
+  "block_dim_expr": "cdiv(M, 64)",
+  "threads_per_block": 1,
+  "launch_grid": {
+    "x": {
+      "expr": "cdiv(M, 64)",
+      "abi_type": "u16"
+    }
+  },
+  "dims": {
+    "M": {
+      "min": 65,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "arg6": "64",
+    "arg7": "cdiv(M, 64)",
+    "arg8": "1",
+    "arg9": "1"
+  },
+  "tensors": {
+    "idx_mapping_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "num_sampled_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "last_bucket_ptr": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    }
+  }
+}

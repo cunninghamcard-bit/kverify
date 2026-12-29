@@ -1,0 +1,173 @@
+{
+  "kernel_name": "_paged_prefill_kernel_mix_aic",
+  "block_dim_expr": "M",
+  "threads_per_block": 1,
+  "launch_grid": {
+    "x": {
+      "expr": "M",
+      "abi_type": "u16"
+    }
+  },
+  "dims": {
+    "M": {
+      "min": 65,
+      "max": 4096,
+      "divisible_by": 1
+    }
+  },
+  "scalar_bindings": {
+    "arg16": "64",
+    "arg17": "64",
+    "arg18": "64",
+    "arg19": "64",
+    "arg20": "64",
+    "arg21": "64",
+    "arg22": "64",
+    "arg23": "64",
+    "arg24": "64",
+    "arg25": "64",
+    "arg26": "64",
+    "arg27": "64",
+    "arg28": "64",
+    "arg29": "64",
+    "arg30": "M * 64",
+    "arg31": "M * 64",
+    "arg32": "64",
+    "arg33": "64",
+    "arg34": "64",
+    "arg35": {
+      "expr": "1",
+      "value_domain": "positive_finite"
+    },
+    "arg36": "M",
+    "arg37": "1",
+    "arg38": "1"
+  },
+  "tensors": {
+    "q_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "key_cache_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "value_cache_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "o_ptr": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "aux_mask_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    },
+    "task_b_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "task_q_block_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "task_q_head_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "core_task_offsets_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "cu_q_lens_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "seqlens_kv_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "block_tables_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": {
+        "min_expr": "0",
+        "max_exclusive_dim": "4"
+      },
+      "value_domain": null
+    },
+    "sinks_ptr": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "M * 1024 + 4096",
+      "logical_slice_bytes_per_block_expr": null,
+      "index_domain": null,
+      "value_domain": null
+    }
+  }
+}

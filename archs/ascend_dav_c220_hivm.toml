@@ -1,0 +1,72 @@
+arch_id = "ascend_dav_c220_hivm"
+vendor = "ascend"
+execution_model = "decoupled_aic_aiv_1to2"
+physical_cores = 20
+sub_cores_per_core = 2
+warp_threads = 1
+vector_repeat_bytes = 256
+dma_min_granularity_bytes = 32
+dcache_line_bytes = 64
+units = ["PIPE_S", "PIPE_V", "PIPE_M", "PIPE_MTE1", "PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"]
+thread_parallel_units = []
+async_dma_units = ["PIPE_MTE1", "PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"]
+reserved_crosscore_flags = [11, 12, 13]
+max_crosscore_flag_id = 10
+max_repeat_times = 255
+max_cluster_ctas = 1
+
+[sram.ub]
+physical_bytes = 196608
+user_allocatable_bytes = 196608
+alignment_bytes = 32
+dynamic_lifecycle = false
+
+[sram.l1]
+physical_bytes = 524288
+user_allocatable_bytes = 524288
+alignment_bytes = 32
+dynamic_lifecycle = false
+
+[sram.l0a]
+physical_bytes = 65536
+user_allocatable_bytes = 65536
+alignment_bytes = 512
+dynamic_lifecycle = false
+
+[sram.l0b]
+physical_bytes = 65536
+user_allocatable_bytes = 65536
+alignment_bytes = 512
+dynamic_lifecycle = false
+
+[sram.l0c]
+physical_bytes = 131072
+user_allocatable_bytes = 131072
+alignment_bytes = 512
+dynamic_lifecycle = false
+
+[semaphores.hard_event]
+max_capacity = 1
+max_id = 7
+
+[semaphores.crosscore_flag]
+max_capacity = 15
+max_id = 10
+
+[[coherence_rules]]
+space = "gm"
+unit_a = "PIPE_S"
+unit_b = "PIPE_MTE2"
+required_primitive = "dcci"
+
+[[coherence_rules]]
+space = "gm"
+unit_a = "PIPE_S"
+unit_b = "PIPE_MTE3"
+required_primitive = "dcci"
+
+[[coherence_rules]]
+space = "gm"
+unit_a = "PIPE_S"
+unit_b = "PIPE_FIX"
+required_primitive = "dcci"
