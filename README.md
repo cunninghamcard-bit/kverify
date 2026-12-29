@@ -43,8 +43,8 @@ All silicon parameters reside exclusively in declarative architecture specificat
 Install the self-contained Python binary wheel into any virtualenv (`x86_64` Linux, Kunpeng/`aarch64` Linux, or Apple Silicon `arm64` macOS — no Rust toolchain or system `libz3` required):
 
 ```bash
-# Install from PyPI (or pass -f https://github.com/cunninghamcard-bit/kverify/releases/expanded_assets/v0.1.0)
 pip install kverify
+# Or run directly without installing: uvx kverify --version
 
 kverify check kernel.mlir --contract kernel.contract.json --arch ascend_dav_c220_hivm
 ```
