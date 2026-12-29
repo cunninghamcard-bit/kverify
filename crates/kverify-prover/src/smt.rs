@@ -1924,7 +1924,9 @@ impl<'a> SmtContext<'a> {
                 let rest = if allow_split { chunk } else { Vec::new() };
                 ChunkResult::NeedSplit(rest, lia_reason)
             } else {
-                let (res, solver, mut comp, indicators) = try_batch_nia(&chunk, &[], 450)?;
+                let nia_timeout_ms = if allow_split { 450 } else { 2500 };
+                let (res, solver, mut comp, indicators) =
+                    try_batch_nia(&chunk, &[], nia_timeout_ms)?;
                 match res {
                     SatResult::Unsat => {
                         if record_tr {
@@ -2590,6 +2592,24 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         false
     }
 
+    fn unwrap_scalar_expr<'b>(&'b self, mut expr: &'b SymExpr) -> &'b SymExpr {
+        let mut depth = 0usize;
+        while depth < 16 {
+            expr = expr.strip_narrow();
+            if let SymExpr::Var(vn) = expr {
+                if !vn.starts_with("__f2i_") {
+                    if let Some(se) = self.env.scalar_exprs.get(vn) {
+                        expr = se;
+                        depth += 1;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        expr
+    }
+
     fn decompose_euclid_const(
         &mut self,
         num_e: &SymExpr,
@@ -2598,7 +2618,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         if divisor <= 0 {
             return Err(format!("Non-positive Euclidean divisor {}", divisor));
         }
-        let canon = num_e.strip_narrow().clone();
+        let canon = self.unwrap_scalar_expr(num_e).clone();
         if divisor == 1 {
             let na = self.compile_sym(&canon)?;
             return Ok((na, Int::from_i64(self.ctx, 0)));
@@ -2638,6 +2658,42 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         let key = (canon.clone(), divisor);
         if let Some(pair) = self.euclid_memo.get(&key) {
             return Ok(pair.clone());
+        }
+        if let SymExpr::Add(ref l, ref r) = canon {
+            if self.has_known_zero_rem(l, divisor) {
+                let (ql, _) = self.decompose_euclid_const(l, divisor)?;
+                let (qr, rr) = self.decompose_euclid_const(r, divisor)?;
+                let q = Int::add(self.ctx, &[&ql, &qr]);
+                self.euclid_memo.insert(key, (q.clone(), rr.clone()));
+                return Ok((q, rr));
+            }
+            if self.has_known_zero_rem(r, divisor) {
+                let (ql, rl) = self.decompose_euclid_const(l, divisor)?;
+                let (qr, _) = self.decompose_euclid_const(r, divisor)?;
+                let q = Int::add(self.ctx, &[&ql, &qr]);
+                self.euclid_memo.insert(key, (q.clone(), rl.clone()));
+                return Ok((q, rl));
+            }
+        }
+        if let SymExpr::Sub(ref l, ref r) = canon {
+            if self.has_known_zero_rem(r, divisor) {
+                let (ql, rl) = self.decompose_euclid_const(l, divisor)?;
+                let (qr, _) = self.decompose_euclid_const(r, divisor)?;
+                let q = Int::sub(self.ctx, &[&ql, &qr]);
+                self.euclid_memo.insert(key, (q.clone(), rl.clone()));
+                return Ok((q, rl));
+            }
+            if self.has_known_zero_rem(l, divisor) {
+                if let SymExpr::Const(c) = *self.unwrap_scalar_expr(r) {
+                    let neg_c = -i128::from(c);
+                    let (ql, _) = self.decompose_euclid_const(l, divisor)?;
+                    let qc = int_from_i128(self.ctx, neg_c.div_euclid(i128::from(divisor)))?;
+                    let rc = int_from_i128(self.ctx, neg_c.rem_euclid(i128::from(divisor)))?;
+                    let q = Int::add(self.ctx, &[&ql, &qc]);
+                    self.euclid_memo.insert(key, (q.clone(), rc.clone()));
+                    return Ok((q, rc));
+                }
+            }
         }
         let na = self.compile_sym(&canon)?;
         if self.has_known_zero_rem(&canon, divisor) {
