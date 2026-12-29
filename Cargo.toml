@@ -10,10 +10,11 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Chen Haonan <cclovedoudou@gmail.com>"]
+repository = "https://github.com/cunninghamcard-bit/kverify"
 description = "Zero-annotation symbolic silicon safety prover and critical-shape synthesizer for heterogeneous GPU and NPU kernels"
 
 [workspace.dependencies]

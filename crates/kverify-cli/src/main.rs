@@ -10,7 +10,7 @@ use kverify_core::report::format_critical_shapes_json;
 use kverify_prover::engine::{synthesize_only_file, verify_equivalence_files, verify_ir_file};
 
 #[derive(Debug, Parser)]
-#[command(name = "kverify", disable_help_subcommand = true)]
+#[command(name = "kverify", version, disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -61,7 +61,16 @@ enum Commands {
 }
 
 fn run_cli() -> Result<i32, String> {
-    let cli = Cli::try_parse().map_err(|e| e.to_string())?;
+    let cli = match Cli::try_parse() {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            if !e.use_stderr() {
+                print!("{}", e);
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
+    };
     match cli.command {
         Commands::Check {
             ir_path,

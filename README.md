@@ -34,11 +34,25 @@ All silicon parameters reside exclusively in declarative architecture specificat
 ## Production Benchmark Results
 
 - **Cross-Architecture Ground-Truth Suite (`73` kernels across CUDA PTX, Ascend HIVM MLIR, and BiSheng CCE LLVM 15)**: **`73 / 73` (`100.0%` exact match)**, **`0` false positives**, **`0` false alarms**, **`233.2 ms` median latency**.
-- **Large-Scale Production Ascend 910B3 Audit (`463` compiled HIVM MLIR kernels / `926` symbolic interval tasks across `Liger-Kernel`, `vllm-ascend`, and `sgl-kernel-npu`)**: Completed all **926 verification tasks in `42.87 s`** on a 6-worker CPU laptop (**`920 / 926 = 99.35%` deterministically decided**), uncovering previously unknown recurrence/varlen cross-slot corruption bugs, unmasked speculative-decoding OOB reads, handwritten Ascend C `SetValue` missing-`dcci` cache-coherence defects, `>4 GiB` paged-attention `int32` overflows, and backend compiler bugs (`SyncAll` reserved-flag collisions, missing backend `dcci`, and top-of-UB stack intrusions).
+- **Large-Scale Production Ascend 910B3 Audit (`463` compiled HIVM MLIR kernels / `926` symbolic interval tasks across `Liger-Kernel`, `vllm-ascend`, and `sgl-kernel-npu`)**: Completed all **926 verification tasks in `42.87 s`** on a 6-worker CPU laptop (**`920 / 926 = 99.35%` deterministically decided**), uncovering previously unknown recurrence/varlen cross-slot corruption bugs, unmasked speculative-decoding OOB reads, handwritten Ascend C `SetValue` missing-`dcci` cache-coherence defects, `>4 GiB` paged-attention `int32` overflows, and backend compiler codegen defects (`SyncAll`/SuperKernel reserved-flag collisions and missing `PIPE_S` $\leftrightarrow$ `PIPE_MTE3` `dcci` flushes).
 
 ## Quickstart
 
-### Prerequisites
+### Option A: Prebuilt Binaries (Zero Dependencies, Bundled Z3)
+
+Download the standalone archive for Linux `x86_64` (`glibc >= 2.35`, Ubuntu 22.04+ / Debian 12+ / openEuler 24.03+) or macOS `arm64` from [GitHub Releases](https://github.com/cunninghamcard-bit/kverify/releases/latest):
+
+```bash
+# Linux x86_64 (replace with aarch64-apple-darwin on Apple Silicon macOS)
+curl -fsSL https://github.com/cunninghamcard-bit/kverify/releases/download/v0.1.0/kverify-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+cd kverify-v0.1.0-x86_64-unknown-linux-gnu
+
+./kverify check corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.mlir \
+  --contract corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.contract.json \
+  --arch ascend_dav_c220_hivm
+```
+
+### Option B: Build from Source
 
 - Rust `1.80+` (2021 edition)
 - Z3 theorem prover development headers and binary:
