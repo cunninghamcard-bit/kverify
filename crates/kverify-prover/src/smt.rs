@@ -2605,6 +2605,17 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     }
                 }
             }
+            if let SymExpr::Mod(inner, m) = expr {
+                if *m > 0 {
+                    if let Some((lo, hi)) = self.env.infer_bounds(inner) {
+                        if lo >= 0 && hi < i128::from(*m) {
+                            expr = inner;
+                            depth += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
             break;
         }
         expr
@@ -2782,6 +2793,48 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         }
         let (x_lo, x_hi) = x_bounds;
         let (y_lo, y_hi) = y_bounds;
+        let x_span = if x_hi >= x_lo {
+            x_hi.checked_sub(x_lo)
+        } else {
+            None
+        };
+        let y_span = if y_hi >= y_lo {
+            y_hi.checked_sub(y_lo)
+        } else {
+            None
+        };
+        let small_side = match (x_span, y_span) {
+            (Some(xs), Some(ys)) if xs <= 16 && xs <= ys => Some((x_ast, y_ast, x_lo, x_hi)),
+            (_, Some(ys)) if ys <= 16 => Some((y_ast, x_ast, y_lo, y_hi)),
+            (Some(xs), _) if xs <= 16 => Some((x_ast, y_ast, x_lo, x_hi)),
+            _ => None,
+        };
+        if let Some((disc_ast, other_ast, lo, hi)) = small_side {
+            let hi_c = int_from_i128(self.ctx, hi)?;
+            let mut acc = if hi == 0 {
+                Int::from_i64(self.ctx, 0)
+            } else if hi == 1 {
+                other_ast.clone()
+            } else {
+                Int::mul(self.ctx, &[&hi_c, other_ast])
+            };
+            let mut k = hi;
+            while k > lo {
+                k -= 1;
+                let kc = int_from_i128(self.ctx, k)?;
+                let term = if k == 0 {
+                    Int::from_i64(self.ctx, 0)
+                } else if k == 1 {
+                    other_ast.clone()
+                } else {
+                    Int::mul(self.ctx, &[&kc, other_ast])
+                };
+                acc = disc_ast._eq(&kc).ite(&term, &acc);
+            }
+            let p = self.fresh_int("lin_prod");
+            self.aux_assertions.push(p._eq(&acc));
+            return Ok(p);
+        }
         let p = self.fresh_int("mccormick_prod");
 
         let p00 = x_lo.checked_mul(y_lo).ok_or_else(|| {
