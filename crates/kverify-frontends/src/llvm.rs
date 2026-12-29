@@ -377,9 +377,7 @@ pub fn parse_llvm_to_cfg(
                             .scalar_order
                             .iter()
                             .filter(|s| {
-                                !used_scalars.contains(*s)
-                                    && !s.contains('.')
-                                    && !s.contains('+')
+                                !used_scalars.contains(*s) && !s.contains('.') && !s.contains('+')
                             })
                             .cloned()
                             .collect();
@@ -459,7 +457,8 @@ pub fn parse_llvm_to_cfg(
                                     uses: Vec::new(),
                                 });
                             } else if let Some(sb) = contract.scalar_bindings.get(clean) {
-                                let bound_e = match kverify_ir::expr::parse_contract_expr(&sb.expr) {
+                                let bound_e = match kverify_ir::expr::parse_contract_expr(&sb.expr)
+                                {
                                     Ok(SymExpr::Const(c)) => SymExpr::Const(c),
                                     _ => SymExpr::Var(clean.to_string()),
                                 };
@@ -480,14 +479,13 @@ pub fn parse_llvm_to_cfg(
                             } else if s_idx < rem_scalars.len() {
                                 let sc = rem_scalars[s_idx].clone();
                                 s_idx += 1;
-                                let bound_e = match contract
-                                    .scalar_bindings
-                                    .get(&sc)
-                                    .and_then(|sb| kverify_ir::expr::parse_contract_expr(&sb.expr).ok())
-                                {
-                                    Some(SymExpr::Const(c)) => SymExpr::Const(c),
-                                    _ => SymExpr::Var(sc),
-                                };
+                                let bound_e =
+                                    match contract.scalar_bindings.get(&sc).and_then(|sb| {
+                                        kverify_ir::expr::parse_contract_expr(&sb.expr).ok()
+                                    }) {
+                                        Some(SymExpr::Const(c)) => SymExpr::Const(c),
+                                        _ => SymExpr::Var(sc),
+                                    };
                                 entry_inits.push(CfgInst::AssignSym {
                                     dst: val_s.clone(),
                                     expr: bound_e,
@@ -783,7 +781,8 @@ pub fn parse_llvm_to_cfg(
                         continue;
                     } else if mnem_l == "sitofp" || mnem_l == "uitofp" {
                         if let Some(to_pos) = rhs.find(" to ") {
-                            let src_tok = rhs[..to_pos].split_whitespace().last().map_or("0", |v| v);
+                            let src_tok =
+                                rhs[..to_pos].split_whitespace().last().map_or("0", |v| v);
                             let se = if let Ok(iv) = src_tok.parse::<i64>() {
                                 SymExpr::Const(iv)
                             } else {
@@ -868,11 +867,13 @@ pub fn parse_llvm_to_cfg(
                             .last()
                             .map_or("", |v| v)
                             .trim();
-                        if struct_ptr_bases.contains_key(base_tok) || first_seg.starts_with("%struct.") {
-                            let base_name = struct_ptr_bases
-                                .get(base_tok)
-                                .cloned()
-                                .map_or_else(|| base_tok.trim_start_matches('%').to_string(), |v| v);
+                        if struct_ptr_bases.contains_key(base_tok)
+                            || first_seg.starts_with("%struct.")
+                        {
+                            let base_name = struct_ptr_bases.get(base_tok).cloned().map_or_else(
+                                || base_tok.trim_start_matches('%').to_string(),
+                                |v| v,
+                            );
                             let last_idx_tok = g_parts[g_parts.len() - 1]
                                 .split_whitespace()
                                 .last()
@@ -887,10 +888,7 @@ pub fn parse_llvm_to_cfg(
                             continue;
                         }
                         let eb = llvm_elem_bytes(first_seg);
-                        let idx_tok = g_parts[2]
-                            .split_whitespace()
-                            .last()
-                            .map_or("0", |v| v);
+                        let idx_tok = g_parts[2].split_whitespace().last().map_or("0", |v| v);
                         let mut uses = Vec::new();
                         if base_tok.starts_with('%') {
                             uses.push(base_tok.to_string());
@@ -1057,7 +1055,9 @@ pub fn parse_llvm_to_cfg(
                                     _ => SymExpr::UnknownVal(ln.clone()),
                                 },
                                 "sdiv" | "udiv" => match eb {
-                                    SymExpr::Const(d) if d > 0 => SymExpr::FloorDiv(Box::new(ea), d),
+                                    SymExpr::Const(d) if d > 0 => {
+                                        SymExpr::FloorDiv(Box::new(ea), d)
+                                    }
                                     _ => SymExpr::UnknownVal(ln.clone()),
                                 },
                                 "srem" | "urem" => match eb {
@@ -1133,8 +1133,9 @@ pub fn parse_llvm_to_cfg(
                             }
                             cands.push(clean_lhs.to_string());
 
-                            let expr = if let Some(skey) =
-                                cands.iter().find(|k| contract.scalar_bindings.contains_key(*k))
+                            let expr = if let Some(skey) = cands
+                                .iter()
+                                .find(|k| contract.scalar_bindings.contains_key(*k))
                             {
                                 match kverify_ir::expr::parse_contract_expr(
                                     &contract.scalar_bindings[skey].expr,
@@ -1170,8 +1171,9 @@ pub fn parse_llvm_to_cfg(
                                 "tiling.0".to_string(),
                                 clean_lhs.to_string(),
                             ];
-                            let expr = if let Some(skey) =
-                                cands.iter().find(|k| contract.scalar_bindings.contains_key(*k))
+                            let expr = if let Some(skey) = cands
+                                .iter()
+                                .find(|k| contract.scalar_bindings.contains_key(*k))
                             {
                                 match kverify_ir::expr::parse_contract_expr(
                                     &contract.scalar_bindings[skey].expr,
@@ -1305,7 +1307,8 @@ pub fn parse_llvm_to_cfg(
                                     ValueExpr::Const(s.to_string())
                                 }
                             };
-                            if (fn_name.starts_with("llvm.fmuladd.") || fn_name.starts_with("llvm.fma."))
+                            if (fn_name.starts_with("llvm.fmuladd.")
+                                || fn_name.starts_with("llvm.fma."))
                                 && vals.len() >= 3
                             {
                                 bb_insts.push(CfgInst::AssignVal {
@@ -1323,10 +1326,15 @@ pub fn parse_llvm_to_cfg(
                                     },
                                     uses,
                                 });
-                            } else if (fn_name.starts_with("llvm.maxnum.") || fn_name.starts_with("llvm.minnum."))
+                            } else if (fn_name.starts_with("llvm.maxnum.")
+                                || fn_name.starts_with("llvm.minnum."))
                                 && vals.len() >= 2
                             {
-                                let tag = if fn_name.starts_with("llvm.maxnum.") { "max" } else { "min" };
+                                let tag = if fn_name.starts_with("llvm.maxnum.") {
+                                    "max"
+                                } else {
+                                    "min"
+                                };
                                 bb_insts.push(CfgInst::AssignVal {
                                     dst: lhs,
                                     val: ValueExpr::Binary {
@@ -1674,8 +1682,7 @@ pub fn parse_llvm_to_cfg(
                     continue;
                 }
 
-                if (fn_name == "llvm.cce.mmad" || fn_name == "llvm.cce.fixpipe")
-                    && args.len() >= 3
+                if (fn_name == "llvm.cce.mmad" || fn_name == "llvm.cce.fixpipe") && args.len() >= 3
                 {
                     let unit = if fn_name == "llvm.cce.mmad" {
                         "PIPE_M".to_string()
@@ -1696,8 +1703,7 @@ pub fn parse_llvm_to_cfg(
                         Some(p) => p,
                         None => continue,
                     };
-                    let byte_len =
-                        parse_llvm_sym_tok(&args[args.len() - 1].1, contract, &mut uses);
+                    let byte_len = parse_llvm_sym_tok(&args[args.len() - 1].1, contract, &mut uses);
                     let src_align = match arch.sram_pools.get(&src_p.space) {
                         Some(pool) => pool.alignment_bytes,
                         None => 32,

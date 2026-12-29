@@ -250,7 +250,11 @@ fn fp_neg(a: &FpVal, src_var: Option<String>) -> FpVal {
     }
 }
 
-fn inherit_or_new(a: &FpVal, b: Option<&FpVal>, new_hz: Option<HazardCause>) -> Option<HazardCause> {
+fn inherit_or_new(
+    a: &FpVal,
+    b: Option<&FpVal>,
+    new_hz: Option<HazardCause>,
+) -> Option<HazardCause> {
     if let Some(h) = &a.hazard {
         return Some(h.clone());
     }
@@ -322,10 +326,7 @@ fn fp_add(a: &FpVal, b: &FpVal, site: &str) -> FpVal {
             || (b.pad_neginf_only && (a.bits & (INF_MASK | NAN_BIT)) == 0));
     let nonneg_only = (a.bits & (NEG_INF | NEG_FIN | NAN_BIT)) == 0
         && (b.bits & (NEG_INF | NEG_FIN | NAN_BIT)) == 0;
-    let pad_z_only = nonneg_only
-        && (r & ZERO_MASK) != 0
-        && a.pad_zero_only
-        && b.pad_zero_only;
+    let pad_z_only = nonneg_only && (r & ZERO_MASK) != 0 && a.pad_zero_only && b.pad_zero_only;
     FpVal {
         bits: r,
         pad_neginf_only: pad_n_only,
@@ -340,13 +341,7 @@ fn fp_sub(a: &FpVal, b: &FpVal, site: &str) -> FpVal {
     fp_add(a, &nb, site)
 }
 
-fn fp_mul(
-    a: &FpVal,
-    b: &FpVal,
-    same_operand: bool,
-    neg_pair: bool,
-    site: &str,
-) -> FpVal {
+fn fp_mul(a: &FpVal, b: &FpVal, same_operand: bool, neg_pair: bool, site: &str) -> FpVal {
     if same_operand {
         let mut r = a.bits & NAN_BIT;
         if (a.bits & INF_MASK) != 0 {
@@ -416,8 +411,7 @@ fn fp_mul(
     }
 
     let pad_n_only = (r & NEG_INF) != 0
-        && ((a.pad_neginf_only && b.bits == POS_FIN)
-            || (b.pad_neginf_only && a.bits == POS_FIN));
+        && ((a.pad_neginf_only && b.bits == POS_FIN) || (b.pad_neginf_only && a.bits == POS_FIN));
     FpVal {
         bits: r,
         pad_neginf_only: pad_n_only,
@@ -536,12 +530,20 @@ fn fp_ln(a: &FpVal, site: &str) -> FpVal {
     let new_hz = if has_neg {
         Some(HazardCause {
             rule_id: "DOMAIN_VIOLATION_NAN",
-            detail: format!("Logarithm applied to negative domain {} at {}", format_bits(a.bits), site),
+            detail: format!(
+                "Logarithm applied to negative domain {} at {}",
+                format_bits(a.bits),
+                site
+            ),
         })
     } else if has_zero {
         Some(HazardCause {
             rule_id: "FLOAT_DIVIDE_BY_ZERO",
-            detail: format!("Logarithm applied to zero pole {} at {}", format_bits(a.bits), site),
+            detail: format!(
+                "Logarithm applied to zero pole {} at {}",
+                format_bits(a.bits),
+                site
+            ),
         })
     } else {
         None
@@ -649,15 +651,18 @@ impl<'a> EvalState<'a> {
                 Some(inner) if inner != expr => self.resolve_sym(inner, depth + 1),
                 _ => expr.clone(),
             },
-            SymExpr::Add(l, r) => {
-                SymExpr::add(self.resolve_sym(l, depth + 1), self.resolve_sym(r, depth + 1))
-            }
-            SymExpr::Sub(l, r) => {
-                SymExpr::sub(self.resolve_sym(l, depth + 1), self.resolve_sym(r, depth + 1))
-            }
-            SymExpr::Mul(l, r) => {
-                SymExpr::mul(self.resolve_sym(l, depth + 1), self.resolve_sym(r, depth + 1))
-            }
+            SymExpr::Add(l, r) => SymExpr::add(
+                self.resolve_sym(l, depth + 1),
+                self.resolve_sym(r, depth + 1),
+            ),
+            SymExpr::Sub(l, r) => SymExpr::sub(
+                self.resolve_sym(l, depth + 1),
+                self.resolve_sym(r, depth + 1),
+            ),
+            SymExpr::Mul(l, r) => SymExpr::mul(
+                self.resolve_sym(l, depth + 1),
+                self.resolve_sym(r, depth + 1),
+            ),
             SymExpr::NarrowCast { expr: inner, .. } => self.resolve_sym(inner, depth + 1),
             SymExpr::Ite {
                 cond,
@@ -904,7 +909,10 @@ impl<'a> EvalState<'a> {
                 match op.as_str() {
                     "pad_merge" => {
                         let mut joined = lv.join(&rv);
-                        if (lv.bits & NEG_INF) == 0 && (rv.bits & NEG_INF) != 0 && (lv.bits & FINITE_MASK) != 0 {
+                        if (lv.bits & NEG_INF) == 0
+                            && (rv.bits & NEG_INF) != 0
+                            && (lv.bits & FINITE_MASK) != 0
+                        {
                             joined.pad_neginf_only = true;
                         }
                         joined
@@ -934,13 +942,27 @@ impl<'a> EvalState<'a> {
                 then_val,
                 else_val,
             } => {
-                if let Some( b_key ) = cond.strip_prefix("sram_bool:") {
+                if let Some(b_key) = cond.strip_prefix("sram_bool:") {
                     match self.sram_bool.get(b_key).copied() {
                         Some(SramBoolState::ConstTrue) => {
-                            return self.eval_val(then_val, epoch, overrides, memo, site, depth + 1);
+                            return self.eval_val(
+                                then_val,
+                                epoch,
+                                overrides,
+                                memo,
+                                site,
+                                depth + 1,
+                            );
                         }
                         Some(SramBoolState::ConstFalse) => {
-                            return self.eval_val(else_val, epoch, overrides, memo, site, depth + 1);
+                            return self.eval_val(
+                                else_val,
+                                epoch,
+                                overrides,
+                                memo,
+                                site,
+                                depth + 1,
+                            );
                         }
                         _ => {}
                     }
@@ -1196,8 +1218,7 @@ pub fn verify_numerical_domain(
                         value_expr,
                         ..
                     } => {
-                        if (*kind == MemKind::Write || *kind == MemKind::AtomicRmw)
-                            && space != "gm"
+                        if (*kind == MemKind::Write || *kind == MemKind::AtomicRmw) && space != "gm"
                         {
                             if saw_barrier_since_write && !matches!(logical_lo, SymExpr::Const(_)) {
                                 cur_epoch += 1;
@@ -1231,16 +1252,16 @@ pub fn verify_numerical_domain(
                                         } = arg.as_ref()
                                         {
                                             let in_slot = format!("{}@{:?}", tensor, byte_offset);
-                                            let flipped = match state.sram_bool.get(&in_slot).copied()
-                                            {
-                                                Some(SramBoolState::ConstTrue) => {
-                                                    SramBoolState::ConstFalse
-                                                }
-                                                Some(SramBoolState::ConstFalse) => {
-                                                    SramBoolState::ConstTrue
-                                                }
-                                                _ => SramBoolState::Unknown,
-                                            };
+                                            let flipped =
+                                                match state.sram_bool.get(&in_slot).copied() {
+                                                    Some(SramBoolState::ConstTrue) => {
+                                                        SramBoolState::ConstFalse
+                                                    }
+                                                    Some(SramBoolState::ConstFalse) => {
+                                                        SramBoolState::ConstTrue
+                                                    }
+                                                    _ => SramBoolState::Unknown,
+                                                };
                                             state.sram_bool.insert(b_slot, flipped);
                                         }
                                     }
@@ -1367,7 +1388,8 @@ pub fn verify_numerical_domain(
                                     buffer, r
                                 )),
                             }
-                        })();
+                        })(
+                        );
 
                         match sat_res {
                             Ok(Some(witness)) => {

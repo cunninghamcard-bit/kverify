@@ -703,17 +703,17 @@ impl<'a> SmtContext<'a> {
             }
             BoolExpr::Cmp { op, lhs, rhs } => {
                 if let (SymExpr::Mod(inner, d), SymExpr::Const(0))
-                | (SymExpr::Const(0), SymExpr::Mod(inner, d)) = (lhs.strip_narrow(), rhs.strip_narrow())
+                | (SymExpr::Const(0), SymExpr::Mod(inner, d)) =
+                    (lhs.strip_narrow(), rhs.strip_narrow())
                 {
                     if *d > 0 {
-                        let divisible_by_dim = match inner.strip_narrow() {
-                            SymExpr::Var(vn) => self
-                                .contract
-                                .dims
-                                .get(vn)
-                                .is_some_and(|db| db.divisible_by > 1 && db.divisible_by % *d == 0),
-                            _ => false,
-                        };
+                        let divisible_by_dim =
+                            match inner.strip_narrow() {
+                                SymExpr::Var(vn) => self.contract.dims.get(vn).is_some_and(|db| {
+                                    db.divisible_by > 1 && db.divisible_by % *d == 0
+                                }),
+                                _ => false,
+                            };
                         let pow2_aligned =
                             (*d as u64).is_power_of_two() && self.known_pow2_align(inner) >= *d;
                         if divisible_by_dim || pow2_aligned {
@@ -970,7 +970,10 @@ impl<'a> SmtContext<'a> {
                 if let Some(se) = self.scalar_exprs.get(n) {
                     self.sym_bv64_profile(se)
                 } else {
-                    (false, self.allowed_symbols.contains(n) || n.starts_with("__f2i_"))
+                    (
+                        false,
+                        self.allowed_symbols.contains(n) || n.starts_with("__f2i_"),
+                    )
                 }
             }
             SymExpr::NarrowCast { expr: inner, .. } => self.sym_bv64_profile(inner),
@@ -1243,7 +1246,9 @@ impl<'a> SmtContext<'a> {
 
         let record_tr = z3.record_transcript;
         let z3_ctx = &z3.ctx;
-        let run_wide = |exact_products: bool, timeout_ms: u32| -> Result<(Solver<'_>, IntCompiler<'_, '_>), String> {
+        let run_wide = |exact_products: bool,
+                        timeout_ms: u32|
+         -> Result<(Solver<'_>, IntCompiler<'_, '_>), String> {
             let mut comp = IntCompiler::new(z3_ctx, self, exact_products);
             for bc in &base {
                 let ba = comp.compile_bool(bc)?;
@@ -1752,7 +1757,10 @@ impl<'a> SmtContext<'a> {
                         Some(r) => r,
                         None => "unknown".to_string(),
                     };
-                    fallback_nia = Some((Vec::new(), Some(format!("Z3 returned unknown ({})", reason))));
+                    fallback_nia = Some((
+                        Vec::new(),
+                        Some(format!("Z3 returned unknown ({})", reason)),
+                    ));
                     None
                 }
                 SatResult::Sat => {
@@ -1826,12 +1834,7 @@ impl<'a> SmtContext<'a> {
                                  pins: &[(String, i64)],
                                  t_ms: u32|
              -> Result<
-                (
-                    SatResult,
-                    Solver<'_>,
-                    IntCompiler<'_, '_>,
-                    Vec<Bool<'_>>,
-                ),
+                (SatResult, Solver<'_>, IntCompiler<'_, '_>, Vec<Bool<'_>>),
                 String,
             > {
                 let mut comp = IntCompiler::new(z3_ctx, self, true);
@@ -1899,8 +1902,11 @@ impl<'a> SmtContext<'a> {
                             probes.insert(pname.clone(), pv);
                         }
                     }
-                    let witness_refs: Vec<&str> =
-                        chunk[hit_idx].witness_vars.iter().map(|s| s.as_str()).collect();
+                    let witness_refs: Vec<&str> = chunk[hit_idx]
+                        .witness_vars
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect();
                     let witness = self.extract_int_witness(&model, &comp, &witness_refs);
                     pin_hit = Some((hit_idx, witness, probes));
                     break;
@@ -2195,7 +2201,11 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
         ast
     }
 
-    fn compile_euclid_const(&mut self, n: &SymExpr, d: i64) -> Result<(BV<'ctx>, BV<'ctx>), String> {
+    fn compile_euclid_const(
+        &mut self,
+        n: &SymExpr,
+        d: i64,
+    ) -> Result<(BV<'ctx>, BV<'ctx>), String> {
         if d <= 0 {
             return Err(format!("Non-positive Euclidean divisor {}", d));
         }
@@ -2208,10 +2218,7 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
             if lo == hi {
                 let q = lo.div_euclid(i128::from(d)) as i64;
                 let r = lo.rem_euclid(i128::from(d)) as i64;
-                return Ok((
-                    BV::from_i64(self.ctx, q, 64),
-                    BV::from_i64(self.ctx, r, 64),
-                ));
+                return Ok((BV::from_i64(self.ctx, q, 64), BV::from_i64(self.ctx, r, 64)));
             }
         }
         if (d as u64).is_power_of_two() {
@@ -2396,10 +2403,16 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                     self.aux_assertions.push(sym.bvsge(&min_bv));
                     self.aux_assertions.push(sym.bvslt(&max_bv));
                 } else {
-                    self.aux_assertions
-                        .push(sym.bvsge(&BV::from_i64(self.ctx, i64::from(i32::MIN), 64)));
-                    self.aux_assertions
-                        .push(sym.bvsle(&BV::from_i64(self.ctx, i64::from(i32::MAX), 64)));
+                    self.aux_assertions.push(sym.bvsge(&BV::from_i64(
+                        self.ctx,
+                        i64::from(i32::MIN),
+                        64,
+                    )));
+                    self.aux_assertions.push(sym.bvsle(&BV::from_i64(
+                        self.ctx,
+                        i64::from(i32::MAX),
+                        64,
+                    )));
                 }
                 self.uninterp_map.insert(key, sym.clone());
                 sym
@@ -2415,7 +2428,10 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                 cb.ite(&tv, &ev)
             }
             SymExpr::UnknownVal(_) => {
-                return Err(format!("Non-lowerable expression in SMT context: {:?}", expr));
+                return Err(format!(
+                    "Non-lowerable expression in SMT context: {:?}",
+                    expr
+                ));
             }
         };
         self.sym_memo.insert(expr.clone(), built.clone());
@@ -2616,10 +2632,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
             if bounds.0 == bounds.1 {
                 let qv = bounds.0.div_euclid(i128::from(divisor));
                 let rv = bounds.0.rem_euclid(i128::from(divisor));
-                return Ok((
-                    int_from_i128(self.ctx, qv)?,
-                    int_from_i128(self.ctx, rv)?,
-                ));
+                return Ok((int_from_i128(self.ctx, qv)?, int_from_i128(self.ctx, rv)?));
             }
         }
         let key = (canon.clone(), divisor);
@@ -2642,8 +2655,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         let dq = Int::mul(self.ctx, &[&d_ast, &q]);
         let rhs = Int::add(self.ctx, &[&dq, &r]);
         self.aux_assertions.push(na._eq(&rhs));
-        self.aux_assertions
-            .push(r.ge(&Int::from_i64(self.ctx, 0)));
+        self.aux_assertions.push(r.ge(&Int::from_i64(self.ctx, 0)));
         self.aux_assertions.push(r.lt(&d_ast));
         self.euclid_memo.insert(key, (q.clone(), r.clone()));
         Ok((q, r))
@@ -2663,19 +2675,22 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         }
         let num_a = self.compile_sym(num_e)?;
         let den_a = self.compile_sym(den_e)?;
-        let (n_lo, n_hi) = self.env.infer_bounds(num_e).ok_or_else(|| {
-            format!("Unbounded numerator in symbolic division: {:?}", num_e)
-        })?;
-        let (d_lo, d_hi) = self.env.infer_bounds(den_e).ok_or_else(|| {
-            format!("Unbounded denominator in symbolic division: {:?}", den_e)
-        })?;
+        let (n_lo, n_hi) = self
+            .env
+            .infer_bounds(num_e)
+            .ok_or_else(|| format!("Unbounded numerator in symbolic division: {:?}", num_e))?;
+        let (d_lo, d_hi) = self
+            .env
+            .infer_bounds(den_e)
+            .ok_or_else(|| format!("Unbounded denominator in symbolic division: {:?}", den_e))?;
         let q = self.fresh_int("sym_q");
         let r = self.fresh_int("sym_r");
         let q_lo = if n_lo >= 0 { 0 } else { n_lo.min(-n_hi) };
         let q_hi = n_hi.abs().max(n_lo.abs());
         let q_lo_a = int_from_i128(self.ctx, q_lo)?;
         let q_hi_a = int_from_i128(self.ctx, q_hi)?;
-        self.aux_assertions.push(den_a.ge(&Int::from_i64(self.ctx, 1)));
+        self.aux_assertions
+            .push(den_a.ge(&Int::from_i64(self.ctx, 1)));
         self.aux_assertions.push(q.ge(&q_lo_a));
         self.aux_assertions.push(q.le(&q_hi_a));
         self.aux_assertions.push(r.ge(&Int::from_i64(self.ctx, 0)));
@@ -2714,16 +2729,28 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         let p = self.fresh_int("mccormick_prod");
 
         let p00 = x_lo.checked_mul(y_lo).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+            format!(
+                "128-bit McCormick envelope overflow: {:?} * {:?}",
+                lhs_e, rhs_e
+            )
         })?;
         let p11 = x_hi.checked_mul(y_hi).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+            format!(
+                "128-bit McCormick envelope overflow: {:?} * {:?}",
+                lhs_e, rhs_e
+            )
         })?;
         let p10 = x_hi.checked_mul(y_lo).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+            format!(
+                "128-bit McCormick envelope overflow: {:?} * {:?}",
+                lhs_e, rhs_e
+            )
         })?;
         let p01 = x_lo.checked_mul(y_hi).ok_or_else(|| {
-            format!("128-bit McCormick envelope overflow: {:?} * {:?}", lhs_e, rhs_e)
+            format!(
+                "128-bit McCormick envelope overflow: {:?} * {:?}",
+                lhs_e, rhs_e
+            )
         })?;
 
         let p_lo = p00.min(p11).min(p10).min(p01);
@@ -2787,13 +2814,37 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                 let (p1, x1a, y1a) = &self.bilinear_obligations[i];
                 let (p2, x2a, y2a) = &self.bilinear_obligations[j];
                 let shared = if y1a == y2a {
-                    Some((y1a.clone(), x1a.clone(), x2a.clone(), p1.clone(), p2.clone()))
+                    Some((
+                        y1a.clone(),
+                        x1a.clone(),
+                        x2a.clone(),
+                        p1.clone(),
+                        p2.clone(),
+                    ))
                 } else if x1a == x2a {
-                    Some((x1a.clone(), y1a.clone(), y2a.clone(), p1.clone(), p2.clone()))
+                    Some((
+                        x1a.clone(),
+                        y1a.clone(),
+                        y2a.clone(),
+                        p1.clone(),
+                        p2.clone(),
+                    ))
                 } else if x1a == y2a {
-                    Some((x1a.clone(), y1a.clone(), x2a.clone(), p1.clone(), p2.clone()))
+                    Some((
+                        x1a.clone(),
+                        y1a.clone(),
+                        x2a.clone(),
+                        p1.clone(),
+                        p2.clone(),
+                    ))
                 } else if y1a == x2a {
-                    Some((y1a.clone(), x1a.clone(), y2a.clone(), p1.clone(), p2.clone()))
+                    Some((
+                        y1a.clone(),
+                        x1a.clone(),
+                        y2a.clone(),
+                        p1.clone(),
+                        p2.clone(),
+                    ))
                 } else {
                     None
                 };
@@ -2963,8 +3014,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                 let mut scale: i128 = 1;
                 let mut factors: Vec<SymExpr> = Vec::new();
                 self.collect_mul_factors(expr, &mut scale, &mut factors);
-                let mut factor_asts: Vec<(SymExpr, Int<'ctx>)> =
-                    Vec::with_capacity(factors.len());
+                let mut factor_asts: Vec<(SymExpr, Int<'ctx>)> = Vec::with_capacity(factors.len());
                 factors.sort();
                 for f in factors {
                     let fa = self.compile_sym(&f)?;
@@ -3211,7 +3261,10 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                 v_ite
             }
             SymExpr::UnknownVal(_) => {
-                return Err(format!("Non-lowerable expression in SMT context: {:?}", expr));
+                return Err(format!(
+                    "Non-lowerable expression in SMT context: {:?}",
+                    expr
+                ));
             }
         };
         self.sym_memo.insert(expr.clone(), built.clone());

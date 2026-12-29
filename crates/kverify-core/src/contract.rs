@@ -68,7 +68,10 @@ impl AbiIntType {
         };
         let rest = chars.as_str();
         if rest.is_empty() || rest.starts_with('0') || !rest.chars().all(|c| c.is_ascii_digit()) {
-            return Err(format!("Invalid ABI integer bitwidth '{}' in {}", spec, ctx));
+            return Err(format!(
+                "Invalid ABI integer bitwidth '{}' in {}",
+                spec, ctx
+            ));
         }
         let bits = rest
             .parse::<u32>()
@@ -361,16 +364,18 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
     })?;
 
     if raw.block_dim_expr.trim().is_empty() {
-        return Err(
-            ContractError::Validation(format!("block_dim_expr must not be empty in {}", ctx))
-                .to_string(),
-        );
+        return Err(ContractError::Validation(format!(
+            "block_dim_expr must not be empty in {}",
+            ctx
+        ))
+        .to_string());
     }
     if raw.threads_per_block < 1 {
-        return Err(
-            ContractError::Validation(format!("threads_per_block must be >= 1 in {}", ctx))
-                .to_string(),
-        );
+        return Err(ContractError::Validation(format!(
+            "threads_per_block must be >= 1 in {}",
+            ctx
+        ))
+        .to_string());
     }
 
     let launch_grid = match raw.launch_grid {
@@ -529,7 +534,10 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
             .to_string()
         })?;
         if rt.access != "read_only" && rt.access != "write_only" && rt.access != "read_write" {
-            return Err(format!("Invalid tensor access '{}' in {}", rt.access, t_ctx));
+            return Err(format!(
+                "Invalid tensor access '{}' in {}",
+                rt.access, t_ctx
+            ));
         }
         if rt.elem_bytes < 1 {
             return Err(format!("Invalid elem_bytes in {}", t_ctx));

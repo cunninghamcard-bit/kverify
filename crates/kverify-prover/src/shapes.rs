@@ -51,8 +51,7 @@ pub fn synthesize_critical_shapes(
     }
     if arch.dma_min_granularity_bytes > 1 {
         for t in contract.tensors.values() {
-            let elems_per_dma =
-                (arch.dma_min_granularity_bytes / t.elem_bytes.max(1)).max(1);
+            let elems_per_dma = (arch.dma_min_granularity_bytes / t.elem_bytes.max(1)).max(1);
             if elems_per_dma > 1 {
                 divisors.insert(elems_per_dma);
             }

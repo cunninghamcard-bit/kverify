@@ -192,9 +192,10 @@ impl SymExpr {
             | SymExpr::BitXor(l, r)
             | SymExpr::BitShl(l, r)
             | SymExpr::BitShr(l, r) => l.first_unknown().or_else(|| r.first_unknown()),
-            SymExpr::FloorDiv(n, _) | SymExpr::CeilDiv(n, _) | SymExpr::Mod(n, _) | SymExpr::AlignUp(n, _) => {
-                n.first_unknown()
-            }
+            SymExpr::FloorDiv(n, _)
+            | SymExpr::CeilDiv(n, _)
+            | SymExpr::Mod(n, _)
+            | SymExpr::AlignUp(n, _) => n.first_unknown(),
             SymExpr::NarrowCast { expr, .. } => expr.first_unknown(),
             SymExpr::UninterpretedLoad { index, .. } => index.first_unknown(),
             SymExpr::Ite {
@@ -230,7 +231,12 @@ impl SymExpr {
     }
 }
 
-fn collect_affine_const_parts(expr: &SymExpr, sign: i64, terms: &mut Vec<SymExpr>, c_acc: &mut i64) {
+fn collect_affine_const_parts(
+    expr: &SymExpr,
+    sign: i64,
+    terms: &mut Vec<SymExpr>,
+    c_acc: &mut i64,
+) {
     match expr.strip_narrow() {
         SymExpr::Const(v) => {
             *c_acc = c_acc.saturating_add(sign.saturating_mul(*v));
@@ -519,9 +525,7 @@ pub fn subst_sym(expr: &SymExpr, target: &str, replacement: &SymExpr) -> SymExpr
         SymExpr::FloorDiv(n, d) => {
             SymExpr::FloorDiv(Box::new(subst_sym(n, target, replacement)), *d)
         }
-        SymExpr::CeilDiv(n, d) => {
-            SymExpr::CeilDiv(Box::new(subst_sym(n, target, replacement)), *d)
-        }
+        SymExpr::CeilDiv(n, d) => SymExpr::CeilDiv(Box::new(subst_sym(n, target, replacement)), *d),
         SymExpr::Mod(n, d) => SymExpr::Mod(Box::new(subst_sym(n, target, replacement)), *d),
         SymExpr::SymDiv(l, r) => SymExpr::SymDiv(
             Box::new(subst_sym(l, target, replacement)),
@@ -876,9 +880,7 @@ fn tokenize_contract_expr(input: &str) -> Result<Vec<ExprTok>, String> {
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
-            {
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
                 pos += 1;
             }
             let s = std::str::from_utf8(&bytes[start..pos]).map_err(|_| "Bad UTF-8".to_string())?;
@@ -981,7 +983,9 @@ impl ContractParser {
                             lhs = SymExpr::FloorDiv(Box::new(lhs), d);
                         }
                         _ => {
-                            return Err("Floor division requires positive constant divisor".to_string());
+                            return Err(
+                                "Floor division requires positive constant divisor".to_string()
+                            );
                         }
                     }
                 }
@@ -1091,7 +1095,10 @@ pub fn parse_contract_expr(input: &str) -> Result<SymExpr, String> {
     let mut parser = ContractParser { toks, pos: 0 };
     let expr = parser.parse_add_sub()?;
     if parser.pos != parser.toks.len() {
-        return Err(format!("Trailing tokens in contract expression '{}'", input));
+        return Err(format!(
+            "Trailing tokens in contract expression '{}'",
+            input
+        ));
     }
     Ok(expr)
 }

@@ -235,16 +235,8 @@ pub fn verify_schedule_isomorphism(
             let diff = BoolExpr::or(
                 BoolExpr::cmp(CmpOp::Ne, trip_b_e, trip_c_e),
                 BoolExpr::or(
-                    BoolExpr::cmp(
-                        CmpOp::Ne,
-                        b_op.logical_lo.clone(),
-                        c_op.logical_lo.clone(),
-                    ),
-                    BoolExpr::cmp(
-                        CmpOp::Ne,
-                        b_op.logical_hi.clone(),
-                        c_op.logical_hi.clone(),
-                    ),
+                    BoolExpr::cmp(CmpOp::Ne, b_op.logical_lo.clone(), c_op.logical_lo.clone()),
+                    BoolExpr::cmp(CmpOp::Ne, b_op.logical_hi.clone(), c_op.logical_hi.clone()),
                 ),
             );
             match ctx.check_single(z3, &BoolExpr::Lit(true), &diff, &["block_idx", "step"])? {

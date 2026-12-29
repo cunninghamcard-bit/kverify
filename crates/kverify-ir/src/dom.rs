@@ -174,7 +174,9 @@ pub fn compute_post_dominators(prog: &CfgProgram) -> PostDominatorTree {
     for b in 0..n {
         for &controller in &pdom.frontier[b] {
             if controller < n {
-                cdg.entry(b).or_insert_with(BTreeSet::new).insert(controller);
+                cdg.entry(b)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(controller);
             }
         }
     }

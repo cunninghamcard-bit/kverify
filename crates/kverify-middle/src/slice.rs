@@ -142,7 +142,8 @@ pub fn slice_cone_of_influence(
                             if live_blocks.insert(bb) {
                                 block_queue.push_back(bb);
                             }
-                            for u in prog.blocks[bb].insts[i_idx].use_regs_for_mode(keep_value_exprs)
+                            for u in
+                                prog.blocks[bb].insts[i_idx].use_regs_for_mode(keep_value_exprs)
                             {
                                 if seen_regs.insert(u.clone()) {
                                     reg_queue.push_back(u);

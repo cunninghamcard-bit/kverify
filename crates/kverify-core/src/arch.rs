@@ -144,11 +144,13 @@ struct RawHardwareSpec {
 }
 
 pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, String> {
-    let raw: RawHardwareSpec = toml::from_str(text)
-        .map_err(|e| ArchSpecError::Toml {
+    let raw: RawHardwareSpec = toml::from_str(text).map_err(|e| {
+        ArchSpecError::Toml {
             ctx: ctx.to_string(),
             message: e.to_string(),
-        }.to_string())?;
+        }
+        .to_string()
+    })?;
 
     if raw.vendor != "ascend" && raw.vendor != "cuda" {
         return Err(ArchSpecError::Validation(format!(
@@ -164,10 +166,11 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
         || raw.dma_min_granularity_bytes < 1
         || raw.dcache_line_bytes < 1
     {
-        return Err(
-            ArchSpecError::Validation(format!("Invalid hardware numeric bounds in {}", ctx))
-                .to_string(),
-        );
+        return Err(ArchSpecError::Validation(format!(
+            "Invalid hardware numeric bounds in {}",
+            ctx
+        ))
+        .to_string());
     }
     if raw.max_cluster_ctas < 1 {
         return Err(
@@ -281,7 +284,10 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, String> {
     parse_hardware_spec_str(&text, &path.display().to_string())
 }
 
-pub fn resolve_arch_spec(arch_or_path: &str, archs_dir: Option<&Path>) -> Result<HardwareSpec, String> {
+pub fn resolve_arch_spec(
+    arch_or_path: &str,
+    archs_dir: Option<&Path>,
+) -> Result<HardwareSpec, String> {
     let direct = Path::new(arch_or_path);
     if direct.is_file() {
         return load_hardware_spec(direct);

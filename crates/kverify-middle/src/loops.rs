@@ -86,11 +86,7 @@ pub fn analyze_loops(prog: &CfgProgram, dom: &DominatorTree) -> LoopForest {
         .map(|(h, (latches, body))| (h, latches, body))
         .collect();
 
-    raw_loops.sort_by(|a, b| {
-        b.2.len()
-            .cmp(&a.2.len())
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    raw_loops.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0)));
 
     let mut loops: Vec<NaturalLoop> = Vec::with_capacity(raw_loops.len());
     for (idx, (header, latches, body_blocks)) in raw_loops.into_iter().enumerate() {

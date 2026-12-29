@@ -99,12 +99,8 @@ fn run_cli() -> Result<i32, String> {
             archs_dir,
             out_shapes,
         } => {
-            let (k_name, a_id, shapes) = synthesize_only_file(
-                &ir_path,
-                &contract_path,
-                &arch_spec,
-                archs_dir.as_deref(),
-            )?;
+            let (k_name, a_id, shapes) =
+                synthesize_only_file(&ir_path, &contract_path, &arch_spec, archs_dir.as_deref())?;
             let payload = format_critical_shapes_json(&k_name, &a_id, &shapes);
             if let Some(sp) = out_shapes {
                 fs::write(&sp, format!("{}\n", payload))

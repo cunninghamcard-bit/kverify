@@ -406,7 +406,11 @@ fn verify_cli_exit_codes_shape_synthesis_and_offline_z3_certificate_replay() {
         .collect();
     assert!(!z3_lines.is_empty());
     for ln in &z3_lines {
-        assert_eq!(*ln, "unsat", "Certificate obligation did not replay unsat: {}", ln);
+        assert_eq!(
+            *ln, "unsat",
+            "Certificate obligation did not replay unsat: {}",
+            ln
+        );
     }
     let _ = fs::remove_file(&tmp_cert);
 
@@ -440,7 +444,11 @@ fn verify_cli_exit_codes_shape_synthesis_and_offline_z3_certificate_replay() {
         .collect();
     assert!(!z3_hivm_lines.is_empty());
     for ln in &z3_hivm_lines {
-        assert_eq!(*ln, "unsat", "HIVM certificate obligation did not replay unsat: {}", ln);
+        assert_eq!(
+            *ln, "unsat",
+            "HIVM certificate obligation did not replay unsat: {}",
+            ln
+        );
     }
     let _ = fs::remove_file(&tmp_hivm_cert);
 
@@ -543,7 +551,12 @@ fn verify_multidimensional_grid_bitfield_abi_and_divisor_contracts() {
         match expected_rule {
             None => assert!(rep.findings.is_empty()),
             Some(rule) => {
-                assert!(has_rule(&rules, rule), "Missing rule {} in {:?}", rule, rules);
+                assert!(
+                    has_rule(&rules, rule),
+                    "Missing rule {} in {:?}",
+                    rule,
+                    rules
+                );
                 assert!(rep.findings.iter().any(|f| !f.witness.is_empty()));
             }
         }
@@ -647,7 +660,12 @@ fn verify_persistent_hivm_grid_tail_and_narrow_index_cast_contracts() {
         match expected_rule {
             None => assert!(rep.findings.is_empty()),
             Some(rule) => {
-                assert!(has_rule(&rules, rule), "Missing rule {} in {:?}", rule, rules);
+                assert!(
+                    has_rule(&rules, rule),
+                    "Missing rule {} in {:?}",
+                    rule,
+                    rules
+                );
                 assert!(rep.findings.iter().any(|f| !f.witness.is_empty()));
             }
         }
@@ -860,7 +878,6 @@ fn verify_cross_ecosystem_launch_and_frame_abi_contracts() {
         .any(|f| f.rule_id == "UNSUPPORTED_IR_CONSTRUCT"));
 }
 
-
 #[test]
 fn verify_ieee754_special_value_and_sign_domain_contracts() {
     let root = workspace_root();
@@ -880,7 +897,9 @@ fn verify_ieee754_special_value_and_sign_domain_contracts() {
     assert!(unclamped_ln
         .findings
         .iter()
-        .any(|f| f.category == "numerical" && f.rule_id == "DOMAIN_VIOLATION_NAN" && !f.witness.is_empty()));
+        .any(|f| f.category == "numerical"
+            && f.rule_id == "DOMAIN_VIOLATION_NAN"
+            && !f.witness.is_empty()));
 
     let masked_sm = verify_ir_file(
         &hivm_dir.join("hivm_online_softmax_masked_logit.mlir"),
@@ -891,10 +910,9 @@ fn verify_ieee754_special_value_and_sign_domain_contracts() {
     )
     .expect("hivm online softmax masked logit check");
     assert_eq!(masked_sm.verdict, Verdict::Refuted);
-    assert!(masked_sm
-        .findings
-        .iter()
-        .any(|f| f.category == "numerical" && f.rule_id == "IEEE754_INDETERMINATE_NAN" && !f.witness.is_empty()));
+    assert!(masked_sm.findings.iter().any(|f| f.category == "numerical"
+        && f.rule_id == "IEEE754_INDETERMINATE_NAN"
+        && !f.witness.is_empty()));
 
     let two_pass_ln = verify_ir_file(
         &cuda_dir.join("ptx_two_pass_layer_norm_centered.ptx"),
@@ -918,7 +936,6 @@ fn verify_ieee754_special_value_and_sign_domain_contracts() {
     assert_eq!(guarded_sink.verdict, Verdict::Proved);
     assert!(guarded_sink.findings.is_empty());
 }
-
 
 #[test]
 fn verify_blackwell_lifecycle_fastdivmod_and_io_completeness_contracts() {
@@ -1133,4 +1150,3 @@ fn verify_hivm_strided_workspace_while_and_split_mix_contracts() {
     );
     assert!(rep.findings.is_empty());
 }
-

@@ -144,9 +144,7 @@ fn coalesce_mem_ops_for_bounds(mem_ops: &[LoweredMemOp]) -> Vec<CoalescedMemFami
                 continue;
             }
             let mut end = idx + 2;
-            while end < unique.len()
-                && unique[end].0.saturating_sub(unique[end - 1].0) == stride
-            {
+            while end < unique.len() && unique[end].0.saturating_sub(unique[end - 1].0) == stride {
                 end += 1;
             }
             let count = (end - idx) as i64;
@@ -256,7 +254,11 @@ fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) 
         let cz = SymExpr::Var(format!("ctaid_z_{}", inst_idx));
         subst_sym(
             &subst_sym(
-                &subst_sym(&subst_sym(&base, "block_idx", &SymExpr::Const(0)), "ctaid_x", &cx),
+                &subst_sym(
+                    &subst_sym(&base, "block_idx", &SymExpr::Const(0)),
+                    "ctaid_x",
+                    &cx,
+                ),
                 "ctaid_y",
                 &cy,
             ),
@@ -278,7 +280,11 @@ fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: boo
         let cz = SymExpr::Var(format!("ctaid_z_{}", inst_idx));
         subst_bool(
             &subst_bool(
-                &subst_bool(&subst_bool(&base, "block_idx", &SymExpr::Const(0)), "ctaid_x", &cx),
+                &subst_bool(
+                    &subst_bool(&base, "block_idx", &SymExpr::Const(0)),
+                    "ctaid_x",
+                    &cx,
+                ),
                 "ctaid_y",
                 &cy,
             ),
@@ -369,7 +375,8 @@ pub fn verify_memory_safety(
                             probes,
                             ..
                         } => {
-                            let probed = probes.get("__launch_zero_probe").copied().map_or(0, |v| v);
+                            let probed =
+                                probes.get("__launch_zero_probe").copied().map_or(0, |v| v);
                             witness.insert(format!("launch_grid_{}", axis_name), probed);
                             findings.push(Finding {
                                 category: "abi".to_string(),
@@ -771,18 +778,14 @@ pub fn verify_memory_safety(
             let wvars = active_witness_vec(&cob.active_loops, has_nd_grid);
             let wrefs: Vec<&str> = wvars.iter().map(|s| s.as_str()).collect();
             match ctx.check_range_violation(
-                z3,
-                &cob.guard,
-                &lo_expr,
-                &hi_expr,
-                min_v,
-                max_v,
-                &wrefs,
-                None,
+                z3, &cob.guard, &lo_expr, &hi_expr, min_v, max_v, &wrefs, None,
             )? {
                 RangeOutcome::Unsat => {}
                 RangeOutcome::Unknown(r) => {
-                    unknowns.push(format!("Inconclusive cast obligation at {}: {}", cob.site, r));
+                    unknowns.push(format!(
+                        "Inconclusive cast obligation at {}: {}",
+                        cob.site, r
+                    ));
                 }
                 RangeOutcome::Sat { witness, .. } => {
                     found_narrow_cast = true;
@@ -924,8 +927,8 @@ pub fn verify_memory_safety(
                     probes,
                 } => {
                     let hi_eval = probes.get("__sram_hi_probe").copied().map_or(0, |v| v);
-                    let reserved_hit = hi_eval > pool.user_allocatable_bytes
-                        && hi_eval <= pool.physical_bytes;
+                    let reserved_hit =
+                        hi_eval > pool.user_allocatable_bytes && hi_eval <= pool.physical_bytes;
                     let detail = if reserved_hit {
                         format!(
                             "intrudes into system-reserved top region [{}, {})",
@@ -1159,11 +1162,7 @@ pub fn verify_memory_safety(
                         SymExpr::Var(c2_name.clone()),
                         SymExpr::Const(0),
                     ));
-                    ctx.add_constraint(BoolExpr::cmp(
-                        CmpOp::Lt,
-                        SymExpr::Var(c2_name.clone()),
-                        ge,
-                    ));
+                    ctx.add_constraint(BoolExpr::cmp(CmpOp::Lt, SymExpr::Var(c2_name.clone()), ge));
                     neq_disj = BoolExpr::or(
                         neq_disj,
                         BoolExpr::cmp(

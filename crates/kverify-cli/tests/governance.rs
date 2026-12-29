@@ -292,4 +292,3 @@ fn enforce_domain_contract_test_hygiene() {
         "Wall-clock latency threshold assertion forbidden in functional end_to_end suite"
     );
 }
-

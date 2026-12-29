@@ -184,9 +184,7 @@ impl CfgInst {
             | CfgInst::CastCheck { uses, .. }
             | CfgInst::SyncEvent { uses, .. }
             | CfgInst::LifecycleEvent { uses, .. } => uses.clone(),
-            CfgInst::MemAccess {
-                uses, val_uses, ..
-            } => {
+            CfgInst::MemAccess { uses, val_uses, .. } => {
                 if !keep_value_exprs {
                     uses.clone()
                 } else {

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-ubuntu:
+    name: Ubuntu (x86_64, Z3 + Governance + E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3 library and solver binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libz3-dev z3 libclang-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Build all targets (warnings denied)
+        run: cargo check --workspace --all-targets
+      - name: Run full test and mechanical governance suite
+        run: cargo test --workspace
+
+  verify-macos:
+    name: macOS (arm64, Z3 + Governance + E2E)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3 via Homebrew
+        run: |
+          brew list z3 &>/dev/null || brew install z3
+          Z3_PREFIX="$(brew --prefix z3)"
+          echo "Z3_SYS_Z3_HEADER=${Z3_PREFIX}/include/z3.h" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${Z3_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=${Z3_PREFIX}/lib" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run full test and mechanical governance suite
+        run: cargo test --workspace

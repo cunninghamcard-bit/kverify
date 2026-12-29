@@ -32,8 +32,7 @@ pub fn verify_ir_file(
     let has_unsupported = !kernel.unsupported_reasons.is_empty();
     let mut z3 = Z3Process::spawn(dump_smt2.is_some())?;
     let (mem_findings, mem_unknowns) = verify_memory_safety(&kernel, &contract, &arch, &mut z3);
-    let (sync_findings, sync_unknowns) =
-        verify_synchronization(&kernel, &contract, &arch, &mut z3);
+    let (sync_findings, sync_unknowns) = verify_synchronization(&kernel, &contract, &arch, &mut z3);
     let (num_findings, num_unknowns) =
         verify_numerical_domain(&raw_cfg, &kernel, &contract, &arch, &mut z3);
 
@@ -91,9 +90,9 @@ pub fn verify_ir_file(
         });
     }
 
-    let has_concrete_refutation = all_findings.iter().any(|f| {
-        f.rule_id != "SOLVER_INCONCLUSIVE" && f.rule_id != "UNSUPPORTED_IR_CONSTRUCT"
-    });
+    let has_concrete_refutation = all_findings
+        .iter()
+        .any(|f| f.rule_id != "SOLVER_INCONCLUSIVE" && f.rule_id != "UNSUPPORTED_IR_CONSTRUCT");
 
     let (verdict, shapes) = if has_concrete_refutation {
         (Verdict::Refuted, Vec::new())

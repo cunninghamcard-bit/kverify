@@ -219,8 +219,7 @@ fn decompose_pos_bitmask(expr_part: &SymExpr, mask: i64) -> Option<SymExpr> {
         let hi_mod = 1i64 << hi_b;
         let scale = 1i64 << lo_b;
         let term = match stripped {
-            SymExpr::Mul(inner_e, scale_box)
-                if matches!(**scale_box, SymExpr::Const(sc) if is_power_of_two_pos(sc) && sc <= scale) =>
+            SymExpr::Mul(inner_e, scale_box) if matches!(**scale_box, SymExpr::Const(sc) if is_power_of_two_pos(sc) && sc <= scale) =>
             {
                 let sc = match **scale_box {
                     SymExpr::Const(v) => v,
@@ -371,10 +370,16 @@ fn normalize_sym(
             fn factor_or_add(a: SymExpr, b: SymExpr) -> SymExpr {
                 match (&a, &b) {
                     (SymExpr::Mul(x1, s1), SymExpr::Mul(x2, s2)) if s1 == s2 => {
-                        return SymExpr::mul(factor_or_add((**x1).clone(), (**x2).clone()), (**s1).clone());
+                        return SymExpr::mul(
+                            factor_or_add((**x1).clone(), (**x2).clone()),
+                            (**s1).clone(),
+                        );
                     }
                     (SymExpr::Mul(s1, x1), SymExpr::Mul(s2, x2)) if s1 == s2 => {
-                        return SymExpr::mul((**s1).clone(), factor_or_add((**x1).clone(), (**x2).clone()));
+                        return SymExpr::mul(
+                            (**s1).clone(),
+                            factor_or_add((**x1).clone(), (**x2).clone()),
+                        );
                     }
                     (SymExpr::Add(p1, p2), SymExpr::Mul(x2, s2)) => {
                         if let SymExpr::Mul(x1, s1) = p2.as_ref() {
@@ -703,7 +708,9 @@ fn normalize_sym(
                             )
                         }
                         _ => {
-                            if let (Some(ml), Some(mr)) = (bit_support_mask(sl), bit_support_mask(sr)) {
+                            if let (Some(ml), Some(mr)) =
+                                (bit_support_mask(sl), bit_support_mask(sr))
+                            {
                                 if (ml & mr) == 0 {
                                     return SymExpr::add(nl, nr);
                                 }
@@ -966,8 +973,20 @@ fn normalize_val(
             else_val,
         } => ValueExpr::Select {
             cond: cond.clone(),
-            then_val: Box::new(normalize_val(then_val, ssa_sym, ssa_bool, ssa_val, depth + 1)),
-            else_val: Box::new(normalize_val(else_val, ssa_sym, ssa_bool, ssa_val, depth + 1)),
+            then_val: Box::new(normalize_val(
+                then_val,
+                ssa_sym,
+                ssa_bool,
+                ssa_val,
+                depth + 1,
+            )),
+            else_val: Box::new(normalize_val(
+                else_val,
+                ssa_sym,
+                ssa_bool,
+                ssa_val,
+                depth + 1,
+            )),
         },
     }
 }
@@ -1181,11 +1200,8 @@ fn solve_header_phis_for_loop(
     }
 
     let mut solved_ring_slots: BTreeMap<String, (SymExpr, i64)> = BTreeMap::new();
-    let mut forbidden_loop_vars: BTreeSet<String> = header_bb
-        .phis
-        .iter()
-        .map(|p| p.dst.clone())
-        .collect();
+    let mut forbidden_loop_vars: BTreeSet<String> =
+        header_bb.phis.iter().map(|p| p.dst.clone()).collect();
     forbidden_loop_vars.insert(lp.iv_name.clone());
 
     for phi in &header_bb.phis {
@@ -1923,26 +1939,21 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
     let mut unsupported_reasons: Vec<String> = Vec::new();
     let mut final_trips: Vec<SymExpr> = Vec::with_capacity(loop_forest.loops.len());
     for (idx, lp) in loop_forest.loops.iter().enumerate() {
-        let (_, trip, _) =
-            infer_trip_count_for_loop(lp, &sliced_prog, &ssa_sym, &ssa_bool, loop_trip_overrides[idx]);
+        let (_, trip, _) = infer_trip_count_for_loop(
+            lp,
+            &sliced_prog,
+            &ssa_sym,
+            &ssa_bool,
+            loop_trip_overrides[idx],
+        );
         final_trips.push(trip);
     }
 
-    let block_guards = compute_block_guards(
-        &sliced_prog,
-        &dom,
-        &pdom,
-        &loop_forest,
-        &ssa_sym,
-        &ssa_bool,
-    );
+    let block_guards =
+        compute_block_guards(&sliced_prog, &dom, &pdom, &loop_forest, &ssa_sym, &ssa_bool);
 
-    let rpo_index: BTreeMap<BlockId, usize> = dom
-        .rpo
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| (b, i))
-        .collect();
+    let rpo_index: BTreeMap<BlockId, usize> =
+        dom.rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
     let first_loop_rpo = loop_forest
         .loops
         .first()

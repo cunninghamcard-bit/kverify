@@ -184,9 +184,7 @@ fn coalesce_mem_ops_by_epoch<'a>(
             }
             let mut has_dup = dup0 || unique[idx + 1].2;
             let mut end = idx + 2;
-            while end < unique.len()
-                && unique[end].0.saturating_sub(unique[end - 1].0) == stride
-            {
+            while end < unique.len() && unique[end].0.saturating_sub(unique[end - 1].0) == stride {
                 has_dup = has_dup || unique[end].2;
                 end += 1;
             }
@@ -236,7 +234,10 @@ pub fn verify_synchronization(
             match ctx.check_single(z3, &BoolExpr::Lit(true), &viol, &[])? {
                 SatOutcome::Unsat => {}
                 SatOutcome::Unknown(r) => {
-                    unknowns.push(format!("Inconclusive global barrier residency check: {}", r));
+                    unknowns.push(format!(
+                        "Inconclusive global barrier residency check: {}",
+                        r
+                    ));
                 }
                 SatOutcome::Sat(witness) => {
                     findings.push(Finding {
@@ -345,16 +346,8 @@ pub fn verify_synchronization(
                         let max_tid = (contract.threads_per_block - 1).max(0);
                         ctx.declare_bounded_var("tid_a", 0, max_tid);
                         ctx.declare_bounded_var("tid_b", 0, max_tid);
-                        let g1 = subst_bool(
-                            &d1.guard,
-                            "tid",
-                            &SymExpr::Var("tid_a".to_string()),
-                        );
-                        let g2 = subst_bool(
-                            &d2.guard,
-                            "tid",
-                            &SymExpr::Var("tid_b".to_string()),
-                        );
+                        let g1 = subst_bool(&d1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
+                        let g2 = subst_bool(&d2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
                         let warp_w = arch.warp_threads.max(1);
                         let cond = if d1.block_id == d2.block_id {
                             BoolExpr::Lit(true)
@@ -425,8 +418,7 @@ pub fn verify_synchronization(
             .any(|st_op| {
                 !wait_writes.iter().any(|ww| {
                     (ww.op_id > st_op.op_id && ww.op_id < max_dealloc_id)
-                        || (!st_op.active_loops.is_empty()
-                            && ww.active_loops == st_op.active_loops)
+                        || (!st_op.active_loops.is_empty() && ww.active_loops == st_op.active_loops)
                 })
             });
         if unwaited_st {
@@ -642,7 +634,8 @@ pub fn verify_synchronization(
             findings.push(Finding {
                 category: "sync".to_string(),
                 rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
-                message: "Cluster barrier wait precedes initial cluster barrier arrival".to_string(),
+                message: "Cluster barrier wait precedes initial cluster barrier arrival"
+                    .to_string(),
                 witness: BTreeMap::new(),
             });
         }
@@ -783,12 +776,18 @@ pub fn verify_synchronization(
             None => 1,
         };
 
-        let s_pre = sigs.iter().filter(|s| s.phase == PhaseTag::Prologue).count();
+        let s_pre = sigs
+            .iter()
+            .filter(|s| s.phase == PhaseTag::Prologue)
+            .count();
         let s_loop = sigs
             .iter()
             .filter(|s| matches!(s.phase, PhaseTag::LoopBody(_)))
             .count();
-        let s_epi = sigs.iter().filter(|s| s.phase == PhaseTag::Epilogue).count();
+        let s_epi = sigs
+            .iter()
+            .filter(|s| s.phase == PhaseTag::Epilogue)
+            .count();
         let w_pre = wts.iter().filter(|w| w.phase == PhaseTag::Prologue).count();
         let w_loop = wts
             .iter()
@@ -873,10 +872,13 @@ pub fn verify_synchronization(
                     let mut guard_diverged = false;
                     let res_g: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
-                        let union_loops = merge_loop_indices(&s_op.active_loops, &w_op.active_loops);
+                        let union_loops =
+                            merge_loop_indices(&s_op.active_loops, &w_op.active_loops);
                         ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                        let diff =
-                            BoolExpr::Xor(Box::new(s_op.guard.clone()), Box::new(w_op.guard.clone()));
+                        let diff = BoolExpr::Xor(
+                            Box::new(s_op.guard.clone()),
+                            Box::new(w_op.guard.clone()),
+                        );
                         match ctx.check_single(
                             z3,
                             &BoolExpr::Lit(true),
@@ -925,12 +927,13 @@ pub fn verify_synchronization(
             } else {
                 0
             };
-            let cross_phase_peel_lag =
-                if s_op.phase == PhaseTag::Prologue && matches!(w_op.phase, PhaseTag::LoopBody(_)) {
-                    (s_pre as i64).max(1)
-                } else {
-                    0
-                };
+            let cross_phase_peel_lag = if s_op.phase == PhaseTag::Prologue
+                && matches!(w_op.phase, PhaseTag::LoopBody(_))
+            {
+                (s_pre as i64).max(1)
+            } else {
+                0
+            };
             let lag = s_op
                 .step_lag
                 .max(w_op.step_lag)
@@ -1625,10 +1628,7 @@ pub fn verify_synchronization(
                 ctx.bind_exec_domain(arch, kernel, &union_loops)?;
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Lt,
-                    SymExpr::add(
-                        SymExpr::Var(iv_name.clone()),
-                        SymExpr::Const(stage_mod),
-                    ),
+                    SymExpr::add(SymExpr::Var(iv_name.clone()), SymExpr::Const(stage_mod)),
                     outer_lp.trip_count.clone(),
                 ));
                 ctx.declare_bounded_var("tid_a", 0, max_tid);
@@ -1708,11 +1708,7 @@ pub fn verify_synchronization(
                             rule_id: "PIPELINE_WRAP_RACE".to_string(),
                             message: format!(
                                 "Unordered cross-period buffer reuse {}@t -> {}@t+{} on {}:{}",
-                                earlier.unit,
-                                later.unit,
-                                stage_mod,
-                                earlier.space,
-                                earlier.buffer
+                                earlier.unit, later.unit, stage_mod, earlier.space, earlier.buffer
                             ),
                             witness,
                         });

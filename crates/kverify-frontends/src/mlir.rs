@@ -43,7 +43,19 @@ fn elem_bytes_of_dtype(dt: &str) -> Result<i64, String> {
 fn is_mlir_int_dtype(dt: &str) -> bool {
     matches!(
         dt,
-        "i1" | "i8" | "ui8" | "si8" | "i16" | "ui16" | "si16" | "i32" | "ui32" | "si32" | "i64" | "ui64" | "si64" | "index"
+        "i1" | "i8"
+            | "ui8"
+            | "si8"
+            | "i16"
+            | "ui16"
+            | "si16"
+            | "i32"
+            | "ui32"
+            | "si32"
+            | "i64"
+            | "ui64"
+            | "si64"
+            | "index"
     )
 }
 
@@ -68,21 +80,22 @@ fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
         Some(c) => body[..c].trim(),
         None => body.trim(),
     };
-    let (dim_tokens, dtype): (Vec<&str>, &str) = if let Some(prefix) = shape_dtype.strip_suffix("index") {
-        let trimmed = prefix.strip_suffix('x').map_or(prefix, |p| p);
-        let dims: Vec<&str> = if trimmed.is_empty() {
-            Vec::new()
+    let (dim_tokens, dtype): (Vec<&str>, &str) =
+        if let Some(prefix) = shape_dtype.strip_suffix("index") {
+            let trimmed = prefix.strip_suffix('x').map_or(prefix, |p| p);
+            let dims: Vec<&str> = if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                trimmed.split('x').filter(|s| !s.is_empty()).collect()
+            };
+            (dims, "index")
         } else {
-            trimmed.split('x').filter(|s| !s.is_empty()).collect()
+            let parts: Vec<&str> = shape_dtype.split('x').filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() {
+                return None;
+            }
+            (parts[..parts.len() - 1].to_vec(), parts[parts.len() - 1])
         };
-        (dims, "index")
-    } else {
-        let parts: Vec<&str> = shape_dtype.split('x').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
-            return None;
-        }
-        (parts[..parts.len() - 1].to_vec(), parts[parts.len() - 1])
-    };
     let eb = match elem_bytes_of_dtype(dtype) {
         Ok(v) => v,
         Err(_) => return None,
@@ -458,15 +471,14 @@ impl<'a> MlirCfgBuilder<'a> {
                     if let Some(bits) = parse_narrow_mlir_int_bits(ty) {
                         self.narrow_int_env.insert(
                             ssa.clone(),
-                            (
-                                bound_expr.clone(),
-                                bits,
-                                format!("mlir:abi_arg:{}", ssa),
-                            ),
+                            (bound_expr.clone(), bits, format!("mlir:abi_arg:{}", ssa)),
                         );
                     }
                 }
-                let ty_base = ty.split(|c: char| c.is_ascii_whitespace() || c == '{').next().map_or("", |v| v);
+                let ty_base = ty
+                    .split(|c: char| c.is_ascii_whitespace() || c == '{')
+                    .next()
+                    .map_or("", |v| v);
                 if matches!(ty_base, "f16" | "bf16" | "f32" | "f64") {
                     let p_key = match &bound_expr {
                         SymExpr::Var(vn) => vn.clone(),
@@ -645,7 +657,14 @@ impl<'a> MlirCfgBuilder<'a> {
         });
     }
 
-    fn emit_hard_sync_event(&mut self, kind: SyncKind, src_p: &str, dst_p: &str, ev_id: i64, lag: i64) {
+    fn emit_hard_sync_event(
+        &mut self,
+        kind: SyncKind,
+        src_p: &str,
+        dst_p: &str,
+        ev_id: i64,
+        lag: i64,
+    ) {
         self.op_counter += 1;
         let op_id = self.op_counter;
         self.emit(CfgInst::SyncEvent {
@@ -772,10 +791,7 @@ impl<'a> MlirCfgBuilder<'a> {
             Some(m) => m.space.clone(),
             None => {
                 self.emit(CfgInst::UnsupportedEffect {
-                    reason: format!(
-                        "Unresolved output memref '{}' in '{}'",
-                        out_reg, op_name
-                    ),
+                    reason: format!("Unresolved output memref '{}' in '{}'", out_reg, op_name),
                 });
                 return;
             }
@@ -861,7 +877,10 @@ impl<'a> MlirCfgBuilder<'a> {
                 })
             } else if short_tag == "vsel" && in_vals.len() >= 3 {
                 let cond_key = match &in_vals[0] {
-                    ValueExpr::Input { tensor, byte_offset } => {
+                    ValueExpr::Input {
+                        tensor,
+                        byte_offset,
+                    } => {
                         format!("sram_bool:{}@{:?}", tensor, byte_offset)
                     }
                     ValueExpr::Var(vn) => vn.clone(),
@@ -873,7 +892,10 @@ impl<'a> MlirCfgBuilder<'a> {
                     else_val: Box::new(in_vals[2].clone()),
                 })
             } else if in_vals.len() >= 2 {
-                let comm = short_tag == "vadd" || short_tag == "vmul" || short_tag == "vmax" || short_tag == "vmin";
+                let comm = short_tag == "vadd"
+                    || short_tag == "vmul"
+                    || short_tag == "vmax"
+                    || short_tag == "vmin";
                 Some(ValueExpr::Binary {
                     op: short_tag,
                     lhs: Box::new(in_vals[0].clone()),
@@ -1297,10 +1319,9 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
         | "arith.ceildivsi" | "arith.remsi" | "arith.remui" | "arith.andi" | "arith.ori"
         | "arith.xori" | "arith.maxsi" | "arith.maxui" | "arith.minsi" | "arith.minui" => {
             if let (Some(dst), true) = (op.results.first(), op.operands.len() >= 2) {
-                let is_bool_i1 = (op.name == "arith.andi"
-                    || op.name == "arith.ori"
-                    || op.name == "arith.xori")
-                    && op.sig_raw.contains("i1");
+                let is_bool_i1 =
+                    (op.name == "arith.andi" || op.name == "arith.ori" || op.name == "arith.xori")
+                        && op.sig_raw.contains("i1");
                 if is_bool_i1 {
                     let a_tok = op.operands[0].trim();
                     let b_tok = op.operands[1].trim();
@@ -1479,18 +1500,9 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 }
             }
         }
-        "arith.addf"
-        | "arith.subf"
-        | "arith.mulf"
-        | "arith.divf"
-        | "arith.sitofp"
-        | "arith.uitofp"
-        | "arith.fptosi"
-        | "arith.fptoui"
-        | "arith.extf"
-        | "arith.truncf"
-        | "math.exp"
-        | "math.exp2" => {
+        "arith.addf" | "arith.subf" | "arith.mulf" | "arith.divf" | "arith.sitofp"
+        | "arith.uitofp" | "arith.fptosi" | "arith.fptoui" | "arith.extf" | "arith.truncf"
+        | "math.exp" | "math.exp2" => {
             let uses: Vec<String> = op
                 .operands
                 .iter()
@@ -1689,10 +1701,24 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     b.mem_env.get(&op.operands[1]).cloned(),
                 ) {
                     if sv.space == "gm" || dv.space == "gm" {
-                        let pipe = if sv.space == "gm" { "PIPE_MTE2" } else { "PIPE_MTE3" };
-                        b.emit_dma_pair(&sv, &dv, pipe, meta.contains("pad_mode"), meta.contains("atomic"));
+                        let pipe = if sv.space == "gm" {
+                            "PIPE_MTE2"
+                        } else {
+                            "PIPE_MTE3"
+                        };
+                        b.emit_dma_pair(
+                            &sv,
+                            &dv,
+                            pipe,
+                            meta.contains("pad_mode"),
+                            meta.contains("atomic"),
+                        );
                     } else {
-                        b.emit_hivm_compute("hivm.hir.copy", &[op.operands[0].clone()], &op.operands[1]);
+                        b.emit_hivm_compute(
+                            "hivm.hir.copy",
+                            &[op.operands[0].clone()],
+                            &op.operands[1],
+                        );
                     }
                 }
             }
@@ -1884,11 +1910,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 let pred_bb = b.cur_bb;
                 let then_bb = b.new_block("if_then");
                 let has_else = op.regions.len() >= 2 && !op.regions[1].ops.is_empty();
-                let else_bb = if has_else {
-                    b.new_block("if_else")
-                } else {
-                    0
-                };
+                let else_bb = if has_else { b.new_block("if_else") } else { 0 };
                 let merge_bb = b.new_block("if_merge");
                 let actual_else = if has_else { else_bb } else { merge_bb };
                 b.blocks[pred_bb].term = Terminator::Branch {
@@ -2080,8 +2102,10 @@ fn join_pretty_mlir_lines(cleaned: &str, target_kernel: &str) -> Vec<String> {
         }
     }
 
-    let device_funcs: Vec<&(String, bool, Vec<String>)> =
-        func_blocks.iter().filter(|(_, is_host, _)| !*is_host).collect();
+    let device_funcs: Vec<&(String, bool, Vec<String>)> = func_blocks
+        .iter()
+        .filter(|(_, is_host, _)| !*is_host)
+        .collect();
     if device_funcs.is_empty() {
         return merged;
     }
@@ -2290,7 +2314,10 @@ fn tokenize_affine_expr(s: &str) -> Result<Vec<AffineTok>, String> {
                 _ => out.push(AffineTok::Ident(id.to_string())),
             }
         } else {
-            return Err(format!("Unexpected character in affine_map: '{}'", ch as char));
+            return Err(format!(
+                "Unexpected character in affine_map: '{}'",
+                ch as char
+            ));
         }
     }
     Ok(out)
@@ -2352,10 +2379,8 @@ impl<'a> AffineParser<'a> {
                         SymExpr::Const(1) => lhs,
                         SymExpr::Const(d) if d > 0 => SymExpr::CeilDiv(Box::new(lhs), d),
                         other => {
-                            let adj = SymExpr::sub(
-                                SymExpr::add(lhs, other.clone()),
-                                SymExpr::Const(1),
-                            );
+                            let adj =
+                                SymExpr::sub(SymExpr::add(lhs, other.clone()), SymExpr::Const(1));
                             SymExpr::SymDiv(Box::new(adj), Box::new(other))
                         }
                     };
@@ -2671,7 +2696,9 @@ pub fn parse_mlir_to_cfg(
                 let c_args_snapshot = cond_args.clone();
                 if let (Some(op), Some(cp)) = (ln.find('('), ln.rfind(')')) {
                     if cp > op {
-                        for (idx, piece) in split_top_level_commas(&ln[op + 1..cp]).iter().enumerate() {
+                        for (idx, piece) in
+                            split_top_level_commas(&ln[op + 1..cp]).iter().enumerate()
+                        {
                             if let Some(colon) = piece.find(':') {
                                 let barg = piece[..colon].trim();
                                 let bty = piece[colon + 1..].trim();
@@ -3382,8 +3409,14 @@ pub fn parse_mlir_to_cfg(
                         .split(|c: char| c.is_ascii_whitespace() || c == ':')
                         .next()
                         .map_or("", |v| v);
-                    let res_list: Vec<&str> = lhs.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                    if let (Some(&res0), Some(sv)) = (res_list.first(), b.mem_env.get(src_ssa).cloned()) {
+                    let res_list: Vec<&str> = lhs
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if let (Some(&res0), Some(sv)) =
+                        (res_list.first(), b.mem_env.get(src_ssa).cloned())
+                    {
                         b.mem_env.insert(
                             res0.to_string(),
                             MemRefDesc {
@@ -3437,7 +3470,11 @@ pub fn parse_mlir_to_cfg(
                         None => after_mul_ext,
                     };
                     let parts = split_top_level_commas(left_no_ty);
-                    let res_list: Vec<&str> = lhs.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    let res_list: Vec<&str> = lhs
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
                     if parts.len() >= 2 && res_list.len() >= 2 {
                         let mut uses = Vec::new();
                         let ea = b.sym_tok(&parts[0], &mut uses);
@@ -3652,21 +3689,21 @@ pub fn parse_mlir_to_cfg(
                             continue;
                         }
                     };
-                    let off_e = if let (Some(op), Some(cp)) = (after_pc.find('('), after_pc.find(')'))
-                    {
-                        if cp > op {
-                            let inner_tok = after_pc[op + 1..cp]
-                                .split(',')
-                                .next()
-                                .map_or("0", |v| v)
-                                .trim();
-                            b.sym_tok(inner_tok, &mut uses)
+                    let off_e =
+                        if let (Some(op), Some(cp)) = (after_pc.find('('), after_pc.find(')')) {
+                            if cp > op {
+                                let inner_tok = after_pc[op + 1..cp]
+                                    .split(',')
+                                    .next()
+                                    .map_or("0", |v| v)
+                                    .trim();
+                                b.sym_tok(inner_tok, &mut uses)
+                            } else {
+                                SymExpr::Const(0)
+                            }
                         } else {
                             SymExpr::Const(0)
-                        }
-                    } else {
-                        SymExpr::Const(0)
-                    };
+                        };
                     let buf_name = if space == "gm" {
                         "__raw_gm_ptr".to_string()
                     } else {
@@ -3801,7 +3838,10 @@ pub fn parse_mlir_to_cfg(
                         } else {
                             b.emit(CfgInst::AssignSym {
                                 dst: lhs.clone(),
-                                expr: SymExpr::Var(format!("__f2i_bc_{}", lhs.trim_start_matches('%'))),
+                                expr: SymExpr::Var(format!(
+                                    "__f2i_bc_{}",
+                                    lhs.trim_start_matches('%')
+                                )),
                                 uses,
                             });
                         }
@@ -3907,11 +3947,10 @@ pub fn parse_mlir_to_cfg(
                         Some(c) => (rhs[..c].trim(), rhs[c + 1..].trim()),
                         None => (rhs, ""),
                     };
-                    let args_str = left_no_ty
-                        .strip_prefix(mnem_f)
-                        .map_or("", |v| v.trim());
+                    let args_str = left_no_ty.strip_prefix(mnem_f).map_or("", |v| v.trim());
                     let f_args = split_top_level_commas(args_str);
-                    if (mnem_f == "arith.sitofp" || mnem_f == "arith.uitofp") && !f_args.is_empty() {
+                    if (mnem_f == "arith.sitofp" || mnem_f == "arith.uitofp") && !f_args.is_empty()
+                    {
                         let mut i_uses = Vec::new();
                         let se = b.sym_tok(f_args[0].trim(), &mut i_uses);
                         b.emit(CfgInst::AssignVal {
@@ -4206,21 +4245,26 @@ pub fn parse_mlir_to_cfg(
                         if let Some(b_lit) = b.fp_const_env.get(b_tok) {
                             if b_lit.eq_ignore_ascii_case("0xff800000") || b_lit == "-inf" {
                                 if pred_tok == "oeq" || pred_tok == "ueq" {
-                                    b.fp_pred_guards.insert(lhs.clone(), format!("eq_neginf:{}", a_tok));
+                                    b.fp_pred_guards
+                                        .insert(lhs.clone(), format!("eq_neginf:{}", a_tok));
                                 } else if pred_tok == "one" || pred_tok == "une" {
-                                    b.fp_pred_guards.insert(lhs.clone(), format!("ne_neginf:{}", a_tok));
+                                    b.fp_pred_guards
+                                        .insert(lhs.clone(), format!("ne_neginf:{}", a_tok));
                                 }
                             } else if b_lit.starts_with("0.0") || b_lit == "0x00000000" {
                                 if pred_tok == "oeq" || pred_tok == "ueq" {
-                                    b.fp_pred_guards.insert(lhs.clone(), format!("eq_zero:{}", a_tok));
+                                    b.fp_pred_guards
+                                        .insert(lhs.clone(), format!("eq_zero:{}", a_tok));
                                 } else if pred_tok == "one" || pred_tok == "une" {
-                                    b.fp_pred_guards.insert(lhs.clone(), format!("ne_zero:{}", a_tok));
+                                    b.fp_pred_guards
+                                        .insert(lhs.clone(), format!("ne_zero:{}", a_tok));
                                 }
                             }
                         }
                     }
                     b.bool_ssa_set.insert(lhs.clone());
-                    let fp_cmp_sym = SymExpr::Var(format!("__f2i_cmpf_{}", lhs.trim_start_matches('%')));
+                    let fp_cmp_sym =
+                        SymExpr::Var(format!("__f2i_cmpf_{}", lhs.trim_start_matches('%')));
                     b.emit(CfgInst::AssignBool {
                         dst: lhs,
                         expr: BoolExpr::Cmp {
@@ -4619,9 +4663,15 @@ pub fn parse_mlir_to_cfg(
                                 space: mv.space.clone(),
                                 buffer: mv.buffer.clone(),
                                 logical_lo: boff.clone(),
-                                logical_hi: SymExpr::add(boff.clone(), SymExpr::Const(mv.elem_bytes)),
+                                logical_hi: SymExpr::add(
+                                    boff.clone(),
+                                    SymExpr::Const(mv.elem_bytes),
+                                ),
                                 physical_lo: boff.clone(),
-                                physical_hi: SymExpr::add(boff.clone(), SymExpr::Const(mv.elem_bytes)),
+                                physical_hi: SymExpr::add(
+                                    boff.clone(),
+                                    SymExpr::Const(mv.elem_bytes),
+                                ),
                                 alignment_req: mv.elem_bytes,
                                 inst_guard: BoolExpr::Lit(true),
                                 dcci_covered: dcci,
@@ -4667,7 +4717,8 @@ pub fn parse_mlir_to_cfg(
                                     .find("memref<")
                                     .and_then(|mp| {
                                         let sub = &after_ml[mp + 7..];
-                                        let head = sub.split(|c: char| c == ',' || c == '>').next()?;
+                                        let head =
+                                            sub.split(|c: char| c == ',' || c == '>').next()?;
                                         if head.ends_with("index") {
                                             Some("index")
                                         } else {
@@ -4843,8 +4894,16 @@ pub fn parse_mlir_to_cfg(
                         dcci_covered: dcci,
                         proxy_fenced: false,
                         value_expr: Some(ValueExpr::Var(val_s.to_string())),
-                        uses: uses.iter().filter(|u| u.as_str() != val_s).cloned().collect(),
-                        val_uses: if val_s.starts_with('%') { vec![val_s.to_string()] } else { Vec::new() },
+                        uses: uses
+                            .iter()
+                            .filter(|u| u.as_str() != val_s)
+                            .cloned()
+                            .collect(),
+                        val_uses: if val_s.starts_with('%') {
+                            vec![val_s.to_string()]
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             }
@@ -4854,13 +4913,22 @@ pub fn parse_mlir_to_cfg(
         if ln.starts_with("hivm.hir.copy ") {
             if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
                 if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) = (
-                        b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(out0).cloned(),
-                    ) {
+                    if let (Some(sv), Some(dv)) =
+                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+                    {
                         if sv.space == "gm" || dv.space == "gm" {
-                            let pipe = if sv.space == "gm" { "PIPE_MTE2" } else { "PIPE_MTE3" };
-                            b.emit_dma_pair(&sv, &dv, pipe, ln.contains("pad_mode"), ln.contains("atomic ="));
+                            let pipe = if sv.space == "gm" {
+                                "PIPE_MTE2"
+                            } else {
+                                "PIPE_MTE3"
+                            };
+                            b.emit_dma_pair(
+                                &sv,
+                                &dv,
+                                pipe,
+                                ln.contains("pad_mode"),
+                                ln.contains("atomic ="),
+                            );
                         } else {
                             b.emit_hivm_compute("hivm.hir.copy", &in_regs, out0);
                         }
@@ -4876,10 +4944,9 @@ pub fn parse_mlir_to_cfg(
             let is_atomic = ln.contains("atomic =");
             if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
                 if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) = (
-                        b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(out0).cloned(),
-                    ) {
+                    if let (Some(sv), Some(dv)) =
+                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+                    {
                         let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
                         b.emit_dma_pair(&sv, &dv, pipe, padded, is_atomic);
                     }
@@ -4891,10 +4958,9 @@ pub fn parse_mlir_to_cfg(
         if ln.starts_with("hivm.hir.nd2nz") {
             if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
                 if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) = (
-                        b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(out0).cloned(),
-                    ) {
+                    if let (Some(sv), Some(dv)) =
+                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+                    {
                         b.emit_dma_pair(&sv, &dv, "PIPE_MTE2", true, false);
                     }
                 }
@@ -4906,10 +4972,9 @@ pub fn parse_mlir_to_cfg(
             let padded = ln.contains("pad_mode");
             if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
                 if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) = (
-                        b.mem_env.get(in0).cloned(),
-                        b.mem_env.get(out0).cloned(),
-                    ) {
+                    if let (Some(sv), Some(dv)) =
+                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+                    {
                         b.emit_dma_pair(&sv, &dv, "PIPE_FIX", padded, false);
                     }
                 }
@@ -5029,8 +5094,7 @@ pub fn parse_mlir_to_cfg(
             continue;
         }
 
-        if ln.starts_with("hivm.hir.sync_block_set") || ln.starts_with("hivm.hir.sync_block_wait")
-        {
+        if ln.starts_with("hivm.hir.sync_block_set") || ln.starts_with("hivm.hir.sync_block_wait") {
             let is_sig = ln.starts_with("hivm.hir.sync_block_set");
             if let (Some(ob), Some(cb)) = (ln.find('['), ln.find(']')) {
                 let inner = &ln[ob + 1..cb];

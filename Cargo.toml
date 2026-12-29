@@ -9,6 +9,13 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Chen Haonan <cclovedoudou@gmail.com>"]
+description = "Zero-annotation symbolic silicon safety prover and critical-shape synthesizer for heterogeneous GPU and NPU kernels"
+
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 egg = "0.10"

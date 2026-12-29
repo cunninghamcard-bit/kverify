@@ -3,8 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::KernelContract;
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, LifecycleKind, MemKind, PtrInfo, SyncKind,
-    Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, LifecycleKind, MemKind, PtrInfo, SyncKind, Terminator,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
 use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
@@ -176,8 +175,16 @@ fn is_reg_token(tok: &str) -> bool {
     false
 }
 
-fn extract_bracket_regs(op: &str, shared_buffers: &SharedArena, contract: &KernelContract) -> Vec<String> {
-    let inner = op.trim().trim_start_matches('[').trim_end_matches(']').trim();
+fn extract_bracket_regs(
+    op: &str,
+    shared_buffers: &SharedArena,
+    contract: &KernelContract,
+) -> Vec<String> {
+    let inner = op
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
     let mut regs = Vec::new();
     for piece in inner.split(|c: char| c == '+' || c == '-' || c == ',' || c == '{' || c == '}') {
         let p = piece.trim();
@@ -197,7 +204,12 @@ fn alpha_rename_func_line(
     ret_label: &str,
 ) -> Option<String> {
     let t = ln.trim();
-    if t.is_empty() || t.starts_with(".reg ") || t.starts_with(".param ") || t.starts_with(".loc ") || t.starts_with(".pragma ") {
+    if t.is_empty()
+        || t.starts_with(".reg ")
+        || t.starts_with(".param ")
+        || t.starts_with(".loc ")
+        || t.starts_with(".pragma ")
+    {
         return None;
     }
     if t.ends_with(':') && !t.contains(' ') {
@@ -230,7 +242,11 @@ fn alpha_rename_func_line(
             let mn = &clean[..pos];
             let ops = split_ptx_operands(clean[pos..].trim());
             if ops.len() >= 2 {
-                let inner_p = ops[1].trim().trim_start_matches('[').trim_end_matches(']').trim();
+                let inner_p = ops[1]
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim();
                 let p_base = inner_p.split('+').next().map_or(inner_p, |v| v).trim();
                 if let Some(actual_reg) = formal_to_actual.get(p_base) {
                     let ty_suf = mn.strip_prefix("ld.param.").map_or("b64", |v| v);
@@ -249,7 +265,10 @@ fn alpha_rename_func_line(
                     } else {
                         d_tok.to_string()
                     };
-                    return Some(format!("{}mov.{} {}, {};", pred_prefix, mov_ty, d_ren, actual_reg));
+                    return Some(format!(
+                        "{}mov.{} {}, {};",
+                        pred_prefix, mov_ty, d_ren, actual_reg
+                    ));
                 }
             }
         }
@@ -282,7 +301,10 @@ fn alpha_rename_func_line(
             let tok = std::str::from_utf8(&bytes[start..i]).map_or("", |v| v);
             if func_labels.contains(tok) {
                 out.push_str(&format!("{}__inl_{}", tok, inl_id));
-            } else if is_reg_token(tok) && !shared_syms.contains(tok) && !formal_to_actual.contains_key(tok) {
+            } else if is_reg_token(tok)
+                && !shared_syms.contains(tok)
+                && !formal_to_actual.contains_key(tok)
+            {
                 out.push_str(&format!("{}__inl_{}", tok, inl_id));
             } else {
                 out.push_str(tok);
@@ -336,7 +358,9 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
                     let mut s_slice = sl.as_str();
                     while let Some(pi) = s_slice.find(".param ") {
                         let aft = &s_slice[pi + 7..];
-                        let ei = aft.find(|c: char| c == ',' || c == ')').map_or(aft.len(), |v| v);
+                        let ei = aft
+                            .find(|c: char| c == ',' || c == ')')
+                            .map_or(aft.len(), |v| v);
                         let seg = aft[..ei].trim();
                         if let Some(last_t) = seg.split_whitespace().last() {
                             let pname = last_t.split('[').next().map_or(last_t, |v| v).trim();
@@ -460,7 +484,11 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
             if let Some(pos) = t.find(char::is_whitespace) {
                 let ops = split_ptx_operands(t[pos..].trim());
                 if ops.len() >= 2 {
-                    let p_inner = ops[0].trim().trim_start_matches('[').trim_end_matches(']').trim();
+                    let p_inner = ops[0]
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .trim();
                     let p_name = p_inner.split('+').next().map_or(p_inner, |v| v).trim();
                     call_param_vals.insert(p_name.to_string(), ops[1].trim().to_string());
                     continue;
@@ -468,7 +496,11 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
             }
         }
         let unpred = if let Some(after_at) = t.strip_prefix('@') {
-            after_at.splitn(2, char::is_whitespace).nth(1).map_or("", |v| v).trim()
+            after_at
+                .splitn(2, char::is_whitespace)
+                .nth(1)
+                .map_or("", |v| v)
+                .trim()
         } else {
             t
         };
@@ -983,8 +1015,13 @@ fn classify_defs_uses(
     let is_poll = mnemonic.starts_with("mbarrier.try_wait")
         || mnemonic.starts_with("mbarrier.test_wait")
         || mnemonic.starts_with("nanosleep");
-    let is_mem = (mnemonic.starts_with("ld.") && !mnemonic.starts_with("ld.param") && !mnemonic.starts_with("ld.local") && !mnemonic.starts_with("ld.const"))
-        || (mnemonic.starts_with("st.") && !mnemonic.starts_with("st.param") && !mnemonic.starts_with("st.local"))
+    let is_mem = (mnemonic.starts_with("ld.")
+        && !mnemonic.starts_with("ld.param")
+        && !mnemonic.starts_with("ld.local")
+        && !mnemonic.starts_with("ld.const"))
+        || (mnemonic.starts_with("st.")
+            && !mnemonic.starts_with("st.param")
+            && !mnemonic.starts_with("st.local"))
         || mnemonic.starts_with("stmatrix.")
         || mnemonic.starts_with("ldmatrix.")
         || mnemonic.starts_with("atom.")
@@ -1347,7 +1384,11 @@ fn resolve_mem_operand(
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> Option<PtrInfo> {
-    let inner = tok.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    let inner = tok
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
     if let (Some(c_idx), Some(ob_idx), Some(cb_idx)) =
         (inner.find(','), inner.find('{'), inner.find('}'))
     {
@@ -1470,7 +1511,11 @@ fn resolve_mem_operand_in_space(
         let Some(primary_buf) = shared_buffers.state_space_arena() else {
             return None;
         };
-        let inner = tok.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let inner = tok
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim();
         let off_expr = if let Some(idx) = inner.find('+') {
             let b = inner[..idx].trim();
             let o = inner[idx + 1..].trim();
@@ -1533,7 +1578,11 @@ fn resolve_mbar_channel_and_slot(
         };
         return (p.buffer, slot);
     }
-    let inner = br_op.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    let inner = br_op
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
     match inner.find('+') {
         Some(idx) => {
             let base = inner[..idx].trim().to_string();
@@ -1580,7 +1629,10 @@ fn resolve_param_scalar_sym(
         Some(s) => s.clone(),
         None => fallback_name.to_string(),
     };
-    let ve = if let Some(skey) = cands.iter().find(|k| contract.scalar_bindings.contains_key(*k)) {
+    let ve = if let Some(skey) = cands
+        .iter()
+        .find(|k| contract.scalar_bindings.contains_key(*k))
+    {
         let raw_bind = &contract.scalar_bindings[skey].expr;
         match kverify_ir::expr::parse_contract_expr(raw_bind) {
             Ok(SymExpr::Const(c)) => SymExpr::Const(c),
@@ -2030,7 +2082,11 @@ pub fn parse_ptx_to_cfg(
                     continue;
                 }
                 if mn.starts_with("ld.param") && ops.len() >= 2 && !d0.starts_with('{') {
-                    let inner_p = ops[1].trim().trim_start_matches('[').trim_end_matches(']').trim();
+                    let inner_p = ops[1]
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .trim();
                     let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
                     let b_ssa = match sst.use_map.get(b_tok) {
                         Some(s) => s.clone(),
@@ -2204,9 +2260,7 @@ pub fn parse_ptx_to_cfg(
                     CfgInst::AssignVal { dst, .. } => {
                         val_tainted_regs.insert(dst.clone());
                     }
-                    CfgInst::OpaqueCompute {
-                        dst: Some(dst), ..
-                    } => {
+                    CfgInst::OpaqueCompute { dst: Some(dst), .. } => {
                         val_tainted_regs.insert(dst.clone());
                     }
                     CfgInst::AssignSym { dst, uses, .. } => {
@@ -2272,10 +2326,7 @@ pub fn parse_ptx_to_cfg(
                 if sst.pred_reg.is_some() {
                     if let Some(prev_ssa) = sst.use_map.get(orig_d.trim()) {
                         return BoolExpr::Or(
-                            Box::new(BoolExpr::And(
-                                Box::new(inst_guard.clone()),
-                                Box::new(expr),
-                            )),
+                            Box::new(BoolExpr::And(Box::new(inst_guard.clone()), Box::new(expr))),
                             Box::new(BoolExpr::And(
                                 Box::new(BoolExpr::Not(Box::new(inst_guard.clone()))),
                                 Box::new(BoolExpr::Var(prev_ssa.clone())),
@@ -2293,7 +2344,11 @@ pub fn parse_ptx_to_cfg(
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .collect();
-                let inner_p = ops[1].trim().trim_start_matches('[').trim_end_matches(']').trim();
+                let inner_p = ops[1]
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim();
                 let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
                 let b_ssa = match sst.use_map.get(b_tok) {
                     Some(s) => s.clone(),
@@ -2307,11 +2362,18 @@ pub fn parse_ptx_to_cfg(
                     } else {
                         (None, off_val, Some(inner_p.to_string()))
                     };
-                let elem_step = if mnem.contains(".b8") || mnem.contains(".u8") || mnem.contains(".s8") {
+                let elem_step = if mnem.contains(".b8")
+                    || mnem.contains(".u8")
+                    || mnem.contains(".s8")
+                {
                     1i64
                 } else if mnem.contains(".b16") || mnem.contains(".u16") || mnem.contains(".s16") {
                     2i64
-                } else if mnem.contains(".b64") || mnem.contains(".u64") || mnem.contains(".s64") || mnem.contains(".f64") {
+                } else if mnem.contains(".b64")
+                    || mnem.contains(".u64")
+                    || mnem.contains(".s64")
+                    || mnem.contains(".f64")
+                {
                     8i64
                 } else {
                     4i64
@@ -2348,7 +2410,9 @@ pub fn parse_ptx_to_cfg(
                             val: ValueExpr::Const(format!("fp_param:{}", primary)),
                             uses: collect_uses(&pred_regs),
                         });
-                    } else if let Some(tkey) = cands.iter().find(|k| contract.tensors.contains_key(*k)) {
+                    } else if let Some(tkey) =
+                        cands.iter().find(|k| contract.tensors.contains_key(*k))
+                    {
                         let tb = &contract.tensors[tkey];
                         let pinfo = PtrInfo {
                             space: "gm".to_string(),
@@ -2395,10 +2459,13 @@ pub fn parse_ptx_to_cfg(
                     param_ptr_env.insert(dst.clone(), pp);
                 } else if let Some((pk, poff)) = extract_canonical_param(src_raw) {
                     param_ptr_env.insert(dst.clone(), (pk.clone(), poff));
-                    let t_cand = param_map
-                        .get(src_raw)
-                        .cloned()
-                        .or_else(|| if contract.tensors.contains_key(&pk) { Some(pk) } else { None });
+                    let t_cand = param_map.get(src_raw).cloned().or_else(|| {
+                        if contract.tensors.contains_key(&pk) {
+                            Some(pk)
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(tname) = t_cand {
                         if let Some(tb) = contract.tensors.get(&tname) {
                             let pi = PtrInfo {
@@ -2453,7 +2520,9 @@ pub fn parse_ptx_to_cfg(
                         ptr: pi,
                         uses: collect_uses(&pred_regs),
                     });
-                } else if mnem.starts_with("cvta.shared") && shared_buffers.state_space_arena().is_some() {
+                } else if mnem.starts_with("cvta.shared")
+                    && shared_buffers.state_space_arena().is_some()
+                {
                     let se = wrap_pred_sym(
                         &ops[0],
                         parse_atom_sym(src_raw, &sst.use_map, contract, arch),
@@ -2476,7 +2545,10 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&pred_regs),
                     });
                 } else {
-                    let se = wrap_pred_sym(&ops[0], parse_atom_sym(src_raw, &sst.use_map, contract, arch));
+                    let se = wrap_pred_sym(
+                        &ops[0],
+                        parse_atom_sym(src_raw, &sst.use_map, contract, arch),
+                    );
                     bb_insts.push(CfgInst::AssignSym {
                         dst,
                         expr: se,
@@ -2503,7 +2575,10 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&pred_regs),
                     });
                 } else {
-                    let se = wrap_pred_sym(&ops[0], parse_atom_sym(src_raw, &sst.use_map, contract, arch));
+                    let se = wrap_pred_sym(
+                        &ops[0],
+                        parse_atom_sym(src_raw, &sst.use_map, contract, arch),
+                    );
                     sym_preview.insert(dst.clone(), se.clone());
                     bb_insts.push(CfgInst::AssignSym {
                         dst,
@@ -2574,10 +2649,13 @@ pub fn parse_ptx_to_cfg(
                     param_ptr_env.insert(dst.clone(), pp);
                 } else if let Some((pk, poff)) = extract_canonical_param(src_raw) {
                     param_ptr_env.insert(dst.clone(), (pk.clone(), poff));
-                    let t_cand = param_map
-                        .get(src_raw)
-                        .cloned()
-                        .or_else(|| if contract.tensors.contains_key(&pk) { Some(pk) } else { None });
+                    let t_cand = param_map.get(src_raw).cloned().or_else(|| {
+                        if contract.tensors.contains_key(&pk) {
+                            Some(pk)
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(tname) = t_cand {
                         if let Some(tb) = contract.tensors.get(&tname) {
                             let pi = PtrInfo {
@@ -2685,7 +2763,10 @@ pub fn parse_ptx_to_cfg(
                         if let Some(orig) = reg_param_origin.get(&src_ssa).cloned() {
                             reg_param_origin.insert(dst.clone(), orig);
                         }
-                        let se = wrap_pred_sym(main_d, parse_atom_sym(src_raw, &sst.use_map, contract, arch));
+                        let se = wrap_pred_sym(
+                            main_d,
+                            parse_atom_sym(src_raw, &sst.use_map, contract, arch),
+                        );
                         sym_preview.insert(dst.clone(), se.clone());
                         bb_insts.push(CfgInst::AssignSym {
                             dst,
@@ -2869,7 +2950,10 @@ pub fn parse_ptx_to_cfg(
                             None => ValueExpr::Const(ops[2].trim().to_string()),
                         };
                         let op_tag = mnem.split('.').next().map_or("op", |v| v).to_string();
-                        let comm = op_tag == "add" || op_tag == "mul" || op_tag == "max" || op_tag == "min";
+                        let comm = op_tag == "add"
+                            || op_tag == "mul"
+                            || op_tag == "max"
+                            || op_tag == "min";
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
                             val: ValueExpr::Binary {
@@ -3052,7 +3136,9 @@ pub fn parse_ptx_to_cfg(
                 };
                 if mnem.starts_with("add.") {
                     if let Some((pk, base_off)) = param_ptr_env.get(&a_ssa).cloned() {
-                        if let SymExpr::Const(delta) = parse_atom_sym(&ops[2], &sst.use_map, contract, arch) {
+                        if let SymExpr::Const(delta) =
+                            parse_atom_sym(&ops[2], &sst.use_map, contract, arch)
+                        {
                             param_ptr_env.insert(dst.clone(), (pk, base_off + delta));
                         }
                     }
@@ -3105,20 +3191,24 @@ pub fn parse_ptx_to_cfg(
                     } else {
                         SymExpr::add(ea, eb)
                     };
-                    let expr = wrap_pred_sym(&ops[0], if mnem.contains(".s32") {
-                        let site = format!("ptx:{}:{}", mnem, dst);
-                        if sst.pred_reg.is_none() {
-                            narrow_env.insert(dst.clone(), (sum_raw.clone(), 32, true, site.clone()));
-                        }
-                        SymExpr::NarrowCast {
-                            expr: Box::new(sum_raw),
-                            bits: 32,
-                            signed: true,
-                            site,
-                        }
-                    } else {
-                        sum_raw
-                    });
+                    let expr = wrap_pred_sym(
+                        &ops[0],
+                        if mnem.contains(".s32") {
+                            let site = format!("ptx:{}:{}", mnem, dst);
+                            if sst.pred_reg.is_none() {
+                                narrow_env
+                                    .insert(dst.clone(), (sum_raw.clone(), 32, true, site.clone()));
+                            }
+                            SymExpr::NarrowCast {
+                                expr: Box::new(sum_raw),
+                                bits: 32,
+                                signed: true,
+                                site,
+                            }
+                        } else {
+                            sum_raw
+                        },
+                    );
                     sym_preview.insert(dst.clone(), expr.clone());
                     bb_insts.push(CfgInst::AssignSym {
                         dst,
@@ -3255,7 +3345,8 @@ pub fn parse_ptx_to_cfg(
                                             xu.push(b_s.clone());
                                         }
                                     }
-                                    mulhi_env.insert(dst.clone(), (eb.clone(), pk.clone(), *m_off, xu));
+                                    mulhi_env
+                                        .insert(dst.clone(), (eb.clone(), pk.clone(), *m_off, xu));
                                 }
                             }
                         }
@@ -3277,10 +3368,16 @@ pub fn parse_ptx_to_cfg(
                             if let Some(d0) = invert_u32_magic_divisor(mc, 0) {
                                 (SymExpr::FloorDiv(Box::new(x_e), d0), xu)
                             } else {
-                                (SymExpr::Var(format!("__f2i_mulhi_{}", dst)), pred_regs.clone())
+                                (
+                                    SymExpr::Var(format!("__f2i_mulhi_{}", dst)),
+                                    pred_regs.clone(),
+                                )
                             }
                         } else {
-                            (SymExpr::Var(format!("__f2i_mulhi_{}", dst)), pred_regs.clone())
+                            (
+                                SymExpr::Var(format!("__f2i_mulhi_{}", dst)),
+                                pred_regs.clone(),
+                            )
                         }
                     } else {
                         (
@@ -3448,9 +3545,8 @@ pub fn parse_ptx_to_cfg(
                 if let SymExpr::Const(sh) = sh_e.strip_narrow() {
                     let sh = *sh;
                     if (0..63).contains(&sh) {
-                        let is_w64 = mnem.contains(".b64")
-                            || mnem.contains(".u64")
-                            || mnem.contains(".s64");
+                        let is_w64 =
+                            mnem.contains(".b64") || mnem.contains(".u64") || mnem.contains(".s64");
                         if is_w64 {
                             if let Some(a_ssa) = sst.use_map.get(ops[1].trim()) {
                                 if let Some((n_expr, bits, sgn, site)) = narrow_env.get(a_ssa) {
@@ -3493,10 +3589,8 @@ pub fn parse_ptx_to_cfg(
                         continue;
                     }
                 }
-                let dyn_shl = wrap_pred_sym(
-                    &ops[0],
-                    SymExpr::BitShl(Box::new(ea), Box::new(sh_raw)),
-                );
+                let dyn_shl =
+                    wrap_pred_sym(&ops[0], SymExpr::BitShl(Box::new(ea), Box::new(sh_raw)));
                 sym_preview.insert(dst.clone(), dyn_shl.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -3561,7 +3655,8 @@ pub fn parse_ptx_to_cfg(
                                 other => SymExpr::SymDiv(Box::new(x_expr.clone()), Box::new(other)),
                             };
                             if sst.pred_reg.is_none() {
-                                fastdiv_shr_env.insert(dst.clone(), (q_raw.clone(), q_uses.clone()));
+                                fastdiv_shr_env
+                                    .insert(dst.clone(), (q_raw.clone(), q_uses.clone()));
                             }
                             let expr = wrap_pred_sym(&ops[0], q_raw);
                             sym_preview.insert(dst.clone(), expr.clone());
@@ -3601,7 +3696,8 @@ pub fn parse_ptx_to_cfg(
                     }
                     if sh >= 0 && sh < 63 {
                         let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
-                        let expr = wrap_pred_sym(&ops[0], SymExpr::FloorDiv(Box::new(ea), 1i64 << sh));
+                        let expr =
+                            wrap_pred_sym(&ops[0], SymExpr::FloorDiv(Box::new(ea), 1i64 << sh));
                         sym_preview.insert(dst.clone(), expr.clone());
                         bb_insts.push(CfgInst::AssignSym {
                             dst,
@@ -3613,10 +3709,8 @@ pub fn parse_ptx_to_cfg(
                 }
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let sh_raw = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                let dyn_shr = wrap_pred_sym(
-                    &ops[0],
-                    SymExpr::BitShr(Box::new(ea), Box::new(sh_raw)),
-                );
+                let dyn_shr =
+                    wrap_pred_sym(&ops[0], SymExpr::BitShr(Box::new(ea), Box::new(sh_raw)));
                 sym_preview.insert(dst.clone(), dyn_shr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -3670,12 +3764,15 @@ pub fn parse_ptx_to_cfg(
                         uses: den_u,
                     });
                 }
-                let expr = wrap_pred_sym(&ops[0], match den_e {
-                    SymExpr::Const(den) if den > 0 => SymExpr::FloorDiv(Box::new(ea), den),
-                    SymExpr::Const(0) => SymExpr::Const(0),
-                    SymExpr::Const(_) => SymExpr::UnknownVal(p.raw_text.clone()),
-                    other => SymExpr::SymDiv(Box::new(ea), Box::new(other)),
-                });
+                let expr = wrap_pred_sym(
+                    &ops[0],
+                    match den_e {
+                        SymExpr::Const(den) if den > 0 => SymExpr::FloorDiv(Box::new(ea), den),
+                        SymExpr::Const(0) => SymExpr::Const(0),
+                        SymExpr::Const(_) => SymExpr::UnknownVal(p.raw_text.clone()),
+                        other => SymExpr::SymDiv(Box::new(ea), Box::new(other)),
+                    },
+                );
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -3729,12 +3826,15 @@ pub fn parse_ptx_to_cfg(
                         uses: den_u,
                     });
                 }
-                let expr = wrap_pred_sym(&ops[0], match den_e {
-                    SymExpr::Const(den) if den > 0 => SymExpr::Mod(Box::new(ea), den),
-                    SymExpr::Const(0) => SymExpr::Const(0),
-                    SymExpr::Const(_) => SymExpr::UnknownVal(p.raw_text.clone()),
-                    other => SymExpr::SymMod(Box::new(ea), Box::new(other)),
-                });
+                let expr = wrap_pred_sym(
+                    &ops[0],
+                    match den_e {
+                        SymExpr::Const(den) if den > 0 => SymExpr::Mod(Box::new(ea), den),
+                        SymExpr::Const(0) => SymExpr::Const(0),
+                        SymExpr::Const(_) => SymExpr::UnknownVal(p.raw_text.clone()),
+                        other => SymExpr::SymMod(Box::new(ea), Box::new(other)),
+                    },
+                );
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -4365,21 +4465,26 @@ pub fn parse_ptx_to_cfg(
                             Some(s) => s.clone(),
                             None => lhs_raw.to_string(),
                         };
-                        if mnem.contains(".f32") || mnem.contains(".f16") || mnem.contains(".bf16") {
+                        if mnem.contains(".f32") || mnem.contains(".f16") || mnem.contains(".bf16")
+                        {
                             if rhs_raw.eq_ignore_ascii_case("0fff800000") || rhs_raw == "-8388608" {
                                 if cmp_op == CmpOp::Eq {
-                                    fp_pred_guards.insert(dst.clone(), format!("eq_neginf:{}", lhs_ssa));
+                                    fp_pred_guards
+                                        .insert(dst.clone(), format!("eq_neginf:{}", lhs_ssa));
                                 } else if cmp_op == CmpOp::Ne {
-                                    fp_pred_guards.insert(dst.clone(), format!("ne_neginf:{}", lhs_ssa));
+                                    fp_pred_guards
+                                        .insert(dst.clone(), format!("ne_neginf:{}", lhs_ssa));
                                 }
                             } else if rhs_raw.eq_ignore_ascii_case("0f00000000")
                                 || rhs_raw.eq_ignore_ascii_case("0f80000000")
                                 || rhs_raw == "0"
                             {
                                 if cmp_op == CmpOp::Eq {
-                                    fp_pred_guards.insert(dst.clone(), format!("eq_zero:{}", lhs_ssa));
+                                    fp_pred_guards
+                                        .insert(dst.clone(), format!("eq_zero:{}", lhs_ssa));
                                 } else if cmp_op == CmpOp::Ne {
-                                    fp_pred_guards.insert(dst.clone(), format!("ne_zero:{}", lhs_ssa));
+                                    fp_pred_guards
+                                        .insert(dst.clone(), format!("ne_zero:{}", lhs_ssa));
                                 }
                             }
                         } else if mnem.contains(".u32")
@@ -4474,7 +4579,12 @@ pub fn parse_ptx_to_cfg(
                     inst_guard: inst_guard.clone(),
                     uses: collect_uses(&pred_regs),
                 });
-                let sync_units = ["WARP_GROUP_0", "WARP_GROUP_1", "TMA_ENGINE", "TCGEN05_ENGINE"];
+                let sync_units = [
+                    "WARP_GROUP_0",
+                    "WARP_GROUP_1",
+                    "TMA_ENGINE",
+                    "TCGEN05_ENGINE",
+                ];
                 for ua in &sync_units {
                     for ub in &sync_units {
                         bb_insts.push(CfgInst::SyncEvent {
@@ -4875,7 +4985,8 @@ pub fn parse_ptx_to_cfg(
                 continue;
             }
 
-            if mnem.starts_with("clusterlaunchcontrol.query_cancel.is_canceled") && !ops.is_empty() {
+            if mnem.starts_with("clusterlaunchcontrol.query_cancel.is_canceled") && !ops.is_empty()
+            {
                 let dst = get_def(&ops[0]);
                 let be = BoolExpr::Var(format!("__clc_cancel_{}", dst));
                 bb_insts.push(CfgInst::AssignBool {
@@ -4886,7 +4997,9 @@ pub fn parse_ptx_to_cfg(
                 continue;
             }
 
-            if mnem.starts_with("clusterlaunchcontrol.query_cancel.get_first_ctaid") && !ops.is_empty() {
+            if mnem.starts_with("clusterlaunchcontrol.query_cancel.get_first_ctaid")
+                && !ops.is_empty()
+            {
                 let d0 = ops[0].trim_matches(|c| c == '{' || c == '}').trim();
                 let raw_dsts: Vec<&str> = d0
                     .split(',')
@@ -5209,7 +5322,16 @@ pub fn parse_ptx_to_cfg(
                 || mnem.starts_with("cp.async.ca"))
                 && ops.len() >= 2
             {
-                let dst_hint_space = if mnem.contains(".shared") && !mnem.starts_with("cp.async.bulk.global") && !mnem.starts_with("cp.async.bulk.tensor.1d.global") && !mnem.starts_with("cp.async.bulk.tensor.2d.global") && !mnem.starts_with("cp.async.bulk.tensor.3d.global") && !mnem.starts_with("cp.async.bulk.tensor.4d.global") && !mnem.starts_with("cp.async.bulk.tensor.5d.global") && !mnem.starts_with("cp.reduce.async.bulk.global") && !mnem.starts_with("cp.reduce.async.bulk.tensor") {
+                let dst_hint_space = if mnem.contains(".shared")
+                    && !mnem.starts_with("cp.async.bulk.global")
+                    && !mnem.starts_with("cp.async.bulk.tensor.1d.global")
+                    && !mnem.starts_with("cp.async.bulk.tensor.2d.global")
+                    && !mnem.starts_with("cp.async.bulk.tensor.3d.global")
+                    && !mnem.starts_with("cp.async.bulk.tensor.4d.global")
+                    && !mnem.starts_with("cp.async.bulk.tensor.5d.global")
+                    && !mnem.starts_with("cp.reduce.async.bulk.global")
+                    && !mnem.starts_with("cp.reduce.async.bulk.tensor")
+                {
                     Some("smem")
                 } else {
                     None
@@ -5247,9 +5369,7 @@ pub fn parse_ptx_to_cfg(
                     .and_then(|(_, _, b_opt)| b_opt.clone());
                 let mut shared_mbar_consumers = 1usize;
                 let mut matched_later_expect = false;
-                if mnem.contains("mbarrier::complete_tx")
-                    && ops.len() >= 3
-                    && ops[2].contains('[')
+                if mnem.contains("mbarrier::complete_tx") && ops.len() >= 3 && ops[2].contains('[')
                 {
                     let (target_chan, target_slot) = resolve_mbar_channel_and_slot(
                         &ops[2..3],
@@ -5298,7 +5418,9 @@ pub fn parse_ptx_to_cfg(
                                     _ => nval,
                                 };
                                 fwd_sym.insert(ndst, nres);
-                            } else if nmn.starts_with("mbarrier.arrive") && nmn.contains("expect_tx") {
+                            } else if nmn.starts_with("mbarrier.arrive")
+                                && nmn.contains("expect_tx")
+                            {
                                 let (nchan, nslot) = resolve_mbar_channel_and_slot(
                                     &np.ops,
                                     &nxt.use_map,
@@ -5309,8 +5431,11 @@ pub fn parse_ptx_to_cfg(
                                 );
                                 if nchan == target_chan && nslot == target_slot {
                                     matched_later_expect = true;
-                                    if let Some(last_op) = np.ops.last().filter(|o| !o.contains('[')) {
-                                        let raw_tx = parse_atom_sym(last_op, &nxt.use_map, contract, arch);
+                                    if let Some(last_op) =
+                                        np.ops.last().filter(|o| !o.contains('['))
+                                    {
+                                        let raw_tx =
+                                            parse_atom_sym(last_op, &nxt.use_map, contract, arch);
                                         let res_tx = match &raw_tx {
                                             SymExpr::Var(vn) => match fwd_sym.get(vn) {
                                                 Some(prev) => prev.clone(),
@@ -5358,8 +5483,8 @@ pub fn parse_ptx_to_cfg(
                     continue;
                 };
                 units_used.insert("TMA_ENGINE".to_string());
-                let is_bulk = mnem.starts_with("cp.async.bulk")
-                    || mnem.starts_with("cp.reduce.async.bulk");
+                let is_bulk =
+                    mnem.starts_with("cp.async.bulk") || mnem.starts_with("cp.reduce.async.bulk");
                 let cp_align = if is_bulk || mnem.starts_with("cp.async.cg") {
                     smem_align
                 } else {
@@ -5758,7 +5883,10 @@ pub fn parse_ptx_to_cfg(
                                 space: pi.space,
                                 buffer: pi.buffer,
                                 logical_lo: pi.byte_offset.clone(),
-                                logical_hi: SymExpr::add(pi.byte_offset.clone(), SymExpr::Const(width)),
+                                logical_hi: SymExpr::add(
+                                    pi.byte_offset.clone(),
+                                    SymExpr::Const(width),
+                                ),
                                 physical_lo: pi.byte_offset.clone(),
                                 physical_hi: SymExpr::add(pi.byte_offset, SymExpr::Const(width)),
                                 alignment_req: width.min(8),
@@ -5801,7 +5929,11 @@ pub fn parse_ptx_to_cfg(
                     None => get_def(&ops[0]),
                 };
 
-                let inner_p = ops[1].trim().trim_start_matches('[').trim_end_matches(']').trim();
+                let inner_p = ops[1]
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim();
                 let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
                 let b_ssa = match sst.use_map.get(b_tok) {
                     Some(s) => s.clone(),
@@ -5809,15 +5941,24 @@ pub fn parse_ptx_to_cfg(
                 };
                 if !mnem.contains(".global") && !mnem.contains(".shared") {
                     if let Some((pk, poff)) = param_ptr_env.get(&b_ssa).cloned() {
-                        let elem_step = if mnem.contains(".b8") || mnem.contains(".u8") || mnem.contains(".s8") {
-                            1i64
-                        } else if mnem.contains(".b16") || mnem.contains(".u16") || mnem.contains(".s16") {
-                            2i64
-                        } else if mnem.contains(".b64") || mnem.contains(".u64") || mnem.contains(".s64") || mnem.contains(".f64") {
-                            8i64
-                        } else {
-                            4i64
-                        };
+                        let elem_step =
+                            if mnem.contains(".b8") || mnem.contains(".u8") || mnem.contains(".s8")
+                            {
+                                1i64
+                            } else if mnem.contains(".b16")
+                                || mnem.contains(".u16")
+                                || mnem.contains(".s16")
+                            {
+                                2i64
+                            } else if mnem.contains(".b64")
+                                || mnem.contains(".u64")
+                                || mnem.contains(".s64")
+                                || mnem.contains(".f64")
+                            {
+                                8i64
+                            } else {
+                                4i64
+                            };
                         let is_fp = mnem.contains(".f16")
                             || mnem.contains(".bf16")
                             || mnem.contains(".f32")
@@ -5850,7 +5991,9 @@ pub fn parse_ptx_to_cfg(
                                     val: ValueExpr::Const(format!("fp_param:{}", primary)),
                                     uses: collect_uses(&pred_regs),
                                 });
-                            } else if let Some(tkey) = cands.iter().find(|k| contract.tensors.contains_key(*k)) {
+                            } else if let Some(tkey) =
+                                cands.iter().find(|k| contract.tensors.contains_key(*k))
+                            {
                                 let tb = &contract.tensors[tkey];
                                 let pinfo = PtrInfo {
                                     space: "gm".to_string(),
@@ -5902,7 +6045,11 @@ pub fn parse_ptx_to_cfg(
                     }
                     Some(pi) => {
                         if pi.space == "local" {
-                            let all_dsts = if dst_list.is_empty() { vec![dst] } else { dst_list };
+                            let all_dsts = if dst_list.is_empty() {
+                                vec![dst]
+                            } else {
+                                dst_list
+                            };
                             for d_each in all_dsts {
                                 let sym_v = SymExpr::Var(format!("__local_{}", d_each));
                                 sym_preview.insert(d_each.clone(), sym_v.clone());
@@ -5956,7 +6103,11 @@ pub fn parse_ptx_to_cfg(
                             val_uses: Vec::new(),
                         });
                         if pi.space == "smem" && tmem_smem_slots.contains(&pi.buffer) {
-                            let all_dsts = if dst_list.is_empty() { vec![dst] } else { dst_list };
+                            let all_dsts = if dst_list.is_empty() {
+                                vec![dst]
+                            } else {
+                                dst_list
+                            };
                             for d_each in all_dsts {
                                 sym_preview.insert(d_each.clone(), SymExpr::Const(0));
                                 bb_insts.push(CfgInst::AssignSym {
@@ -5967,7 +6118,11 @@ pub fn parse_ptx_to_cfg(
                             }
                             continue;
                         }
-                        let all_dsts = if dst_list.is_empty() { vec![dst] } else { dst_list };
+                        let all_dsts = if dst_list.is_empty() {
+                            vec![dst]
+                        } else {
+                            dst_list
+                        };
                         let n_lanes = (all_dsts.len() as i64).max(1);
                         let lane_step = (width / n_lanes).max(1);
                         let has_idx_dom = contract
@@ -6107,7 +6262,10 @@ pub fn parse_ptx_to_cfg(
                                     val_uses_vec.push(sv.clone());
                                 }
                                 lane_exprs.push(ValueExpr::Var(sv.clone()));
-                            } else if tk.parse::<i64>().is_ok() || tk.starts_with("0f") || tk.starts_with("0F") {
+                            } else if tk.parse::<i64>().is_ok()
+                                || tk.starts_with("0f")
+                                || tk.starts_with("0F")
+                            {
                                 lane_exprs.push(ValueExpr::Const((*tk).to_string()));
                             }
                         }
@@ -6181,9 +6339,7 @@ pub fn parse_ptx_to_cfg(
                 CfgInst::AssignVal { dst, .. } => {
                     val_tainted_regs.insert(dst.clone());
                 }
-                CfgInst::OpaqueCompute {
-                    dst: Some(dst), ..
-                } => {
+                CfgInst::OpaqueCompute { dst: Some(dst), .. } => {
                     val_tainted_regs.insert(dst.clone());
                 }
                 CfgInst::AssignSym { dst, uses, .. } => {
