@@ -40,10 +40,10 @@ All silicon parameters reside exclusively in declarative architecture specificat
 
 ### Option A: Prebuilt Binaries (Zero Dependencies, Bundled Z3)
 
-Download the standalone archive for Linux `x86_64` (`glibc >= 2.35`, Ubuntu 22.04+ / Debian 12+ / openEuler 24.03+) or macOS `arm64` from [GitHub Releases](https://github.com/cunninghamcard-bit/kverify/releases/latest):
+Download the standalone archive for Linux `x86_64` (`glibc >= 2.35`), Linux `aarch64` (Kunpeng / ARM64 servers), or macOS `arm64` from [GitHub Releases](https://github.com/cunninghamcard-bit/kverify/releases/latest):
 
 ```bash
-# Linux x86_64 (replace with aarch64-apple-darwin on Apple Silicon macOS)
+# Target triples: x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin
 curl -fsSL https://github.com/cunninghamcard-bit/kverify/releases/download/v0.1.0/kverify-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
 cd kverify-v0.1.0-x86_64-unknown-linux-gnu
 
