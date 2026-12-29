@@ -38,18 +38,15 @@ All silicon parameters reside exclusively in declarative architecture specificat
 
 ## Quickstart
 
-### Option A: Prebuilt Binaries (Zero Dependencies, Bundled Z3)
+### Option A: `pip` / `uv` Wheel Install (Zero System Dependencies, Bundled Z3 & Silicon Specs)
 
-Download the standalone archive for Linux `x86_64`, Linux `aarch64` (Kunpeng / ARM64 servers), or macOS `arm64` from [GitHub Releases](https://github.com/cunninghamcard-bit/kverify/releases/latest):
+Install the self-contained Python binary wheel into any virtualenv (`x86_64` Linux, Kunpeng/`aarch64` Linux, or Apple Silicon `arm64` macOS — no Rust toolchain or system `libz3` required):
 
 ```bash
-# Target triples: x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin
-curl -fsSL https://github.com/cunninghamcard-bit/kverify/releases/download/v0.1.0/kverify-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-cd kverify-v0.1.0-x86_64-unknown-linux-gnu
+# Install from PyPI (or pass -f https://github.com/cunninghamcard-bit/kverify/releases/expanded_assets/v0.1.0)
+pip install kverify
 
-./kverify check corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.mlir \
-  --contract corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.contract.json \
-  --arch ascend_dav_c220_hivm
+kverify check kernel.mlir --contract kernel.contract.json --arch ascend_dav_c220_hivm
 ```
 
 ### Option B: Build from Source

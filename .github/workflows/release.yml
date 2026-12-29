@@ -5,111 +5,103 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release version label (e.g. v0.1.0)"
-        required: false
-        default: "v0.1.0"
 
 permissions:
   contents: write
 
 jobs:
-  package-linux:
-    name: Package Linux (${{ matrix.target }})
+  build-linux-wheels:
+    name: Build Wheel (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
+      - name: Install Z3 and wheel repair dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libz3-dev z3 libclang-dev pkg-config patchelf
+          sudo apt-get install -y --no-install-recommends libz3-dev libclang-dev pkg-config patchelf
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run test suite and package standalone archive
+      - uses: astral-sh/setup-uv@v4
+      - name: Build self-contained binary wheel with maturin
         run: |
-          VERSION="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            VERSION="${{ inputs.tag }}"
-          fi
-          TARGET="${{ matrix.target }}"
-          PKG="kverify-${VERSION}-${TARGET}"
-
-          RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/lib" cargo build --release -p kverify-cli
-
-          mkdir -p "dist/${PKG}/lib"
-          cp target/release/kverify "dist/${PKG}/kverify"
-          strip "dist/${PKG}/kverify"
-          patchelf --set-rpath '$ORIGIN/lib' "dist/${PKG}/kverify"
-
-          Z3_SO="$(ldd target/release/kverify | awk '/libz3\.so/{print $3}')"
-          NEEDED_Z3="$(ldd target/release/kverify | awk '/libz3\.so/{print $1}')"
-          cp -L "${Z3_SO}" "dist/${PKG}/lib/${NEEDED_Z3}"
-          strip "dist/${PKG}/lib/${NEEDED_Z3}" || true
-
-          cp -r archs corpus README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          echo "ARCHIVE=dist/${PKG}.tar.gz" >> "$GITHUB_ENV"
-          echo "PKG_NAME=${PKG}" >> "$GITHUB_ENV"
-
-      - name: Smoke-test standalone archive after purging system Z3
+          uvx maturin build --release --auditwheel=repair --out dist
+          ls -lh dist/
+      - name: Smoke-test pip wheel in clean venv without system Z3 or archs dir
         run: |
-          sudo apt-get purge -y libz3-dev 'libz3-*' z3
+          sudo apt-get purge -y libz3-dev 'libz3-*' z3 || true
           sudo apt-get autoremove -y
-          mkdir -p /tmp/smoke
-          tar -C /tmp/smoke -xzf "${ARCHIVE}"
-          BIN="/tmp/smoke/${PKG_NAME}/kverify"
-          ldd "${BIN}"
-          "${BIN}" --version
-          "${BIN}" check "/tmp/smoke/${PKG_NAME}/corpus/cann91_bishengir/vadd_hivm_sync_after.mlir" \
-            --contract "/tmp/smoke/${PKG_NAME}/corpus/cann91_bishengir/vadd_hivm.contract.json" \
-            --arch ascend_dav_c220
+          uv venv /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python dist/*.whl
+          WORK="$(pwd)"
+          cd /tmp
+          /tmp/smoke-venv/bin/kverify --version
+          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/vadd_hivm_sync_after.mlir" \
+            --contract "${WORK}/corpus/cann91_bishengir/vadd_hivm.contract.json" \
+            --arch ascend_dav_c220 > /dev/null
           set +e
-          "${BIN}" check "/tmp/smoke/${PKG_NAME}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.mlir" \
-            --contract "/tmp/smoke/${PKG_NAME}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.contract.json" \
-            --arch ascend_dav_c220_hivm
+          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.mlir" \
+            --contract "${WORK}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.contract.json" \
+            --arch ascend_dav_c220_hivm > /dev/null
           RC=$?
           set -e
           test "${RC}" -eq 1
-
       - uses: actions/upload-artifact@v4
         with:
-          name: archive-${{ matrix.target }}
-          path: dist/*.tar.gz
+          name: wheel-linux-${{ matrix.target }}
+          path: dist/*.whl
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish Wheels to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package-linux]
+    needs: [build-linux-wheels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: dist
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
         run: |
-          cd artifacts
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          cd dist
+          sha256sum *.whl > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create or update GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/*.tar.gz
-            artifacts/SHA256SUMS.txt
+            dist/*.whl
+            dist/SHA256SUMS.txt
           body: |
-            Standalone prebuilt binaries with bundled `libz3`, declarative silicon specs (`archs/`), and corpus fixtures (`corpus/`).
+            Self-contained Python binary wheels (`pip` / `uv`, zero runtime dependencies — `libz3` and all declarative `archs/*.toml` silicon specs are bundled directly inside the wheel):
 
-            - **Linux `x86_64`**: `kverify-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz`
-            - **Linux `aarch64`** (Kunpeng 920 / ARM64 servers): `kverify-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz`
-            - **macOS `arm64`** (Apple Silicon): `kverify-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz`
-            - **Checksums**: `SHA256SUMS.txt`
+            ```bash
+            pip install -f https://github.com/cunninghamcard-bit/kverify/releases/expanded_assets/${{ github.ref_name }} kverify
+            kverify check kernel.mlir --contract kernel.contract.json --arch ascend_dav_c220_hivm
+            ```
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-wheels]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true

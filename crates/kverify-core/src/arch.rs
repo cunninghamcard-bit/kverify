@@ -284,6 +284,20 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, String> {
     parse_hardware_spec_str(&text, &path.display().to_string())
 }
 
+fn builtin_arch_toml(arch_id: &str) -> Option<&'static str> {
+    match arch_id {
+        "ascend_dav_c220" => Some(include_str!("../../../archs/ascend_dav_c220.toml")),
+        "ascend_dav_c220_hivm" => Some(include_str!("../../../archs/ascend_dav_c220_hivm.toml")),
+        "ascend_dav_c310" => Some(include_str!("../../../archs/ascend_dav_c310.toml")),
+        "ascend_dav_m200" => Some(include_str!("../../../archs/ascend_dav_m200.toml")),
+        "cuda_sm80" => Some(include_str!("../../../archs/cuda_sm80.toml")),
+        "cuda_sm90a" => Some(include_str!("../../../archs/cuda_sm90a.toml")),
+        "cuda_sm100a" => Some(include_str!("../../../archs/cuda_sm100a.toml")),
+        "cuda_sm120" => Some(include_str!("../../../archs/cuda_sm120.toml")),
+        _ => None,
+    }
+}
+
 pub fn resolve_arch_spec(
     arch_or_path: &str,
     archs_dir: Option<&Path>,
@@ -320,6 +334,9 @@ pub fn resolve_arch_spec(
         if cand.is_file() {
             return load_hardware_spec(&cand);
         }
+    }
+    if let Some(embedded) = builtin_arch_toml(arch_or_path) {
+        return parse_hardware_spec_str(embedded, &format!("builtin:{}.toml", arch_or_path));
     }
     Err(format!(
         "Hardware architecture specification '{}' not found",
