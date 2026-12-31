@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "kverify"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Zero-annotation symbolic silicon safety verifier for CUDA PTX and Ascend NPU (HIVM MLIR / BiSheng LLVM IR) kernels"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }

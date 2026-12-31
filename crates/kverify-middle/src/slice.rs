@@ -19,17 +19,23 @@ pub fn slice_cone_of_influence(
     loops: &LoopForest,
     keep_value_exprs: bool,
 ) -> (CfgProgram, SliceStats) {
-    let mut def_map: BTreeMap<String, DefSite> = BTreeMap::new();
+    let mut def_map: BTreeMap<String, Vec<DefSite>> = BTreeMap::new();
     let mut total_insts = 0usize;
 
     for b in &prog.blocks {
         for (p_idx, phi) in b.phis.iter().enumerate() {
-            def_map.insert(phi.dst.clone(), DefSite::Phi(b.id, p_idx));
+            def_map
+                .entry(phi.dst.clone())
+                .or_insert_with(Vec::new)
+                .push(DefSite::Phi(b.id, p_idx));
         }
         for (i_idx, inst) in b.insts.iter().enumerate() {
             total_insts += 1;
             if let Some(dst) = inst.def_reg() {
-                def_map.insert(dst.to_string(), DefSite::Inst(b.id, i_idx));
+                def_map
+                    .entry(dst.to_string())
+                    .or_insert_with(Vec::new)
+                    .push(DefSite::Inst(b.id, i_idx));
             }
         }
     }
@@ -120,7 +126,7 @@ pub fn slice_cone_of_influence(
         }
 
         while let Some(reg) = reg_queue.pop_front() {
-            if let Some(&site) = def_map.get(&reg) {
+            for &site in def_map.get(&reg).into_iter().flatten() {
                 match site {
                     DefSite::Phi(bb, p_idx) => {
                         if live_phis.insert((bb, p_idx)) {

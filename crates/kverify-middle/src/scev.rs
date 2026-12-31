@@ -1,19 +1,21 @@
+use kverify_ir::expr::collect_bool_vars;
 use std::collections::{BTreeMap, BTreeSet};
 
-use kverify_ir::cfg::{BlockId, CfgInst, CfgProgram, PtrInfo, Terminator};
+use kverify_ir::cfg::{BlockId, CfgInst, CfgProgram, MemKind, PtrInfo, SyncKind, Terminator};
 use kverify_ir::dom::{
     compute_dominators, compute_post_dominators, DominatorTree, PostDominatorTree,
 };
 use kverify_ir::expr::{
     collect_sym_vars, collect_unknowns_bool, collect_unknowns_sym, collect_unknowns_val,
-    eval_const_sym, subst_sym, BoolExpr, CmpOp, SymExpr, ValueExpr,
+    eval_const_bool, eval_const_sym, subst_bool, subst_sym, subst_val, BoolExpr, CmpOp, SymExpr,
+    ValueExpr,
 };
 
 use crate::egraph::simplify_sym_via_egraph;
 use crate::loops::{analyze_loops, LoopForest, NaturalLoop};
 use crate::model::{
     AnalyzedKernel, LoopDimension, LoweredCastObligation, LoweredLifecycleOp, LoweredMemOp,
-    LoweredSyncOp, PhaseTag,
+    LoweredSyncOp, LoweredValOp, PhaseTag,
 };
 use crate::slice::slice_cone_of_influence;
 
@@ -64,8 +66,15 @@ fn is_provably_nonneg_sym(e: &SymExpr) -> bool {
         | SymExpr::BitXor(a, b)
         | SymExpr::BitShl(a, b)
         | SymExpr::BitShr(a, b) => is_provably_nonneg_sym(a) && is_provably_nonneg_sym(b),
-        SymExpr::NarrowCast { signed: false, .. } => true,
-        SymExpr::NarrowCast { expr: inner, .. } => is_provably_nonneg_sym(inner),
+        SymExpr::TruncBits { .. } | SymExpr::ZeroExt { .. } => true,
+        SymExpr::SignExt { expr: inner, bits } => {
+            if (1..=62).contains(bits) {
+                provable_nonneg_upper_bound(inner)
+                    .is_some_and(|ub| ub <= (1i128 << (*bits - 1)) - 1)
+            } else {
+                is_provably_nonneg_sym(inner)
+            }
+        }
         SymExpr::Ite {
             then_val, else_val, ..
         } => is_provably_nonneg_sym(then_val) && is_provably_nonneg_sym(else_val),
@@ -73,28 +82,81 @@ fn is_provably_nonneg_sym(e: &SymExpr) -> bool {
     }
 }
 
+fn provable_nonneg_upper_bound(e: &SymExpr) -> Option<i128> {
+    match e {
+        SymExpr::Const(v) if *v >= 0 => Some(i128::from(*v)),
+        SymExpr::Mod(_, m) if *m > 0 => Some(i128::from(*m - 1)),
+        SymExpr::FloorDiv(n, d) if *d > 0 => Some(provable_nonneg_upper_bound(n)? / i128::from(*d)),
+        SymExpr::CeilDiv(n, d) if *d > 0 => {
+            let un = provable_nonneg_upper_bound(n)?;
+            let di = i128::from(*d);
+            Some(un.checked_add(di - 1)? / di)
+        }
+        SymExpr::Add(a, b) => {
+            provable_nonneg_upper_bound(a)?.checked_add(provable_nonneg_upper_bound(b)?)
+        }
+        SymExpr::Mul(a, b) => {
+            provable_nonneg_upper_bound(a)?.checked_mul(provable_nonneg_upper_bound(b)?)
+        }
+        SymExpr::BitAnd(a, b) => {
+            match (
+                provable_nonneg_upper_bound(a),
+                provable_nonneg_upper_bound(b),
+            ) {
+                (Some(ua), Some(ub)) => Some(ua.min(ub)),
+                (Some(u), None) | (None, Some(u)) => Some(u),
+                (None, None) => None,
+            }
+        }
+        SymExpr::TruncBits { bits, .. } | SymExpr::ZeroExt { bits, .. }
+            if (1..=62).contains(bits) =>
+        {
+            Some((1i128 << *bits) - 1)
+        }
+        SymExpr::SignExt { expr: inner, bits } if (1..=62).contains(bits) => {
+            let ui = provable_nonneg_upper_bound(inner)?;
+            if ui <= (1i128 << (*bits - 1)) - 1 {
+                Some(ui)
+            } else {
+                None
+            }
+        }
+        SymExpr::Ite {
+            then_val, else_val, ..
+        } => {
+            Some(provable_nonneg_upper_bound(then_val)?.max(provable_nonneg_upper_bound(else_val)?))
+        }
+        _ => None,
+    }
+}
+
 fn possible_nonzero_bits_u64(e: &SymExpr) -> Option<u64> {
     if !is_provably_nonneg_sym(e) {
         return None;
     }
-    match e.strip_narrow() {
+    match e {
         SymExpr::Const(v) if *v >= 0 => Some(*v as u64),
         SymExpr::Mod(_, m) if *m > 0 => {
             let cap = (*m as u64).next_power_of_two();
             Some(cap - 1)
         }
+        SymExpr::TruncBits { bits, .. } | SymExpr::ZeroExt { bits, .. }
+            if (1..=63).contains(bits) =>
+        {
+            Some((1u64 << *bits) - 1)
+        }
         SymExpr::FloorDiv(n, d) if is_power_of_two_pos(*d) => {
             let mn = possible_nonzero_bits_u64(n)?;
             Some(mn >> d.unsigned_abs().trailing_zeros())
         }
-        SymExpr::Mul(a, b) => match (a.strip_narrow(), b.strip_narrow()) {
+        SymExpr::Mul(a, b) => match (a.as_ref(), b.as_ref()) {
             (inner, SymExpr::Const(sc)) | (SymExpr::Const(sc), inner) if *sc > 0 => {
                 let tz = sc.unsigned_abs().trailing_zeros().min(63);
                 if is_power_of_two_pos(*sc) {
                     let mi = possible_nonzero_bits_u64(inner).map_or(!0u64, |v| v);
-                    Some(mi.checked_shl(tz).map_or(0, |v| v))
+                    mi.checked_shl(tz)
                 } else {
-                    Some((!0u64).checked_shl(tz).map_or(0, |v| v))
+                    (!0u64).checked_shl(tz)
                 }
             }
             _ => Some(!0u64),
@@ -112,7 +174,7 @@ fn possible_nonzero_bits_u64(e: &SymExpr) -> Option<u64> {
                 } else {
                     !0u64
                 };
-                Some(cap & ((!0u64).checked_shl(tz).map_or(0, |v| v)))
+                Some(cap & (!0u64).checked_shl(tz)?)
             }
         }
         SymExpr::BitAnd(a, b) => match (possible_nonzero_bits_u64(a), possible_nonzero_bits_u64(b))
@@ -131,31 +193,34 @@ fn possible_nonzero_bits_u64(e: &SymExpr) -> Option<u64> {
 }
 
 fn bit_support_mask(e: &SymExpr) -> Option<u32> {
-    match e.strip_narrow() {
-        SymExpr::Const(v) if *v >= 0 && *v < 65536 => Some(*v as u32),
-        SymExpr::Mod(_, m) if is_power_of_two_pos(*m) && *m <= 65536 => Some((*m - 1) as u32),
+    match e {
+        SymExpr::Const(v) if u16::try_from(*v).is_ok() => Some(*v as u32),
+        SymExpr::Mod(_, m) if is_power_of_two_pos(*m) && *m <= i64::from(u16::MAX) + 1 => {
+            Some((*m - 1) as u32)
+        }
+        SymExpr::TruncBits { bits, .. } | SymExpr::ZeroExt { bits, .. } if *bits <= 16 => {
+            Some(((1u32 << *bits) - 1) as u32)
+        }
         SymExpr::Mul(a, b) => {
-            if let (SymExpr::FloorDiv(inner_m, lo), SymExpr::Const(sc)) =
-                (a.strip_narrow(), b.strip_narrow())
-            {
-                if let SymExpr::Mod(_, hi) = inner_m.strip_narrow() {
+            if let (SymExpr::FloorDiv(inner_m, lo), SymExpr::Const(sc)) = (a.as_ref(), b.as_ref()) {
+                if let SymExpr::Mod(_, hi) = inner_m.as_ref() {
                     if *lo == *sc
                         && is_power_of_two_pos(*sc)
                         && is_power_of_two_pos(*hi)
-                        && *hi <= 65536
+                        && *hi <= i64::from(u16::MAX) + 1
                         && *hi > *lo
                     {
                         return Some((*hi - *lo) as u32);
                     }
                 }
             }
-            match (a.strip_narrow(), b.strip_narrow()) {
+            match (a.as_ref(), b.as_ref()) {
                 (inner, SymExpr::Const(sc)) | (SymExpr::Const(sc), inner)
-                    if is_power_of_two_pos(*sc) && *sc < 65536 =>
+                    if is_power_of_two_pos(*sc) && u16::try_from(*sc).is_ok() =>
                 {
                     bit_support_mask(inner).and_then(|m| {
                         let scaled = (m as u64).saturating_mul(*sc as u64);
-                        if scaled < 65536 {
+                        if u16::try_from(scaled).is_ok() {
                             Some(scaled as u32)
                         } else {
                             None
@@ -195,7 +260,7 @@ fn decompose_pos_bitmask(expr_part: &SymExpr, mask: i64) -> Option<SymExpr> {
     if ((mask + 1) & mask) == 0 {
         return Some(SymExpr::Mod(Box::new(expr_part.clone()), mask + 1));
     }
-    let stripped = expr_part.strip_narrow();
+    let stripped = expr_part;
     if let SymExpr::Mul(inner_e, scale_box) = stripped {
         if let SymExpr::Const(scale) = **scale_box {
             if is_power_of_two_pos(scale) && mask % scale == 0 {
@@ -252,17 +317,58 @@ fn decompose_pos_bitmask(expr_part: &SymExpr, mask: i64) -> Option<SymExpr> {
     Some(acc)
 }
 
-fn map_sym_or_zero(m: &BTreeMap<String, SymExpr>, k: &str) -> SymExpr {
-    match m.get(k) {
-        Some(v) => v.clone(),
-        None => SymExpr::Const(0),
-    }
-}
-
 fn map_guard_or_true(m: &BTreeMap<BlockId, BoolExpr>, k: BlockId) -> BoolExpr {
     match m.get(&k) {
         Some(g) => g.clone(),
         None => BoolExpr::Lit(true),
+    }
+}
+
+fn strip_same_width_ring_mods(e: &SymExpr, bits: u32) -> (SymExpr, bool) {
+    match e {
+        SymExpr::TruncBits {
+            expr: inner,
+            bits: b,
+        }
+        | SymExpr::ZeroExt {
+            expr: inner,
+            bits: b,
+        }
+        | SymExpr::SignExt {
+            expr: inner,
+            bits: b,
+        } if *b >= bits => {
+            let (si, _) = strip_same_width_ring_mods(inner, bits);
+            (si, true)
+        }
+        SymExpr::Add(a, b) => {
+            let (sa, ca) = strip_same_width_ring_mods(a, bits);
+            let (sb, cb) = strip_same_width_ring_mods(b, bits);
+            if ca || cb {
+                (SymExpr::add(sa, sb), true)
+            } else {
+                (e.clone(), false)
+            }
+        }
+        SymExpr::Sub(a, b) => {
+            let (sa, ca) = strip_same_width_ring_mods(a, bits);
+            let (sb, cb) = strip_same_width_ring_mods(b, bits);
+            if ca || cb {
+                (SymExpr::sub(sa, sb), true)
+            } else {
+                (e.clone(), false)
+            }
+        }
+        SymExpr::Mul(a, b) => {
+            let (sa, ca) = strip_same_width_ring_mods(a, bits);
+            let (sb, cb) = strip_same_width_ring_mods(b, bits);
+            if ca || cb {
+                (SymExpr::mul(sa, sb), true)
+            } else {
+                (e.clone(), false)
+            }
+        }
+        _ => (e.clone(), false),
     }
 }
 
@@ -279,9 +385,10 @@ fn normalize_sym(
         SymExpr::Const(v) => SymExpr::Const(*v),
         SymExpr::Var(name) => {
             if let Some(bound) = ssa_sym.get(name) {
-                if bound != expr {
-                    return normalize_sym(bound, ssa_sym, ssa_bool, depth + 1);
+                if bound == expr {
+                    return expr.clone();
                 }
+                return normalize_sym(bound, ssa_sym, ssa_bool, depth + 1);
             }
             if let Some(b_bound) = ssa_bool.get(name) {
                 let nb = normalize_bool(b_bound, ssa_sym, ssa_bool, depth + 1);
@@ -296,7 +403,7 @@ fn normalize_sym(
                 };
             }
             if name.starts_with('%') && !name.contains("__ssa") {
-                return SymExpr::Const(0);
+                return SymExpr::UnknownVal(format!("Unbound scalar {name}"));
             }
             SymExpr::Var(name.clone())
         }
@@ -304,32 +411,27 @@ fn normalize_sym(
             let nl = normalize_sym(l, ssa_sym, ssa_bool, depth + 1);
             let nr = normalize_sym(r, ssa_sym, ssa_bool, depth + 1);
             fn try_euclid_reconstruct(a: &SymExpr, b: &SymExpr) -> Option<SymExpr> {
-                match (a.strip_narrow(), b.strip_narrow()) {
+                match (a, b) {
+                    (v, SymExpr::Sub(x, y)) if v == y.as_ref() => Some((**x).clone()),
                     (SymExpr::Mul(q_box, c1_box), SymExpr::Mod(x2, k2)) => {
                         if let (SymExpr::FloorDiv(x1, k1), SymExpr::Const(c1)) =
-                            (q_box.strip_narrow(), c1_box.strip_narrow())
+                            (q_box.as_ref(), c1_box.as_ref())
                         {
-                            if k1 == k2 && *c1 == *k1 && x1.strip_narrow() == x2.strip_narrow() {
-                                return Some(x1.strip_narrow().clone());
+                            if k1 == k2 && *c1 == *k1 && x1 == x2 {
+                                return Some((**x1).clone());
                             }
                         }
                         None
                     }
                     (SymExpr::Mul(q_box, d1_box), SymExpr::SymMod(x2, d2_box)) => {
-                        if let SymExpr::SymDiv(x1, dq_box) = q_box.strip_narrow() {
-                            if dq_box.strip_narrow() == d1_box.strip_narrow()
-                                && dq_box.strip_narrow() == d2_box.strip_narrow()
-                                && x1.strip_narrow() == x2.strip_narrow()
-                            {
-                                return Some(x1.strip_narrow().clone());
+                        if let SymExpr::SymDiv(x1, dq_box) = q_box.as_ref() {
+                            if dq_box == d1_box && dq_box == d2_box && x1 == x2 {
+                                return Some((**x1).clone());
                             }
                         }
-                        if let SymExpr::SymDiv(x1, dq_box) = d1_box.strip_narrow() {
-                            if dq_box.strip_narrow() == q_box.strip_narrow()
-                                && dq_box.strip_narrow() == d2_box.strip_narrow()
-                                && x1.strip_narrow() == x2.strip_narrow()
-                            {
-                                return Some(x1.strip_narrow().clone());
+                        if let SymExpr::SymDiv(x1, dq_box) = d1_box.as_ref() {
+                            if dq_box == q_box && dq_box == d2_box && x1 == x2 {
+                                return Some((**x1).clone());
                             }
                         }
                         None
@@ -341,20 +443,13 @@ fn normalize_sym(
                             SymExpr::Mod(x2, k2),
                             SymExpr::Const(c2),
                         ) = (
-                            q_box.strip_narrow(),
-                            c1_box.strip_narrow(),
-                            r_box.strip_narrow(),
-                            c2_box.strip_narrow(),
+                            q_box.as_ref(),
+                            c1_box.as_ref(),
+                            r_box.as_ref(),
+                            c2_box.as_ref(),
                         ) {
-                            if k1 == k2
-                                && *c2 > 0
-                                && *c1 == k1.saturating_mul(*c2)
-                                && x1.strip_narrow() == x2.strip_narrow()
-                            {
-                                return Some(SymExpr::mul(
-                                    x1.strip_narrow().clone(),
-                                    SymExpr::Const(*c2),
-                                ));
+                            if k1 == k2 && *c2 > 0 && k1.checked_mul(*c2) == Some(*c1) && x1 == x2 {
+                                return Some(SymExpr::mul((**x1).clone(), SymExpr::Const(*c2)));
                             }
                         }
                         None
@@ -438,18 +533,17 @@ fn normalize_sym(
         SymExpr::Sub(l, r) => {
             let nl = normalize_sym(l, ssa_sym, ssa_bool, depth + 1);
             let nr = normalize_sym(r, ssa_sym, ssa_bool, depth + 1);
-            if let SymExpr::Mul(a_box, b_box) = nr.strip_narrow() {
-                match (a_box.strip_narrow(), b_box.strip_narrow()) {
+            if let SymExpr::Mul(a_box, b_box) = &nr {
+                match (a_box.as_ref(), b_box.as_ref()) {
                     (SymExpr::FloorDiv(x_div, d), SymExpr::Const(c))
                     | (SymExpr::Const(c), SymExpr::FloorDiv(x_div, d))
-                        if *d > 0 && *c == *d && x_div.strip_narrow() == nl.strip_narrow() =>
+                        if *d > 0 && *c == *d && x_div.as_ref() == &nl =>
                     {
                         return SymExpr::Mod(Box::new(nl), *d);
                     }
                     (SymExpr::SymDiv(x_div, d_div), d_mul)
                     | (d_mul, SymExpr::SymDiv(x_div, d_div))
-                        if d_div.strip_narrow() == d_mul
-                            && x_div.strip_narrow() == nl.strip_narrow() =>
+                        if d_div.as_ref() == d_mul && x_div.as_ref() == &nl =>
                     {
                         return SymExpr::SymMod(Box::new(nl), Box::new(d_mul.clone()));
                     }
@@ -464,10 +558,9 @@ fn normalize_sym(
             match (&nl, &nr) {
                 (SymExpr::Mul(inner_l, inner_c), SymExpr::Const(c2)) => {
                     if let SymExpr::Const(c1) = **inner_c {
-                        return SymExpr::mul(
-                            (**inner_l).clone(),
-                            SymExpr::Const(c1.saturating_mul(*c2)),
-                        );
+                        if let Some(prod) = c1.checked_mul(*c2) {
+                            return SymExpr::mul((**inner_l).clone(), SymExpr::Const(prod));
+                        }
                     }
                     SymExpr::mul(nl, nr)
                 }
@@ -522,25 +615,42 @@ fn normalize_sym(
             }
             SymExpr::Mod(Box::new(nn), *d)
         }
+        SymExpr::SignedDiv(l, r) | SymExpr::SignedRem(l, r) => {
+            let n = normalize_sym(l, ssa_sym, ssa_bool, depth + 1);
+            let d = normalize_sym(r, ssa_sym, ssa_bool, depth + 1);
+            let rem = matches!(expr, SymExpr::SignedRem(..));
+            if is_provably_nonneg_sym(&n) {
+                if let SymExpr::Const(k) = d {
+                    if k > 1 {
+                        return if rem {
+                            SymExpr::Mod(Box::new(n), k)
+                        } else {
+                            SymExpr::FloorDiv(Box::new(n), k)
+                        };
+                    }
+                }
+            }
+            SymExpr::trunc_divmod(n, d, rem)
+        }
         SymExpr::SymDiv(l, r) => {
             let nl = normalize_sym(l, ssa_sym, ssa_bool, depth + 1);
             let nr = normalize_sym(r, ssa_sym, ssa_bool, depth + 1);
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            if let SymExpr::Const(d) = nr.strip_narrow() {
+            if let SymExpr::Const(d) = &nr {
                 if *d <= 0 {
                     return SymExpr::UnknownVal(format!("Non-positive symbolic divisor {}", d));
                 }
                 if *d == 1 {
                     return nl;
                 }
-                if let SymExpr::Const(v) = nl.strip_narrow() {
+                if let SymExpr::Const(v) = &nl {
                     return SymExpr::Const(v.div_euclid(*d));
                 }
                 return SymExpr::FloorDiv(Box::new(nl), *d);
             }
-            if nl.strip_narrow() == nr.strip_narrow() {
+            if nl == nr {
                 return SymExpr::Const(1);
             }
             SymExpr::SymDiv(Box::new(nl), Box::new(nr))
@@ -551,19 +661,19 @@ fn normalize_sym(
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            if let SymExpr::Const(d) = nr.strip_narrow() {
+            if let SymExpr::Const(d) = &nr {
                 if *d <= 0 {
                     return SymExpr::UnknownVal(format!("Non-positive symbolic modulus {}", d));
                 }
                 if *d == 1 {
                     return SymExpr::Const(0);
                 }
-                if let SymExpr::Const(v) = nl.strip_narrow() {
+                if let SymExpr::Const(v) = &nl {
                     return SymExpr::Const(v.rem_euclid(*d));
                 }
                 return SymExpr::Mod(Box::new(nl), *d);
             }
-            if nl.strip_narrow() == nr.strip_narrow() {
+            if nl == nr {
                 return SymExpr::Const(0);
             }
             SymExpr::SymMod(Box::new(nl), Box::new(nr))
@@ -581,13 +691,13 @@ fn normalize_sym(
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            let (expr_part, mask_opt) = match (nl.strip_narrow(), nr.strip_narrow()) {
+            let (expr_part, mask_opt) = match (&nl, &nr) {
                 (_, SymExpr::Const(m)) => (nl.clone(), Some(*m)),
                 (SymExpr::Const(m), _) => (nr.clone(), Some(*m)),
                 _ => (nl.clone(), None),
             };
             if let Some(mask) = mask_opt {
-                if let SymExpr::Const(v) = expr_part.strip_narrow() {
+                if let SymExpr::Const(v) = &expr_part {
                     return SymExpr::Const(*v & mask);
                 }
                 if mask == 0 {
@@ -596,8 +706,22 @@ fn normalize_sym(
                 if mask == -1 {
                     return expr_part;
                 }
-                let is_32bit_narrow = matches!(&expr_part, SymExpr::NarrowCast { bits: 32, .. });
-                if is_32bit_narrow && (0x8000_0000..=0xFFFF_FFFF).contains(&mask) {
+                let is_32bit_narrow = matches!(
+                    &expr_part,
+                    SymExpr::TruncBits {
+                        bits: u32::BITS,
+                        ..
+                    } | SymExpr::ZeroExt {
+                        bits: u32::BITS,
+                        ..
+                    } | SymExpr::SignExt {
+                        bits: u32::BITS,
+                        ..
+                    }
+                );
+                if is_32bit_narrow
+                    && (i64::from(i32::MAX) + 1..=i64::from(u32::MAX)).contains(&mask)
+                {
                     let s32_mask = (mask as u32) as i32 as i64;
                     if s32_mask == -1 {
                         return expr_part;
@@ -639,7 +763,7 @@ fn normalize_sym(
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            match (nl.strip_narrow(), nr.strip_narrow()) {
+            match (&nl, &nr) {
                 (SymExpr::Const(a), SymExpr::Const(b)) => SymExpr::Const(*a | *b),
                 (_, SymExpr::Const(0)) => nl,
                 (SymExpr::Const(0), _) => nr,
@@ -657,14 +781,14 @@ fn normalize_sym(
                         }
                     }
                     if let (SymExpr::Mul(_, sc_box), Some(mr)) = (sl, bit_support_mask(sr)) {
-                        if let SymExpr::Const(sc) = sc_box.strip_narrow() {
+                        if let SymExpr::Const(sc) = sc_box.as_ref() {
                             if is_power_of_two_pos(*sc) && (mr as i64) < *sc {
                                 return SymExpr::add(nl, nr);
                             }
                         }
                     }
                     if let (Some(ml), SymExpr::Mul(_, sc_box)) = (bit_support_mask(sl), sr) {
-                        if let SymExpr::Const(sc) = sc_box.strip_narrow() {
+                        if let SymExpr::Const(sc) = sc_box.as_ref() {
                             if is_power_of_two_pos(*sc) && (ml as i64) < *sc {
                                 return SymExpr::add(nl, nr);
                             }
@@ -680,12 +804,10 @@ fn normalize_sym(
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            let sl = nl.strip_narrow();
-            let sr = nr.strip_narrow();
-            if sl == sr {
+            if nl == nr {
                 return SymExpr::Const(0);
             }
-            match (sl, sr) {
+            match (&nl, &nr) {
                 (SymExpr::Const(a), SymExpr::Const(b)) => SymExpr::Const(*a ^ *b),
                 (_, SymExpr::Const(0)) => nl,
                 (SymExpr::Const(0), _) => nr,
@@ -697,7 +819,7 @@ fn normalize_sym(
                 | (SymExpr::Const(k), SymExpr::Mul(ma, mb))
                     if is_power_of_two_pos(*k) =>
                 {
-                    match (ma.strip_narrow(), mb.strip_narrow()) {
+                    match (ma.as_ref(), mb.as_ref()) {
                         (m @ SymExpr::Mod(_, 2), SymExpr::Const(c))
                         | (SymExpr::Const(c), m @ SymExpr::Mod(_, 2))
                             if *c == *k =>
@@ -709,7 +831,7 @@ fn normalize_sym(
                         }
                         _ => {
                             if let (Some(ml), Some(mr)) =
-                                (bit_support_mask(sl), bit_support_mask(sr))
+                                (bit_support_mask(&nl), bit_support_mask(&nr))
                             {
                                 if (ml & mr) == 0 {
                                     return SymExpr::add(nl, nr);
@@ -719,7 +841,7 @@ fn normalize_sym(
                         }
                     }
                 }
-                _ => {
+                (sl, sr) => {
                     if let (Some(ml), Some(mr)) =
                         (possible_nonzero_bits_u64(sl), possible_nonzero_bits_u64(sr))
                     {
@@ -733,14 +855,14 @@ fn normalize_sym(
                         }
                     }
                     if let (SymExpr::Mul(_, sc_box), Some(mr)) = (sl, bit_support_mask(sr)) {
-                        if let SymExpr::Const(sc) = sc_box.strip_narrow() {
+                        if let SymExpr::Const(sc) = sc_box.as_ref() {
                             if is_power_of_two_pos(*sc) && (mr as i64) < *sc {
                                 return SymExpr::add(nl, nr);
                             }
                         }
                     }
                     if let (Some(ml), SymExpr::Mul(_, sc_box)) = (bit_support_mask(sl), sr) {
-                        if let SymExpr::Const(sc) = sc_box.strip_narrow() {
+                        if let SymExpr::Const(sc) = sc_box.as_ref() {
                             if is_power_of_two_pos(*sc) && (ml as i64) < *sc {
                                 return SymExpr::add(nl, nr);
                             }
@@ -756,14 +878,14 @@ fn normalize_sym(
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            match nr.strip_narrow() {
+            match &nr {
                 SymExpr::Const(0) => nl,
                 SymExpr::Const(sh) if (1..63).contains(sh) => {
                     SymExpr::mul(nl, SymExpr::Const(1i64 << *sh))
                 }
                 SymExpr::Const(sh) if *sh >= 63 => SymExpr::Const(0),
                 _ => {
-                    if *nl.strip_narrow() == SymExpr::Const(0) {
+                    if nl == SymExpr::Const(0) {
                         SymExpr::Const(0)
                     } else {
                         SymExpr::BitShl(Box::new(nl), Box::new(nr))
@@ -777,14 +899,14 @@ fn normalize_sym(
             if let Some(u) = nl.first_unknown().or_else(|| nr.first_unknown()) {
                 return SymExpr::UnknownVal(u.to_string());
             }
-            match nr.strip_narrow() {
+            match &nr {
                 SymExpr::Const(0) => nl,
                 SymExpr::Const(sh) if (1..63).contains(sh) => {
                     SymExpr::FloorDiv(Box::new(nl), 1i64 << *sh)
                 }
                 SymExpr::Const(sh) if *sh >= 63 => SymExpr::Const(0),
                 _ => {
-                    if *nl.strip_narrow() == SymExpr::Const(0) {
+                    if nl == SymExpr::Const(0) {
                         SymExpr::Const(0)
                     } else {
                         SymExpr::BitShr(Box::new(nl), Box::new(nr))
@@ -792,19 +914,66 @@ fn normalize_sym(
                 }
             }
         }
-        SymExpr::NarrowCast {
-            expr: inner,
+        SymExpr::TruncBits { expr: inner, bits } => {
+            let mut ni = normalize_sym(inner, ssa_sym, ssa_bool, depth + 1);
+            if *bits >= 1 {
+                let (stripped, changed) = strip_same_width_ring_mods(&ni, *bits);
+                if changed {
+                    ni = normalize_sym(&stripped, ssa_sym, ssa_bool, depth + 1);
+                }
+            }
+            if (1..=62).contains(bits) {
+                if let Some(ub) = provable_nonneg_upper_bound(&ni) {
+                    if ub <= (1i128 << *bits) - 1 {
+                        return ni;
+                    }
+                }
+            }
+            SymExpr::trunc_bits(ni, *bits)
+        }
+        SymExpr::ZeroExt { expr: inner, bits } => {
+            let mut ni = normalize_sym(inner, ssa_sym, ssa_bool, depth + 1);
+            if *bits >= 1 {
+                let (stripped, changed) = strip_same_width_ring_mods(&ni, *bits);
+                if changed {
+                    ni = normalize_sym(&stripped, ssa_sym, ssa_bool, depth + 1);
+                }
+            }
+            if (1..=62).contains(bits) {
+                if let Some(ub) = provable_nonneg_upper_bound(&ni) {
+                    if ub <= (1i128 << *bits) - 1 {
+                        return ni;
+                    }
+                }
+            }
+            SymExpr::zero_ext(ni, *bits)
+        }
+        SymExpr::SignExt { expr: inner, bits } => {
+            let mut ni = normalize_sym(inner, ssa_sym, ssa_bool, depth + 1);
+            if *bits >= 1 {
+                let (stripped, changed) = strip_same_width_ring_mods(&ni, *bits);
+                if changed {
+                    ni = normalize_sym(&stripped, ssa_sym, ssa_bool, depth + 1);
+                }
+            }
+            if (1..=62).contains(bits) {
+                if let Some(ub) = provable_nonneg_upper_bound(&ni) {
+                    if ub <= (1i128 << (*bits - 1)) - 1 {
+                        return ni;
+                    }
+                }
+            }
+            SymExpr::sign_ext(ni, *bits)
+        }
+        SymExpr::UninterpretedLoad {
+            tensor,
+            index,
             bits,
             signed,
-            site,
-        } => SymExpr::NarrowCast {
-            expr: Box::new(normalize_sym(inner, ssa_sym, ssa_bool, depth + 1)),
+        } => SymExpr::UninterpretedLoad {
+            tensor: tensor.clone(),
             bits: *bits,
             signed: *signed,
-            site: site.clone(),
-        },
-        SymExpr::UninterpretedLoad { tensor, index } => SymExpr::UninterpretedLoad {
-            tensor: tensor.clone(),
             index: Box::new(normalize_sym(index, ssa_sym, ssa_bool, depth + 1)),
         },
         SymExpr::Ite {
@@ -813,30 +982,26 @@ fn normalize_sym(
             else_val,
         } => {
             let nc = normalize_bool(cond, ssa_sym, ssa_bool, depth + 1);
-            let nt = normalize_sym(then_val, ssa_sym, ssa_bool, depth + 1);
-            let ne = normalize_sym(else_val, ssa_sym, ssa_bool, depth + 1);
             match nc {
-                BoolExpr::Lit(true) => nt,
-                BoolExpr::Lit(false) => ne,
+                BoolExpr::Lit(true) => normalize_sym(then_val, ssa_sym, ssa_bool, depth + 1),
+                BoolExpr::Lit(false) => normalize_sym(else_val, ssa_sym, ssa_bool, depth + 1),
                 other => {
+                    let nt = normalize_sym(then_val, ssa_sym, ssa_bool, depth + 1);
+                    let ne = normalize_sym(else_val, ssa_sym, ssa_bool, depth + 1);
                     if nt == ne && other.first_unknown().is_none() {
                         nt
                     } else {
                         if let BoolExpr::Cmp { op, lhs, rhs } = &other {
-                            if rhs.strip_narrow() == &SymExpr::Const(1) {
+                            if rhs.as_ref() == &SymExpr::Const(1) {
                                 if *op == CmpOp::Eq {
-                                    if let SymExpr::SymDiv(num_d, den_d) = ne.strip_narrow() {
-                                        if num_d.strip_narrow() == nt.strip_narrow()
-                                            && den_d.strip_narrow() == lhs.strip_narrow()
-                                        {
+                                    if let SymExpr::SymDiv(num_d, den_d) = &ne {
+                                        if num_d.as_ref() == &nt && den_d == lhs {
                                             return ne;
                                         }
                                     }
                                 } else if *op == CmpOp::Ne {
-                                    if let SymExpr::SymDiv(num_d, den_d) = nt.strip_narrow() {
-                                        if num_d.strip_narrow() == ne.strip_narrow()
-                                            && den_d.strip_narrow() == lhs.strip_narrow()
-                                        {
+                                    if let SymExpr::SymDiv(num_d, den_d) = &nt {
+                                        if num_d.as_ref() == &ne && den_d == lhs {
                                             return nt;
                                         }
                                     }
@@ -881,11 +1046,14 @@ fn normalize_bool(
                     rhs: Box::new(SymExpr::Const(0)),
                 };
             }
-            BoolExpr::Lit(true)
+            BoolExpr::Var(name.clone())
         }
         BoolExpr::Cmp { op, lhs, rhs } => {
             let nl = normalize_sym(lhs, ssa_sym, ssa_bool, depth + 1);
             let nr = normalize_sym(rhs, ssa_sym, ssa_bool, depth + 1);
+            if *op == CmpOp::Lt && nr == SymExpr::Const(0) && is_provably_nonneg_sym(&nl) {
+                return BoolExpr::Lit(false);
+            }
             if let (SymExpr::Const(a), SymExpr::Const(b)) = (&nl, &nr) {
                 let res = match op {
                     CmpOp::Eq => a == b,
@@ -903,6 +1071,17 @@ fn normalize_bool(
                 rhs: Box::new(nr),
             }
         }
+        BoolExpr::FpCmp {
+            op,
+            unordered_true,
+            lhs,
+            rhs,
+        } => BoolExpr::FpCmp {
+            op: *op,
+            unordered_true: *unordered_true,
+            lhs: lhs.clone(),
+            rhs: rhs.clone(),
+        },
         BoolExpr::And(l, r) => BoolExpr::and(
             normalize_bool(l, ssa_sym, ssa_bool, depth + 1),
             normalize_bool(r, ssa_sym, ssa_bool, depth + 1),
@@ -950,10 +1129,23 @@ fn normalize_val(
             }
             ValueExpr::Var(reg.clone())
         }
-        ValueExpr::Const(c) => ValueExpr::Const(c.clone()),
-        ValueExpr::FromInt(se) => ValueExpr::FromInt(normalize_sym(se, ssa_sym, ssa_bool, 0)),
+        ValueExpr::F32(_) | ValueExpr::Bits { .. } => val.clone(),
+        ValueExpr::FromInt(se, bits, signed) => {
+            ValueExpr::FromInt(normalize_sym(se, ssa_sym, ssa_bool, 0), *bits, *signed)
+        }
         ValueExpr::Unary { op, arg } => ValueExpr::Unary {
             op: op.clone(),
+            arg: Box::new(normalize_val(arg, ssa_sym, ssa_bool, ssa_val, depth + 1)),
+        },
+        ValueExpr::Reduce {
+            op,
+            elem_count,
+            topology,
+            arg,
+        } => ValueExpr::Reduce {
+            op: op.clone(),
+            elem_count: *elem_count,
+            topology: *topology,
             arg: Box::new(normalize_val(arg, ssa_sym, ssa_bool, ssa_val, depth + 1)),
         },
         ValueExpr::Binary {
@@ -969,91 +1161,175 @@ fn normalize_val(
         },
         ValueExpr::Select {
             cond,
+            cond_bool,
             then_val,
             else_val,
-        } => ValueExpr::Select {
-            cond: cond.clone(),
-            then_val: Box::new(normalize_val(
-                then_val,
-                ssa_sym,
-                ssa_bool,
-                ssa_val,
-                depth + 1,
-            )),
-            else_val: Box::new(normalize_val(
-                else_val,
-                ssa_sym,
-                ssa_bool,
-                ssa_val,
-                depth + 1,
-            )),
-        },
-    }
-}
-
-fn match_plus_const(expr: &SymExpr, var_name: &str) -> Option<i64> {
-    let stripped = expr.strip_narrow();
-    match stripped {
-        SymExpr::Add(l, r) => match (l.strip_narrow(), r.strip_narrow()) {
-            (SymExpr::Var(v), SymExpr::Const(c)) if v == var_name => Some(*c),
-            (SymExpr::Const(c), SymExpr::Var(v)) if v == var_name => Some(*c),
-            _ => None,
-        },
-        SymExpr::Sub(l, r) => match (l.strip_narrow(), r.strip_narrow()) {
-            (SymExpr::Var(v), SymExpr::Const(c)) if v == var_name => Some(-(*c)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn match_invariant_stride(
-    expr: &SymExpr,
-    var_name: &str,
-    forbidden_vars: &BTreeSet<String>,
-) -> Option<SymExpr> {
-    if let Some(c) = match_plus_const(expr, var_name) {
-        return Some(SymExpr::Const(c));
-    }
-    let (coeff, rest) = extract_linear_iv_coeff_and_rest(expr, var_name)?;
-    if coeff != 1 {
-        return None;
-    }
-    let mut rvars = BTreeSet::new();
-    collect_sym_vars(&rest, &mut rvars);
-    if rvars.iter().any(|v| forbidden_vars.contains(v)) {
-        return None;
-    }
-    Some(rest)
-}
-
-fn match_ring_wrap_modulus(cond: &BoolExpr, var_name: &str) -> Option<(i64, bool)> {
-    match cond {
-        BoolExpr::Cmp { op, lhs, rhs } => {
-            if let (Some(1), SymExpr::Const(s)) =
-                (match_plus_const(lhs, var_name), rhs.strip_narrow())
-            {
-                if *s >= 1 {
-                    match op {
-                        CmpOp::Eq | CmpOp::Ge => return Some((*s, true)),
-                        CmpOp::Lt | CmpOp::Ne => return Some((*s, false)),
-                        _ => {}
-                    }
-                }
+        } => {
+            let resolved_cb = match cond_bool {
+                Some(cb) => Some(Box::new(normalize_bool_with_val(
+                    cb,
+                    ssa_sym,
+                    ssa_bool,
+                    ssa_val,
+                    depth + 1,
+                ))),
+                None => ssa_bool.get(cond).map(|b| {
+                    Box::new(normalize_bool_with_val(
+                        b,
+                        ssa_sym,
+                        ssa_bool,
+                        ssa_val,
+                        depth + 1,
+                    ))
+                }),
+            };
+            let nt = normalize_val(then_val, ssa_sym, ssa_bool, ssa_val, depth + 1);
+            let ne = normalize_val(else_val, ssa_sym, ssa_bool, ssa_val, depth + 1);
+            match resolved_cb.as_deref() {
+                Some(BoolExpr::Lit(true)) => nt,
+                Some(BoolExpr::Lit(false)) => ne,
+                _ => ValueExpr::Select {
+                    cond: cond.clone(),
+                    cond_bool: resolved_cb,
+                    then_val: Box::new(nt),
+                    else_val: Box::new(ne),
+                },
             }
-            if let (SymExpr::Var(v), SymExpr::Const(sm1)) = (lhs.strip_narrow(), rhs.strip_narrow())
-            {
-                if v == var_name && *sm1 >= 0 {
-                    match op {
-                        CmpOp::Eq | CmpOp::Ge => return Some((*sm1 + 1, true)),
-                        CmpOp::Lt => return Some((*sm1 + 1, false)),
-                        _ => {}
-                    }
-                }
-            }
-            None
         }
+    }
+}
+
+fn normalize_bool_with_val(
+    bexpr: &BoolExpr,
+    ssa_sym: &BTreeMap<String, SymExpr>,
+    ssa_bool: &BTreeMap<String, BoolExpr>,
+    ssa_val: &BTreeMap<String, ValueExpr>,
+    depth: usize,
+) -> BoolExpr {
+    if depth > 48 {
+        return bexpr.clone();
+    }
+    let nb = normalize_bool(bexpr, ssa_sym, ssa_bool, 0);
+    rewrite_fpcmp_vals(&nb, ssa_sym, ssa_bool, ssa_val, depth)
+}
+
+fn rewrite_fpcmp_vals(
+    bexpr: &BoolExpr,
+    ssa_sym: &BTreeMap<String, SymExpr>,
+    ssa_bool: &BTreeMap<String, BoolExpr>,
+    ssa_val: &BTreeMap<String, ValueExpr>,
+    depth: usize,
+) -> BoolExpr {
+    match bexpr {
+        BoolExpr::FpCmp {
+            op,
+            unordered_true,
+            lhs,
+            rhs,
+        } => BoolExpr::FpCmp {
+            op: *op,
+            unordered_true: *unordered_true,
+            lhs: Box::new(normalize_val(lhs, ssa_sym, ssa_bool, ssa_val, depth + 1)),
+            rhs: Box::new(normalize_val(rhs, ssa_sym, ssa_bool, ssa_val, depth + 1)),
+        },
+        BoolExpr::And(l, r) => BoolExpr::and(
+            rewrite_fpcmp_vals(l, ssa_sym, ssa_bool, ssa_val, depth),
+            rewrite_fpcmp_vals(r, ssa_sym, ssa_bool, ssa_val, depth),
+        ),
+        BoolExpr::Or(l, r) => BoolExpr::or(
+            rewrite_fpcmp_vals(l, ssa_sym, ssa_bool, ssa_val, depth),
+            rewrite_fpcmp_vals(r, ssa_sym, ssa_bool, ssa_val, depth),
+        ),
+        BoolExpr::Not(a) => BoolExpr::not(rewrite_fpcmp_vals(a, ssa_sym, ssa_bool, ssa_val, depth)),
+        BoolExpr::Xor(l, r) => BoolExpr::Xor(
+            Box::new(rewrite_fpcmp_vals(l, ssa_sym, ssa_bool, ssa_val, depth)),
+            Box::new(rewrite_fpcmp_vals(r, ssa_sym, ssa_bool, ssa_val, depth)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn loop_stay_condition(
+    lp: &NaturalLoop,
+    prog: &CfgProgram,
+    sym: &BTreeMap<String, SymExpr>,
+    predicates: &BTreeMap<String, BoolExpr>,
+) -> Option<(BoolExpr, bool)> {
+    let [latch] = lp.latches.as_slice() else {
+        return None;
+    };
+    let mut exits = lp.body_blocks.iter().filter(|&&bb| {
+        prog.blocks[bb]
+            .term
+            .successors()
+            .iter()
+            .any(|dst| !lp.body_blocks.contains(dst))
+    });
+    let &bb = exits.next()?;
+    if exits.next().is_some() || (bb != *latch && bb != lp.header) {
+        return None;
+    }
+    let Terminator::Branch {
+        cond_reg,
+        cond_expr,
+        then_bb,
+        else_bb,
+    } = &prog.blocks[bb].term
+    else {
+        return None;
+    };
+    let raw = cond_reg
+        .as_ref()
+        .map_or_else(|| cond_expr.clone(), |r| BoolExpr::Var(r.clone()));
+    let cond = normalize_bool(&raw, sym, predicates, 0);
+    match (
+        lp.body_blocks.contains(then_bb),
+        lp.body_blocks.contains(else_bb),
+    ) {
+        (true, false) => Some((cond, bb == *latch)),
+        (false, true) => Some((BoolExpr::not(cond), bb == *latch)),
         _ => None,
+    }
+}
+
+fn closed_linear_phi(
+    back: &SymExpr,
+    initial: &SymExpr,
+    name: &str,
+    iv: &str,
+    forbidden: &BTreeSet<String>,
+) -> Option<SymExpr> {
+    let (update, cast) = match back {
+        SymExpr::TruncBits { expr, bits } | SymExpr::ZeroExt { expr, bits } => {
+            (expr.as_ref(), Some((*bits, false)))
+        }
+        SymExpr::SignExt { expr, bits } => (expr.as_ref(), Some((*bits, true))),
+        _ => (back, None),
+    };
+    let (coefficient, stride) = extract_linear_iv_coeff_and_rest(update, name)?;
+    let mut vars = BTreeSet::new();
+    collect_sym_vars(&stride, &mut vars);
+    if coefficient != 1 || !vars.is_disjoint(forbidden) || stride.first_unknown().is_some() {
+        return None;
+    }
+    let closed = SymExpr::add(initial.clone(), SymExpr::mul(SymExpr::v(iv), stride));
+    let Some((bits, signed)) = cast else {
+        return Some(closed);
+    };
+    let wrap = if signed {
+        SymExpr::sign_ext
+    } else {
+        SymExpr::trunc_bits
+    };
+    let wrapped = wrap(closed, bits);
+    if wrap(initial.clone(), bits) == *initial {
+        Some(wrapped)
+    } else {
+        Some(SymExpr::Ite {
+            cond: Box::new(BoolExpr::cmp(CmpOp::Eq, SymExpr::v(iv), SymExpr::Const(0))),
+            then_val: Box::new(initial.clone()),
+            else_val: Box::new(wrapped),
+        })
     }
 }
 
@@ -1063,30 +1339,25 @@ fn try_build_halving_sequence(
     phi_var: &str,
     iv_name: &str,
 ) -> Option<(SymExpr, i64)> {
-    let init_val = match init_e {
-        SymExpr::Const(v) if *v >= 1 && *v <= 4096 => *v,
-        _ => return None,
-    };
+    let mut cur = eval_const_sym(init_e)?;
+    if cur <= 0 {
+        return None;
+    }
     let mut seq = Vec::new();
-    let mut cur = init_val;
-    while cur >= 1 && seq.len() <= 16 {
+    while cur > 0 {
         seq.push(cur);
-        let next_expr = subst_sym(back_e, phi_var, &SymExpr::Const(cur));
-        let next_val = eval_const_sym(&next_expr)?;
-        if next_val != cur / 2 {
+        let next = eval_const_sym(&subst_sym(back_e, phi_var, &SymExpr::Const(cur)))?;
+        if next != cur / 2 {
             return None;
         }
-        if cur == 1 {
-            break;
-        }
-        cur = next_val;
+        cur = next;
     }
-    if seq.is_empty() {
+    if eval_const_sym(&subst_sym(back_e, phi_var, &SymExpr::Const(0)))? != 0 {
         return None;
     }
     let count = seq.len() as i64;
-    let mut acc = SymExpr::Const(*seq.last()?);
-    for idx in (0..seq.len() - 1).rev() {
+    let mut acc = SymExpr::Const(0);
+    for idx in (0..seq.len()).rev() {
         acc = SymExpr::Ite {
             cond: Box::new(BoolExpr::Cmp {
                 op: CmpOp::Eq,
@@ -1115,57 +1386,22 @@ fn solve_header_phis_for_loop(
         return;
     }
 
-    let mut init_syms: BTreeMap<String, SymExpr> = BTreeMap::new();
-    let mut init_ptrs: BTreeMap<String, PtrInfo> = BTreeMap::new();
-    let mut back_regs: BTreeMap<String, String> = BTreeMap::new();
-
-    for phi in &header_bb.phis {
-        let mut init_r: Option<&str> = None;
-        let mut back_r: Option<&str> = None;
-        for (pred, reg) in &phi.incoming {
-            if lp.body_blocks.contains(pred) {
-                back_r = Some(reg.as_str());
-            } else if init_r.is_none() {
-                init_r = Some(reg.as_str());
-            }
-        }
-        if let Some(ir) = init_r {
-            if let Some(p) = ssa_ptr.get(ir) {
-                init_ptrs.insert(phi.dst.clone(), p.clone());
-                init_syms.insert(phi.dst.clone(), p.byte_offset.clone());
-            } else if let Ok(c_val) = ir.parse::<i64>() {
-                init_syms.insert(phi.dst.clone(), SymExpr::Const(c_val));
-            } else {
-                let resolved = normalize_sym(&SymExpr::Var(ir.to_string()), ssa_sym, ssa_bool, 0);
-                init_syms.insert(phi.dst.clone(), resolved);
-            }
-        } else {
-            init_syms.insert(phi.dst.clone(), SymExpr::Const(0));
-        }
-        if let Some(br) = back_r {
-            back_regs.insert(phi.dst.clone(), br.to_string());
-        }
-    }
-
     let mut probe_sym = ssa_sym.clone();
     let mut probe_bool = ssa_bool.clone();
-    let mut probe_ptr = ssa_ptr.clone();
-    for phi in &header_bb.phis {
-        probe_sym.insert(phi.dst.clone(), SymExpr::Var(phi.dst.clone()));
-        if let Some(ip) = init_ptrs.get(&phi.dst) {
-            probe_ptr.insert(
-                phi.dst.clone(),
-                PtrInfo {
-                    space: ip.space.clone(),
-                    buffer: ip.buffer.clone(),
-                    byte_offset: SymExpr::Var(phi.dst.clone()),
-                    byte_len: ip.byte_len.clone(),
-                    elem_bytes: ip.elem_bytes,
-                },
-            );
+    let mut forbidden = BTreeSet::from([lp.iv_name.clone()]);
+    for &bb in &lp.body_blocks {
+        for phi in &prog.blocks[bb].phis {
+            forbidden.insert(phi.dst.clone());
+            probe_sym.insert(phi.dst.clone(), SymExpr::v(&phi.dst));
         }
+        forbidden.extend(
+            prog.blocks[bb]
+                .insts
+                .iter()
+                .filter_map(CfgInst::def_reg)
+                .map(str::to_owned),
+        );
     }
-
     for &bb in &dom.rpo {
         if !lp.body_blocks.contains(&bb) {
             continue;
@@ -1182,167 +1418,157 @@ fn solve_header_phis_for_loop(
                 }
                 CfgInst::AssignPtr { dst, ptr, .. } => {
                     let noff = normalize_sym(&ptr.byte_offset, &probe_sym, &probe_bool, 0);
-                    probe_ptr.insert(
-                        dst.clone(),
-                        PtrInfo {
-                            space: ptr.space.clone(),
-                            buffer: ptr.buffer.clone(),
-                            byte_offset: noff.clone(),
-                            byte_len: ptr.byte_len.clone(),
-                            elem_bytes: ptr.elem_bytes,
-                        },
-                    );
                     probe_sym.insert(dst.clone(), noff);
+                }
+                CfgInst::OpaqueCompute {
+                    dst: Some(d),
+                    mnemonic,
+                    ..
+                } => {
+                    let tag = format!("Opaque compute '{}' defining '{}'", mnemonic, d);
+                    probe_sym.insert(d.clone(), SymExpr::UnknownVal(tag.clone()));
+                    probe_bool.insert(d.clone(), BoolExpr::UnknownPred(tag));
                 }
                 _ => {}
             }
         }
     }
 
-    let mut solved_ring_slots: BTreeMap<String, (SymExpr, i64)> = BTreeMap::new();
-    let mut forbidden_loop_vars: BTreeSet<String> =
-        header_bb.phis.iter().map(|p| p.dst.clone()).collect();
-    forbidden_loop_vars.insert(lp.iv_name.clone());
-
+    let stay = loop_stay_condition(lp, prog, &probe_sym, &probe_bool);
+    let mut rings = BTreeMap::new();
+    let mut unresolved = Vec::new();
     for phi in &header_bb.phis {
-        let init_e = map_sym_or_zero(&init_syms, &phi.dst);
-        let back_r = match back_regs.get(&phi.dst) {
-            Some(r) => r,
-            None => {
-                ssa_sym.insert(phi.dst.clone(), init_e);
-                continue;
-            }
+        let unknown = || SymExpr::UnknownVal(format!("Unresolved loop recurrence for {}", phi.dst));
+        let incoming = |inside: bool| {
+            let mut regs = phi
+                .incoming
+                .iter()
+                .filter(|(pred, _)| dom.reachable[*pred] && lp.body_blocks.contains(pred) == inside)
+                .map(|(_, r)| r.as_str());
+            let first = regs.next()?;
+            regs.all(|r| r == first).then_some(first)
         };
-        let back_e = if let Ok(cv) = back_r.parse::<i64>() {
-            SymExpr::Const(cv)
+        let (Some(init_reg), Some(back_reg)) = (incoming(false), incoming(true)) else {
+            ssa_sym.insert(phi.dst.clone(), unknown());
+            continue;
+        };
+        let resolve = |reg: &str,
+                       sym: &BTreeMap<String, SymExpr>,
+                       predicates: &BTreeMap<String, BoolExpr>| {
+            reg.parse::<i64>().map_or_else(
+                |_| normalize_sym(&SymExpr::v(reg), sym, predicates, 0),
+                SymExpr::Const,
+            )
+        };
+        let ptr = ssa_ptr.get(init_reg).cloned();
+        let initial = ptr.as_ref().map_or_else(
+            || resolve(init_reg, ssa_sym, ssa_bool),
+            |p| p.byte_offset.clone(),
+        );
+        let back = resolve(back_reg, &probe_sym, &probe_bool);
+        let closed = if back == initial || back == SymExpr::v(&phi.dst) {
+            initial
+        } else if let Some(closed) =
+            closed_linear_phi(&back, &initial, &phi.dst, &lp.iv_name, &forbidden)
+        {
+            closed
+        } else if let Some((sequence, steps)) =
+            try_build_halving_sequence(&initial, &back, &phi.dst, &lp.iv_name)
+        {
+            if let Some((condition @ BoolExpr::Cmp { .. }, latch)) = &stay {
+                let mut vars = BTreeSet::new();
+                collect_bool_vars(condition, &mut vars);
+                if vars.contains(&phi.dst) {
+                    for step in 0..=steps {
+                        let value = subst_sym(&sequence, &lp.iv_name, &SymExpr::Const(step));
+                        match eval_const_bool(&subst_bool(condition, &phi.dst, &value)) {
+                            Some(false) => {
+                                *concrete_trip_override = Some(step + i64::from(*latch));
+                                break;
+                            }
+                            Some(true) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+            sequence
+        } else if let Some(modulus) = ring_period(&initial, &back, &phi.dst) {
+            *ring_mod_out = (*ring_mod_out).max(modulus);
+            rings.insert(phi.dst.clone(), (initial.clone(), modulus));
+            SymExpr::Mod(
+                Box::new(SymExpr::add(initial, SymExpr::v(&lp.iv_name))),
+                modulus,
+            )
         } else {
-            normalize_sym(&SymExpr::Var(back_r.clone()), &probe_sym, &probe_bool, 0)
+            unresolved.push((phi.dst.clone(), initial, back));
+            unknown()
         };
-
-        if back_e == SymExpr::Var(phi.dst.clone()) {
-            ssa_sym.insert(phi.dst.clone(), init_e.clone());
-            if let Some(ip) = init_ptrs.get(&phi.dst) {
-                ssa_ptr.insert(phi.dst.clone(), ip.clone());
-            }
-            continue;
+        if let Some(mut p) = ptr {
+            p.byte_offset = closed.clone();
+            ssa_ptr.insert(phi.dst.clone(), p);
         }
-
-        if let Some(stride_expr) = match_invariant_stride(&back_e, &phi.dst, &forbidden_loop_vars) {
-            let closed = SymExpr::add(
-                init_e,
-                SymExpr::mul(SymExpr::Var(lp.iv_name.clone()), stride_expr),
-            );
-            if let Some(ip) = init_ptrs.get(&phi.dst) {
-                ssa_ptr.insert(
-                    phi.dst.clone(),
-                    PtrInfo {
-                        space: ip.space.clone(),
-                        buffer: ip.buffer.clone(),
-                        byte_offset: closed.clone(),
-                        byte_len: ip.byte_len.clone(),
-                        elem_bytes: ip.elem_bytes,
-                    },
-                );
-            }
-            ssa_sym.insert(phi.dst.clone(), closed);
-            continue;
-        }
-
-        if let Some((halving_ite, steps)) =
-            try_build_halving_sequence(&init_e, &back_e, &phi.dst, &lp.iv_name)
-        {
-            *concrete_trip_override = Some(steps);
-            ssa_sym.insert(phi.dst.clone(), halving_ite);
-            continue;
-        }
-
-        if let SymExpr::Ite {
-            cond,
-            then_val,
-            else_val,
-        } = back_e.strip_narrow()
-        {
-            if let Some((mod_s, wraps_on_true)) = match_ring_wrap_modulus(cond, &phi.dst) {
-                let is_zero_then = then_val.strip_narrow() == &SymExpr::Const(0)
-                    && match_plus_const(else_val, &phi.dst) == Some(1);
-                let is_zero_else = else_val.strip_narrow() == &SymExpr::Const(0)
-                    && match_plus_const(then_val, &phi.dst) == Some(1);
-                if (wraps_on_true && is_zero_then) || (!wraps_on_true && is_zero_else) {
-                    *ring_mod_out = (*ring_mod_out).max(mod_s);
-                    solved_ring_slots.insert(phi.dst.clone(), (init_e.clone(), mod_s));
-                    let closed = SymExpr::Mod(
-                        Box::new(SymExpr::add(init_e, SymExpr::Var(lp.iv_name.clone()))),
-                        mod_s,
-                    );
-                    ssa_sym.insert(phi.dst.clone(), closed);
-                    continue;
-                }
-            }
-        }
+        ssa_sym.insert(phi.dst.clone(), closed);
     }
-
-    for phi in &header_bb.phis {
-        if ssa_sym.contains_key(&phi.dst) {
+    for (dst, initial, back) in unresolved {
+        if !matches!(initial, SymExpr::Const(0 | 1)) || !matches!(back, SymExpr::Ite { .. }) {
             continue;
         }
-        let init_e = map_sym_or_zero(&init_syms, &phi.dst);
-        let back_r = match back_regs.get(&phi.dst) {
-            Some(r) => r,
-            None => {
-                ssa_sym.insert(phi.dst.clone(), init_e);
-                continue;
-            }
-        };
-        let back_e = match probe_sym.get(back_r) {
-            Some(e) => e.clone(),
-            None => SymExpr::Var(back_r.clone()),
-        };
-        let mut matched_phase = false;
-        if let SymExpr::Ite { cond, .. } = back_e.strip_narrow() {
-            for (slot_reg, (slot_init, mod_s)) in &solved_ring_slots {
-                if match_ring_wrap_modulus(cond, slot_reg).is_some() {
-                    let closed_phase = SymExpr::Mod(
-                        Box::new(SymExpr::add(
-                            init_e.clone(),
-                            SymExpr::FloorDiv(
-                                Box::new(SymExpr::add(
-                                    slot_init.clone(),
-                                    SymExpr::Var(lp.iv_name.clone()),
-                                )),
-                                *mod_s,
-                            ),
-                        )),
-                        2,
+        for (slot, (start, period)) in &rings {
+            if (0..*period).all(|i| {
+                (0..=1).all(|phase| {
+                    let next = subst_sym(
+                        &subst_sym(&back, slot, &SymExpr::Const(i)),
+                        &dst,
+                        &SymExpr::Const(phase),
                     );
-                    ssa_sym.insert(phi.dst.clone(), closed_phase);
-                    matched_phase = true;
-                    break;
-                }
-            }
-        }
-        if !matched_phase {
-            if let Some(u) = back_e.first_unknown() {
-                ssa_sym.insert(phi.dst.clone(), SymExpr::UnknownVal(u.to_string()));
-            } else {
-                ssa_sym.insert(phi.dst.clone(), init_e);
+                    eval_const_sym(&next) == Some(phase ^ i64::from(i + 1 == *period))
+                })
+            }) {
+                let wraps = SymExpr::FloorDiv(
+                    Box::new(SymExpr::add(start.clone(), SymExpr::v(&lp.iv_name))),
+                    *period,
+                );
+                ssa_sym.insert(
+                    dst.clone(),
+                    SymExpr::Mod(Box::new(SymExpr::add(initial.clone(), wraps)), 2),
+                );
+                break;
             }
         }
     }
 }
 
+fn ring_period(initial: &SymExpr, back: &SymExpr, name: &str) -> Option<i64> {
+    let SymExpr::Ite { cond, .. } = back else {
+        return None;
+    };
+    let BoolExpr::Cmp { rhs, .. } = cond.as_ref() else {
+        return None;
+    };
+    let bound = eval_const_sym(rhs)?;
+    let init = eval_const_sym(initial)?;
+    [bound, bound.checked_add(1)?].into_iter().find(|&period| {
+        (1..=256).contains(&period)
+            && (0..period).contains(&init)
+            && (0..period).all(|i| {
+                eval_const_sym(&subst_sym(back, name, &SymExpr::Const(i))) == Some((i + 1) % period)
+            })
+    })
+}
+
 fn extract_linear_iv_coeff_and_rest(expr: &SymExpr, iv_name: &str) -> Option<(i64, SymExpr)> {
-    let stripped = expr.strip_narrow();
-    match stripped {
+    match expr {
         SymExpr::Var(v) if v == iv_name => Some((1, SymExpr::Const(0))),
         SymExpr::Const(c) => Some((0, SymExpr::Const(*c))),
-        SymExpr::Mul(l, r) => match (l.strip_narrow(), r.strip_narrow()) {
+        SymExpr::Mul(l, r) => match (l.as_ref(), r.as_ref()) {
             (SymExpr::Var(v), SymExpr::Const(c)) if v == iv_name => Some((*c, SymExpr::Const(0))),
             (SymExpr::Const(c), SymExpr::Var(v)) if v == iv_name => Some((*c, SymExpr::Const(0))),
             _ => {
                 let mut vars = BTreeSet::new();
-                collect_sym_vars(stripped, &mut vars);
+                collect_sym_vars(expr, &mut vars);
                 if !vars.contains(iv_name) {
-                    Some((0, stripped.clone()))
+                    Some((0, expr.clone()))
                 } else {
                     None
                 }
@@ -1351,12 +1577,12 @@ fn extract_linear_iv_coeff_and_rest(expr: &SymExpr, iv_name: &str) -> Option<(i6
         SymExpr::Add(l, r) => {
             let (cl, rl) = extract_linear_iv_coeff_and_rest(l, iv_name)?;
             let (cr, rr) = extract_linear_iv_coeff_and_rest(r, iv_name)?;
-            Some((cl + cr, SymExpr::add(rl, rr)))
+            Some((cl.checked_add(cr)?, SymExpr::add(rl, rr)))
         }
         SymExpr::Sub(l, r) => {
             let (cl, rl) = extract_linear_iv_coeff_and_rest(l, iv_name)?;
             let (cr, rr) = extract_linear_iv_coeff_and_rest(r, iv_name)?;
-            Some((cl - cr, SymExpr::sub(rl, rr)))
+            Some((cl.checked_sub(cr)?, SymExpr::sub(rl, rr)))
         }
         other => {
             let mut vars = BTreeSet::new();
@@ -1376,6 +1602,8 @@ fn infer_trip_count_for_loop(
     ssa_sym: &BTreeMap<String, SymExpr>,
     ssa_bool: &BTreeMap<String, BoolExpr>,
     concrete_override: Option<i64>,
+    entry: &BoolExpr,
+    prove: &mut dyn FnMut(&str, &BoolExpr, &BoolExpr) -> bool,
 ) -> (SymExpr, SymExpr, i64) {
     if let Some(steps) = concrete_override {
         return (SymExpr::Const(0), SymExpr::Const(steps), 1);
@@ -1392,10 +1620,31 @@ fn infer_trip_count_for_loop(
                 } else {
                     SymExpr::CeilDiv(Box::new(span), st)
                 };
+                let trip = match trip.eval_const_i64() {
+                    Some(n) => SymExpr::Const(n.max(0)),
+                    None => SymExpr::Ite {
+                        cond: Box::new(BoolExpr::cmp(CmpOp::Gt, trip.clone(), SymExpr::Const(0))),
+                        then_val: Box::new(trip),
+                        else_val: Box::new(SymExpr::Const(0)),
+                    },
+                };
                 return (nlb, trip, st);
             }
             SymExpr::Const(_) => {}
             other => {
+                let nonpositive = BoolExpr::cmp(CmpOp::Le, other.clone(), SymExpr::Const(0));
+                if !prove(&lp.iv_name, entry, &nonpositive) {
+                    return (
+                        nlb,
+                        SymExpr::UnknownVal("Unproved positive loop stride".into()),
+                        1,
+                    );
+                }
+                let span = SymExpr::Ite {
+                    cond: Box::new(BoolExpr::cmp(CmpOp::Gt, span.clone(), SymExpr::Const(0))),
+                    then_val: Box::new(span),
+                    else_val: Box::new(SymExpr::Const(0)),
+                };
                 let adj = SymExpr::sub(SymExpr::add(span, other.clone()), SymExpr::Const(1));
                 let trip = SymExpr::SymDiv(Box::new(adj), Box::new(other));
                 return (nlb, trip, 1);
@@ -1403,96 +1652,122 @@ fn infer_trip_count_for_loop(
         }
     }
 
-    let mut candidates = lp.latches.clone();
-    if !candidates.contains(&lp.header) {
-        candidates.push(lp.header);
-    }
-
-    for bb in candidates {
-        if let Terminator::Branch {
-            cond_reg,
-            cond_expr,
-            then_bb,
-            else_bb,
-        } = &prog.blocks[bb].term
+    if let Some((BoolExpr::Cmp { op, lhs, rhs }, latch)) =
+        loop_stay_condition(lp, prog, ssa_sym, ssa_bool)
+    {
+        if let Some((trip, stride)) =
+            checked_affine_trip(&lp.iv_name, *lhs, *rhs, op, latch, entry, prove)
         {
-            let raw_c = match cond_reg {
-                Some(r) => BoolExpr::Var(r.clone()),
-                None => cond_expr.clone(),
-            };
-            let stay_cond = if lp.body_blocks.contains(then_bb) && !lp.body_blocks.contains(else_bb)
-            {
-                Some(normalize_bool(&raw_c, ssa_sym, ssa_bool, 0))
-            } else if lp.body_blocks.contains(else_bb) && !lp.body_blocks.contains(then_bb) {
-                Some(BoolExpr::not(normalize_bool(&raw_c, ssa_sym, ssa_bool, 0)))
-            } else {
-                None
-            };
-
-            let mut stay_conjs = Vec::new();
-            if let Some(ref sc) = stay_cond {
-                fn collect_and_leaves<'b>(e: &'b BoolExpr, out: &mut Vec<&'b BoolExpr>) {
-                    match e {
-                        BoolExpr::And(l, r) => {
-                            collect_and_leaves(l, out);
-                            collect_and_leaves(r, out);
-                        }
-                        other => out.push(other),
-                    }
-                }
-                collect_and_leaves(sc, &mut stay_conjs);
-            }
-
-            for conj in stay_conjs {
-                if let BoolExpr::Cmp { op, lhs, rhs } = conj {
-                    if let (Some((c_l, r_l)), Some((c_r, r_r))) = (
-                        extract_linear_iv_coeff_and_rest(lhs, &lp.iv_name),
-                        extract_linear_iv_coeff_and_rest(rhs, &lp.iv_name),
-                    ) {
-                        let raw_diff = c_l - c_r;
-                        if raw_diff != 0 {
-                            let (stride, bound_minus_offset, norm_op) = if raw_diff > 0 {
-                                (raw_diff, SymExpr::sub(r_r, r_l), *op)
-                            } else {
-                                (-raw_diff, SymExpr::sub(r_l, r_r), op.flip())
-                            };
-                            let is_latch = lp.latches.contains(&bb);
-                            match norm_op {
-                                CmpOp::Lt | CmpOp::Ne => {
-                                    let adj = if is_latch {
-                                        SymExpr::add(bound_minus_offset, SymExpr::Const(stride))
-                                    } else {
-                                        bound_minus_offset
-                                    };
-                                    let trip = if stride == 1 {
-                                        adj
-                                    } else if norm_op == CmpOp::Ne {
-                                        SymExpr::FloorDiv(Box::new(adj), stride)
-                                    } else {
-                                        SymExpr::CeilDiv(Box::new(adj), stride)
-                                    };
-                                    return (SymExpr::Const(0), trip, stride);
-                                }
-                                CmpOp::Le => {
-                                    let inc = if is_latch { stride + 1 } else { 1 };
-                                    let adj = SymExpr::add(bound_minus_offset, SymExpr::Const(inc));
-                                    let trip = if stride == 1 {
-                                        adj
-                                    } else {
-                                        SymExpr::CeilDiv(Box::new(adj), stride)
-                                    };
-                                    return (SymExpr::Const(0), trip, stride);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
+            return (SymExpr::Const(0), trip, stride);
         }
     }
+    (
+        SymExpr::Const(0),
+        SymExpr::UnknownVal(format!("Unresolved loop trip count for {}", lp.iv_name)),
+        1,
+    )
+}
 
-    (SymExpr::Const(0), SymExpr::Const(1), 1)
+fn affine_candidate(expr: &SymExpr, iv: &str) -> SymExpr {
+    let mut vars = BTreeSet::new();
+    collect_sym_vars(expr, &mut vars);
+    if !vars.contains(iv) {
+        return expr.clone();
+    }
+    let lift = |v| affine_candidate(v, iv);
+    match expr {
+        SymExpr::SignExt { expr, .. }
+        | SymExpr::TruncBits { expr, .. }
+        | SymExpr::ZeroExt { expr, .. } => lift(expr),
+        SymExpr::Add(a, b) => SymExpr::add(lift(a), lift(b)),
+        SymExpr::Sub(a, b) => SymExpr::sub(lift(a), lift(b)),
+        SymExpr::Mul(a, b) => SymExpr::mul(lift(a), lift(b)),
+        SymExpr::Ite { cond, else_val, .. }
+            if **cond == BoolExpr::cmp(CmpOp::Eq, SymExpr::v(iv), SymExpr::Const(0)) =>
+        {
+            lift(else_val)
+        }
+        _ => expr.clone(),
+    }
+}
+
+fn checked_affine_trip(
+    iv: &str,
+    lhs: SymExpr,
+    rhs: SymExpr,
+    op: CmpOp,
+    latch: bool,
+    entry: &BoolExpr,
+    prove: &mut dyn FnMut(&str, &BoolExpr, &BoolExpr) -> bool,
+) -> Option<(SymExpr, i64)> {
+    let left = affine_candidate(&lhs, iv);
+    let right = affine_candidate(&rhs, iv);
+    let (lc, lr) = extract_linear_iv_coeff_and_rest(&left, iv)?;
+    let (rc, rr) = extract_linear_iv_coeff_and_rest(&right, iv)?;
+    let delta = lc.checked_sub(rc)?;
+    if delta == 0 {
+        return None;
+    }
+    let stride = delta.checked_abs()?;
+    let (mut distance, cmp) = if delta > 0 {
+        (SymExpr::sub(rr, lr), op)
+    } else {
+        (SymExpr::sub(lr, rr), op.flip())
+    };
+    if distance.first_unknown().is_some() {
+        return None;
+    }
+    let zero = SymExpr::Const(0);
+    let mut invalid = BoolExpr::Lit(false);
+    match cmp {
+        CmpOp::Ne => {
+            invalid = BoolExpr::cmp(CmpOp::Lt, distance.clone(), zero.clone());
+            if stride > 1 {
+                invalid = BoolExpr::or(
+                    invalid,
+                    BoolExpr::cmp(
+                        CmpOp::Ne,
+                        SymExpr::Mod(Box::new(distance.clone()), stride),
+                        zero.clone(),
+                    ),
+                );
+            }
+        }
+        CmpOp::Lt => {}
+        CmpOp::Le => distance = SymExpr::add(distance, SymExpr::Const(1)),
+        _ => return None,
+    }
+    let quotient = if stride == 1 {
+        distance
+    } else {
+        SymExpr::CeilDiv(Box::new(distance), stride)
+    };
+    let last = if cmp == CmpOp::Ne {
+        quotient
+    } else {
+        SymExpr::Ite {
+            cond: Box::new(BoolExpr::cmp(CmpOp::Lt, quotient.clone(), zero.clone())),
+            then_val: Box::new(zero.clone()),
+            else_val: Box::new(quotient),
+        }
+    };
+    let changed = |a, b| {
+        if a == b {
+            BoolExpr::Lit(false)
+        } else {
+            BoolExpr::cmp(CmpOp::Ne, a, b)
+        }
+    };
+    let casts = BoolExpr::or(changed(lhs, left), changed(rhs, right));
+    let domain = BoolExpr::and(
+        BoolExpr::cmp(CmpOp::Ge, SymExpr::v(iv), zero),
+        BoolExpr::cmp(CmpOp::Le, SymExpr::v(iv), last.clone()),
+    );
+    invalid = BoolExpr::or(invalid, BoolExpr::and(domain, casts));
+    if invalid != BoolExpr::Lit(false) && !prove(iv, entry, &invalid) {
+        return None;
+    }
+    Some((SymExpr::add(last, SymExpr::Const(i64::from(latch))), stride))
 }
 
 fn detect_expr_stage_modulus(expr: &SymExpr, iv_name: &str, max_mod: &mut i64) {
@@ -1508,6 +1783,8 @@ fn detect_expr_stage_modulus(expr: &SymExpr, iv_name: &str, max_mod: &mut i64) {
         SymExpr::Add(l, r)
         | SymExpr::Sub(l, r)
         | SymExpr::Mul(l, r)
+        | SymExpr::SignedDiv(l, r)
+        | SymExpr::SignedRem(l, r)
         | SymExpr::SymDiv(l, r)
         | SymExpr::SymMod(l, r)
         | SymExpr::BitAnd(l, r)
@@ -1521,7 +1798,9 @@ fn detect_expr_stage_modulus(expr: &SymExpr, iv_name: &str, max_mod: &mut i64) {
         SymExpr::FloorDiv(n, _) | SymExpr::CeilDiv(n, _) | SymExpr::AlignUp(n, _) => {
             detect_expr_stage_modulus(n, iv_name, max_mod);
         }
-        SymExpr::NarrowCast { expr: inner, .. } => {
+        SymExpr::TruncBits { expr: inner, .. }
+        | SymExpr::SignExt { expr: inner, .. }
+        | SymExpr::ZeroExt { expr: inner, .. } => {
             detect_expr_stage_modulus(inner, iv_name, max_mod);
         }
         SymExpr::UninterpretedLoad { index, .. } => {
@@ -1626,13 +1905,9 @@ fn close_exited_ivs_on_edge(
     known_trips: Option<&[SymExpr]>,
 ) -> SymExpr {
     if let Some(trips) = known_trips {
-        for (lp_idx, lp) in loop_forest.loops.iter().enumerate() {
+        for (lp_idx, lp) in loop_forest.loops.iter().enumerate().rev() {
             if lp.body_blocks.contains(&pred_bb) && !lp.body_blocks.contains(&dst_bb) {
-                let exit_val = if pred_bb == lp.header && !lp.latches.contains(&pred_bb) {
-                    trips[lp_idx].clone()
-                } else {
-                    SymExpr::sub(trips[lp_idx].clone(), SymExpr::Const(1))
-                };
+                let exit_val = lp.exit_index(&trips[lp_idx]);
                 expr = subst_sym(&expr, &lp.iv_name, &exit_val);
             }
         }
@@ -1646,9 +1921,9 @@ fn close_inactive_loop_ivs_sym(
     loop_forest: &LoopForest,
     trips: &[SymExpr],
 ) -> SymExpr {
-    for (lp_idx, lp) in loop_forest.loops.iter().enumerate() {
+    for (lp_idx, lp) in loop_forest.loops.iter().enumerate().rev() {
         if !active_loops.contains(&lp_idx) {
-            let exit_val = SymExpr::sub(trips[lp_idx].clone(), SymExpr::Const(1));
+            let exit_val = lp.exit_index(&trips[lp_idx]);
             expr = subst_sym(&expr, &lp.iv_name, &exit_val);
         }
     }
@@ -1661,13 +1936,10 @@ fn close_inactive_loop_ivs_bool(
     loop_forest: &LoopForest,
     trips: &[SymExpr],
 ) -> BoolExpr {
-    for (lp_idx, lp) in loop_forest.loops.iter().enumerate() {
+    for (lp_idx, lp) in loop_forest.loops.iter().enumerate().rev() {
         if !active_loops.contains(&lp_idx) {
-            let exit_val = kverify_ir::expr::subst_bool(
-                &bexpr,
-                &lp.iv_name,
-                &SymExpr::sub(trips[lp_idx].clone(), SymExpr::Const(1)),
-            );
+            let exit_val =
+                kverify_ir::expr::subst_bool(&bexpr, &lp.iv_name, &lp.exit_index(&trips[lp_idx]));
             bexpr = exit_val;
         }
     }
@@ -1808,6 +2080,9 @@ fn run_symbolic_rpo_pass(
                 }
                 let mut cond_arms: Vec<(BoolExpr, SymExpr)> = Vec::new();
                 let mut fallback_arms: Vec<(BoolExpr, SymExpr)> = Vec::new();
+                let mut val_cond_arms: Vec<(BoolExpr, ValueExpr)> = Vec::new();
+                let mut val_fallback_arms: Vec<(BoolExpr, ValueExpr)> = Vec::new();
+                let any_val_incoming = phi.incoming.iter().any(|(_, r)| ssa_val.contains_key(r));
                 for &(pred_bb, ref inc_r) in &phi.incoming {
                     if !dom.reachable[pred_bb] {
                         continue;
@@ -1829,9 +2104,33 @@ fn run_symbolic_rpo_pass(
                         close_exited_ivs_on_edge(raw_e, pred_bb, bb, loop_forest, known_trips);
                     let ne = normalize_sym(&closed_e, &ssa_sym, &ssa_bool, 0);
                     if is_exit || edge_g == BoolExpr::Lit(true) {
-                        fallback_arms.push((edge_g, ne));
+                        fallback_arms.push((edge_g.clone(), ne));
                     } else {
-                        cond_arms.push((edge_g, ne));
+                        cond_arms.push((edge_g.clone(), ne));
+                    }
+                    if any_val_incoming {
+                        let raw_v = normalize_val(
+                            &ValueExpr::Var(inc_r.clone()),
+                            &ssa_sym,
+                            &ssa_bool,
+                            &ssa_val,
+                            0,
+                        );
+                        let closed_v = close_exited_ivs_on_edge_val(
+                            raw_v,
+                            pred_bb,
+                            bb,
+                            loop_forest,
+                            known_trips,
+                        );
+                        let nv = normalize_val(&closed_v, &ssa_sym, &ssa_bool, &ssa_val, 0);
+                        let eg_v =
+                            normalize_bool_with_val(&edge_g, &ssa_sym, &ssa_bool, &ssa_val, 0);
+                        if is_exit || eg_v == BoolExpr::Lit(true) {
+                            val_fallback_arms.push((eg_v, nv));
+                        } else {
+                            val_cond_arms.push((eg_v, nv));
+                        }
                     }
                 }
                 let mut arms = cond_arms;
@@ -1859,6 +2158,30 @@ fn run_symbolic_rpo_pass(
                         };
                     }
                     ssa_sym.insert(phi.dst.clone(), acc);
+                }
+                if any_val_incoming {
+                    let mut varms = val_cond_arms;
+                    varms.extend(val_fallback_arms);
+                    if !varms.is_empty() {
+                        if varms.iter().all(|(_, v)| *v == varms[0].1) {
+                            ssa_val.insert(phi.dst.clone(), varms[0].1.clone());
+                        } else {
+                            let mut vacc = varms[varms.len() - 1].1.clone();
+                            for (eg, ev) in varms[..varms.len() - 1].iter().rev() {
+                                vacc = match eg {
+                                    BoolExpr::Lit(true) => ev.clone(),
+                                    BoolExpr::Lit(false) => vacc,
+                                    cond => ValueExpr::Select {
+                                        cond: format!("phi_guard:{}", phi.dst),
+                                        cond_bool: Some(Box::new(cond.clone())),
+                                        then_val: Box::new(ev.clone()),
+                                        else_val: Box::new(vacc),
+                                    },
+                                };
+                            }
+                            ssa_val.insert(phi.dst.clone(), vacc);
+                        }
+                    }
                 }
             }
         }
@@ -1895,6 +2218,15 @@ fn run_symbolic_rpo_pass(
                     let nv = normalize_val(val, &ssa_sym, &ssa_bool, &ssa_val, 0);
                     ssa_val.insert(dst.clone(), nv);
                 }
+                CfgInst::OpaqueCompute {
+                    dst: Some(d),
+                    mnemonic,
+                    ..
+                } => {
+                    let tag = format!("Opaque compute '{}' defining '{}'", mnemonic, d);
+                    ssa_sym.insert(d.clone(), SymExpr::UnknownVal(tag.clone()));
+                    ssa_bool.insert(d.clone(), BoolExpr::UnknownPred(tag));
+                }
                 _ => {}
             }
         }
@@ -1910,8 +2242,257 @@ fn run_symbolic_rpo_pass(
     )
 }
 
-pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> AnalyzedKernel {
+fn close_exited_ivs_on_edge_val(
+    mut val: ValueExpr,
+    pred_bb: BlockId,
+    dst_bb: BlockId,
+    loop_forest: &LoopForest,
+    known_trips: Option<&[SymExpr]>,
+) -> ValueExpr {
+    if let Some(trips) = known_trips {
+        for (lp_idx, lp) in loop_forest.loops.iter().enumerate().rev() {
+            if lp.body_blocks.contains(&pred_bb) && !lp.body_blocks.contains(&dst_bb) {
+                let exit_val = lp.exit_index(&trips[lp_idx]);
+                val = subst_val(&val, &lp.iv_name, &exit_val);
+            }
+        }
+    }
+    val
+}
+
+fn close_inactive_loop_ivs_val(
+    mut val: ValueExpr,
+    active_loops: &[usize],
+    loop_forest: &LoopForest,
+    trips: &[SymExpr],
+) -> ValueExpr {
+    for (lp_idx, lp) in loop_forest.loops.iter().enumerate().rev() {
+        if !active_loops.contains(&lp_idx) {
+            let exit_val = lp.exit_index(&trips[lp_idx]);
+            val = subst_val(&val, &lp.iv_name, &exit_val);
+        }
+    }
+    val
+}
+
+fn compute_dag_forward_reach(prog: &CfgProgram, loops: &LoopForest) -> Vec<Vec<bool>> {
+    let n = prog.blocks.len();
+    let mut reach = vec![vec![false; n]; n];
+    for u in 0..n {
+        let mut stack = vec![u];
+        while let Some(cur) = stack.pop() {
+            for &succ in &prog.blocks[cur].succs {
+                if succ < n && !loops.is_back_edge(cur, succ) && !reach[u][succ] {
+                    reach[u][succ] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    reach
+}
+
+struct PeerWaitSite {
+    bb: BlockId,
+    inst_idx: usize,
+    active_loops: Vec<usize>,
+    guard: BoolExpr,
+}
+
+fn compute_pre_peer_wait_guard(
+    bb: BlockId,
+    inst_idx: usize,
+    active_loops: &[usize],
+    peer_waits: &[PeerWaitSite],
+    fwd_reach: &[Vec<bool>],
+    loop_forest: &LoopForest,
+    final_trips: &[SymExpr],
+) -> BoolExpr {
+    let mut acc = BoolExpr::Lit(true);
+    for pw in peer_waits {
+        let same_iter_before =
+            (pw.bb == bb && pw.inst_idx < inst_idx) || (pw.bb != bb && fwd_reach[pw.bb][bb]);
+        if same_iter_before {
+            let exited_lp = pw
+                .active_loops
+                .iter()
+                .copied()
+                .find(|lp_i| !active_loops.contains(lp_i));
+            if let Some(lp_prev) = exited_lp {
+                let iv_prev = &loop_forest.loops[lp_prev].iv_name;
+                let zero_trips =
+                    BoolExpr::cmp(CmpOp::Le, final_trips[lp_prev].clone(), SymExpr::Const(0));
+                let mut vars = BTreeSet::new();
+                collect_bool_vars(&pw.guard, &mut vars);
+                let clear = if vars.contains(iv_prev) {
+                    BoolExpr::Lit(false)
+                } else {
+                    BoolExpr::not(pw.guard.clone())
+                };
+                acc = BoolExpr::and(acc, BoolExpr::or(zero_trips, clear));
+            } else {
+                acc = BoolExpr::and(acc, BoolExpr::not(pw.guard.clone()));
+            }
+        }
+        for &lp_shared in active_loops {
+            if pw.active_loops.contains(&lp_shared) {
+                let iv_name = &loop_forest.loops[lp_shared].iv_name;
+                let first_trip =
+                    BoolExpr::cmp(CmpOp::Eq, SymExpr::Var(iv_name.clone()), SymExpr::Const(0));
+                let mut vars = BTreeSet::new();
+                collect_bool_vars(&pw.guard, &mut vars);
+                let not_on_zero = if vars.contains(iv_name) {
+                    BoolExpr::Lit(false)
+                } else {
+                    BoolExpr::not(pw.guard.clone())
+                };
+                acc = BoolExpr::and(acc, BoolExpr::or(first_trip, not_on_zero));
+            }
+        }
+        if acc == BoolExpr::Lit(false) {
+            break;
+        }
+    }
+    close_inactive_loop_ivs_bool(acc, active_loops, loop_forest, final_trips)
+}
+
+pub fn version_global_reads(
+    prog: &mut CfgProgram,
+    contract: &kverify_core::contract::KernelContract,
+    independent: &BTreeSet<usize>,
+) {
+    fn version(expr: &mut ValueExpr, epochs: &BTreeMap<String, usize>, site: usize) {
+        match expr {
+            ValueExpr::Input { tensor, .. } => {
+                if let Some(&epoch) = epochs.get(tensor) {
+                    let tag = if epoch == 0 {
+                        "initial_read".to_string()
+                    } else {
+                        format!("modified_read_{epoch}_{site}")
+                    };
+                    *expr = expr.clone().unary(&tag);
+                }
+            }
+            ValueExpr::Unary { arg, .. } | ValueExpr::Reduce { arg, .. } => {
+                version(arg, epochs, site)
+            }
+            ValueExpr::Binary { lhs, rhs, .. }
+            | ValueExpr::Select {
+                then_val: lhs,
+                else_val: rhs,
+                ..
+            } => {
+                version(lhs, epochs, site);
+                version(rhs, epochs, site);
+            }
+            _ => (),
+        }
+    }
+    prog.recompute_cfg_edges();
+    let dom = compute_dominators(prog);
+    let forest = analyze_loops(prog, &dom);
+    let mut writes = Vec::new();
+    for (pos, &bb) in dom.rpo.iter().enumerate() {
+        for (i, inst) in prog.blocks[bb].insts.iter().enumerate() {
+            match inst {
+                CfgInst::MemAccess {
+                    space,
+                    buffer,
+                    kind: MemKind::Write | MemKind::AtomicRmw,
+                    op_id,
+                    ..
+                } if space == "gm" => writes.push((pos, bb, i, buffer.clone(), *op_id)),
+                CfgInst::LifecycleEvent {
+                    kind: kverify_ir::cfg::LifecycleKind::TmaTensorWrite,
+                    target,
+                    op_id,
+                    ..
+                } => writes.push((pos, bb, i, target.clone(), *op_id)),
+                _ => (),
+            }
+        }
+    }
+    let mut predecessors = vec![BTreeSet::new(); prog.blocks.len()];
+    for &bb in &dom.rpo {
+        for &p in &prog.blocks[bb].preds {
+            if !forest.is_back_edge(p, bb) {
+                let previous = predecessors[p].clone();
+                predecessors[bb].extend(previous);
+                predecessors[bb].insert(p);
+            }
+        }
+    }
+    let mut site = 0;
+    for (pos, &bb) in dom.rpo.iter().enumerate() {
+        let mut epochs = BTreeMap::new();
+        for (name, t) in &contract.tensors {
+            if t.access != "read_only" {
+                epochs.insert(name.clone(), usize::from(t.access == "write_only"));
+            }
+        }
+        for (p, b, _, name, id) in &writes {
+            if (*p < pos && predecessors[bb].contains(b))
+                || !independent.contains(id)
+                    && forest
+                        .loops
+                        .iter()
+                        .any(|l| l.body_blocks.contains(b) && l.body_blocks.contains(&bb))
+                || contract
+                    .tensors
+                    .get(name)
+                    .is_some_and(|t| t.access == "read_only")
+            {
+                epochs.insert(name.clone(), id + 1);
+            }
+        }
+        for (i, inst) in prog.blocks[bb].insts.iter_mut().enumerate() {
+            site += 1;
+            match inst {
+                CfgInst::AssignVal { val, .. }
+                | CfgInst::MemAccess {
+                    value_expr: Some(val),
+                    ..
+                } => version(val, &epochs, site),
+                _ => (),
+            }
+            for (_, _, _, name, id) in writes.iter().filter(|(_, b, j, _, _)| *b == bb && *j == i) {
+                epochs.insert(name.clone(), id + 1);
+            }
+        }
+    }
+}
+
+pub fn analyze_program(
+    raw_prog: &CfgProgram,
+    keep_value_exprs: bool,
+    prove: &mut dyn FnMut(&str, &BoolExpr, &BoolExpr) -> bool,
+) -> AnalyzedKernel {
+    let written_tensors: BTreeSet<_> = raw_prog
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst {
+            CfgInst::MemAccess {
+                space,
+                kind: MemKind::Write | MemKind::AtomicRmw,
+                buffer,
+                ..
+            } if space == "gm" => Some(buffer),
+            _ => None,
+        })
+        .collect();
     let mut prog = raw_prog.clone();
+    for inst in prog.blocks.iter_mut().flat_map(|bb| &mut bb.insts) {
+        if let CfgInst::AssignSym { expr, .. } = inst {
+            if let SymExpr::UninterpretedLoad { tensor, .. } = expr {
+                if written_tensors.contains(&*tensor) {
+                    *expr = SymExpr::UnknownVal(format!(
+                        "Unresolved integer read from modified tensor {tensor}"
+                    ));
+                }
+            }
+        }
+    }
     prog.recompute_cfg_edges();
     let dom = compute_dominators(&prog);
     let pdom = compute_post_dominators(&prog);
@@ -1922,35 +2503,42 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
 
     let (p1_sym, p1_bool, _, _, _, p1_overrides) =
         run_symbolic_rpo_pass(&sliced_prog, &dom, &pdom, &loop_forest, None);
+    let p1_guards =
+        compute_block_guards(&sliced_prog, &dom, &pdom, &loop_forest, &p1_sym, &p1_bool);
     let mut prelim_trips: Vec<SymExpr> = Vec::with_capacity(loop_forest.loops.len());
     for (idx, lp) in loop_forest.loops.iter().enumerate() {
-        let (_, trip, _) =
-            infer_trip_count_for_loop(lp, &sliced_prog, &p1_sym, &p1_bool, p1_overrides[idx]);
+        let (_, trip, _) = infer_trip_count_for_loop(
+            lp,
+            &sliced_prog,
+            &p1_sym,
+            &p1_bool,
+            p1_overrides[idx],
+            &p1_guards[&lp.header],
+            prove,
+        );
         prelim_trips.push(trip);
     }
 
     let (ssa_sym, ssa_bool, _ssa_ptr, ssa_val, mut loop_stage_mods, loop_trip_overrides) =
-        if loop_forest.loops.is_empty() {
-            run_symbolic_rpo_pass(&sliced_prog, &dom, &pdom, &loop_forest, None)
-        } else {
-            run_symbolic_rpo_pass(&sliced_prog, &dom, &pdom, &loop_forest, Some(&prelim_trips))
-        };
-
+        run_symbolic_rpo_pass(&sliced_prog, &dom, &pdom, &loop_forest, Some(&prelim_trips));
+    let block_guards =
+        compute_block_guards(&sliced_prog, &dom, &pdom, &loop_forest, &ssa_sym, &ssa_bool);
     let mut unsupported_reasons: Vec<String> = Vec::new();
-    let mut final_trips: Vec<SymExpr> = Vec::with_capacity(loop_forest.loops.len());
+    let mut final_trips = Vec::with_capacity(loop_forest.loops.len());
+    let mut bounds = Vec::with_capacity(loop_forest.loops.len());
     for (idx, lp) in loop_forest.loops.iter().enumerate() {
-        let (_, trip, _) = infer_trip_count_for_loop(
+        let (lb, trip, step) = infer_trip_count_for_loop(
             lp,
             &sliced_prog,
             &ssa_sym,
             &ssa_bool,
             loop_trip_overrides[idx],
+            &block_guards[&lp.header],
+            prove,
         );
         final_trips.push(trip);
+        bounds.push((lb, step));
     }
-
-    let block_guards =
-        compute_block_guards(&sliced_prog, &dom, &pdom, &loop_forest, &ssa_sym, &ssa_bool);
 
     let rpo_index: BTreeMap<BlockId, usize> =
         dom.rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
@@ -1959,13 +2547,84 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
         .first()
         .and_then(|lp| rpo_index.get(&lp.header).copied());
 
+    let expanded_headers: BTreeSet<_> = loop_forest
+        .loops
+        .iter()
+        .enumerate()
+        .filter_map(|(id, lp)| {
+            (lp.pre_test
+                && sliced_prog.blocks[lp.header].insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        CfgInst::MemAccess { .. }
+                            | CfgInst::CastCheck { .. }
+                            | CfgInst::AssignVal { .. }
+                            | CfgInst::SyncEvent { .. }
+                            | CfgInst::LifecycleEvent { .. }
+                    )
+                }))
+            .then_some(id)
+        })
+        .collect();
+    let fwd_reach = compute_dag_forward_reach(&sliced_prog, &loop_forest);
+    let mut peer_waits: Vec<PeerWaitSite> = Vec::new();
+    let mut has_unresolved_peer_sync = false;
+    for &bb in &dom.rpo {
+        let active_loops = match loop_forest.block_loops.get(&bb) {
+            Some(v) => v.clone(),
+            None => Vec::new(),
+        };
+        let mut bb_guard = map_guard_or_true(&block_guards, bb);
+        for &id in &active_loops {
+            let lp = &loop_forest.loops[id];
+            if expanded_headers.contains(&id) && lp.header != bb {
+                bb_guard = BoolExpr::and(
+                    bb_guard,
+                    BoolExpr::cmp(CmpOp::Lt, SymExpr::v(&lp.iv_name), final_trips[id].clone()),
+                );
+            }
+        }
+        if bb_guard == BoolExpr::Lit(false) {
+            continue;
+        }
+        for (inst_idx, inst) in sliced_prog.blocks[bb].insts.iter().enumerate() {
+            if let CfgInst::SyncEvent {
+                kind, inst_guard, ..
+            } = inst
+            {
+                if matches!(
+                    kind,
+                    SyncKind::UnresolvedPeerWait | SyncKind::UnresolvedPeerSignal
+                ) {
+                    has_unresolved_peer_sync = true;
+                }
+                if *kind == SyncKind::UnresolvedPeerWait {
+                    let ig = normalize_bool(inst_guard, &ssa_sym, &ssa_bool, 0);
+                    peer_waits.push(PeerWaitSite {
+                        bb,
+                        inst_idx,
+                        active_loops: active_loops.clone(),
+                        guard: close_inactive_loop_ivs_bool(
+                            BoolExpr::and(bb_guard.clone(), ig),
+                            &active_loops,
+                            &loop_forest,
+                            &final_trips,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     let mut mem_ops: Vec<LoweredMemOp> = Vec::new();
     let mut sync_ops: Vec<LoweredSyncOp> = Vec::new();
     let mut lifecycle_ops: Vec<LoweredLifecycleOp> = Vec::new();
     let mut cast_obligations: Vec<LoweredCastObligation> = Vec::new();
+    let mut val_ops: Vec<LoweredValOp> = Vec::new();
     let mut uses_global_barrier = false;
     let mut prologue_signals = 0i64;
     let mut epilogue_waits = 0i64;
+    let mut seq_counter = 0usize;
 
     for &bb in &dom.rpo {
         let active_loops = match loop_forest.block_loops.get(&bb) {
@@ -1988,12 +2647,34 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
             PhaseTag::StraightLine
         };
 
-        let bb_guard = map_guard_or_true(&block_guards, bb);
+        let mut bb_guard = map_guard_or_true(&block_guards, bb);
+        for &id in &active_loops {
+            let lp = &loop_forest.loops[id];
+            if expanded_headers.contains(&id) && lp.header != bb {
+                bb_guard = BoolExpr::and(
+                    bb_guard,
+                    BoolExpr::cmp(CmpOp::Lt, SymExpr::v(&lp.iv_name), final_trips[id].clone()),
+                );
+            }
+        }
         if bb_guard == BoolExpr::Lit(false) {
             continue;
         }
 
-        for inst in &sliced_prog.blocks[bb].insts {
+        for (inst_idx, inst) in sliced_prog.blocks[bb].insts.iter().enumerate() {
+            let pre_peer_wait_guard = if peer_waits.is_empty() {
+                BoolExpr::Lit(true)
+            } else {
+                compute_pre_peer_wait_guard(
+                    bb,
+                    inst_idx,
+                    &active_loops,
+                    &peer_waits,
+                    &fwd_reach,
+                    &loop_forest,
+                    &final_trips,
+                )
+            };
             match inst {
                 CfgInst::CastCheck {
                     site,
@@ -2003,6 +2684,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                     inst_guard,
                     ..
                 } => {
+                    seq_counter += 1;
                     let ne = close_inactive_loop_ivs_sym(
                         normalize_sym(expr, &ssa_sym, &ssa_bool, 0),
                         &active_loops,
@@ -2017,12 +2699,40 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         &final_trips,
                     );
                     cast_obligations.push(LoweredCastObligation {
+                        seq_order: seq_counter,
+                        block_id: bb,
                         site: site.clone(),
                         expr: ne,
                         bits: *bits,
                         signed: *signed,
                         guard: full_g,
+                        pre_peer_wait_guard,
                         active_loops: active_loops.clone(),
+                    });
+                }
+                CfgInst::AssignVal { dst, val, .. } if keep_value_exprs => {
+                    seq_counter += 1;
+                    let nv = close_inactive_loop_ivs_val(
+                        normalize_val(val, &ssa_sym, &ssa_bool, &ssa_val, 0),
+                        &active_loops,
+                        &loop_forest,
+                        &final_trips,
+                    );
+                    let full_g = close_inactive_loop_ivs_bool(
+                        normalize_bool_with_val(&bb_guard, &ssa_sym, &ssa_bool, &ssa_val, 0),
+                        &active_loops,
+                        &loop_forest,
+                        &final_trips,
+                    );
+                    val_ops.push(LoweredValOp {
+                        seq_order: seq_counter,
+                        block_id: bb,
+                        phase,
+                        active_loops: active_loops.clone(),
+                        dst: dst.clone(),
+                        guard: full_g,
+                        pre_peer_wait_guard,
+                        value_expr: nv,
                     });
                 }
                 CfgInst::MemAccess {
@@ -2042,6 +2752,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                     value_expr,
                     ..
                 } => {
+                    seq_counter += 1;
                     let n_llo = simplify_sym_via_egraph(&close_inactive_loop_ivs_sym(
                         normalize_sym(logical_lo, &ssa_sym, &ssa_bool, 0),
                         &active_loops,
@@ -2078,15 +2789,23 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         detect_expr_stage_modulus(&n_plo, iv_n, &mut loop_stage_mods[lp_i]);
                     }
                     let n_val = if keep_value_exprs {
-                        value_expr
-                            .as_ref()
-                            .map(|ve| normalize_val(ve, &ssa_sym, &ssa_bool, &ssa_val, 0))
-                    } else if matches!(value_expr, Some(ValueExpr::Const(_))) {
+                        value_expr.as_ref().map(|ve| {
+                            close_inactive_loop_ivs_val(
+                                normalize_val(ve, &ssa_sym, &ssa_bool, &ssa_val, 0),
+                                &active_loops,
+                                &loop_forest,
+                                &final_trips,
+                            )
+                        })
+                    } else if *kind == kverify_ir::cfg::MemKind::AtomicRmw
+                        || matches!(value_expr, Some(ValueExpr::F32(_) | ValueExpr::Bits { .. }))
+                    {
                         value_expr.clone()
                     } else {
                         None
                     };
                     mem_ops.push(LoweredMemOp {
+                        seq_order: seq_counter,
                         op_id: *op_id,
                         block_id: bb,
                         phase,
@@ -2101,6 +2820,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         physical_hi: n_phi,
                         alignment_req: *alignment_req,
                         guard: full_g,
+                        pre_peer_wait_guard,
                         dcci_covered: *dcci_covered,
                         proxy_fenced: *proxy_fenced,
                         value_expr: n_val,
@@ -2120,23 +2840,30 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                     inst_guard,
                     ..
                 } => {
+                    seq_counter += 1;
                     let ig = normalize_bool(inst_guard, &ssa_sym, &ssa_bool, 0);
-                    let n_slot = slot_index
-                        .as_ref()
-                        .map(|si| normalize_sym(si, &ssa_sym, &ssa_bool, 0));
+                    let n_slot = slot_index.as_ref().map(|si| {
+                        close_inactive_loop_ivs_sym(
+                            normalize_sym(si, &ssa_sym, &ssa_bool, 0),
+                            &active_loops,
+                            &loop_forest,
+                            &final_trips,
+                        )
+                    });
                     if let Some(ref si_e) = n_slot {
                         for &lp_i in &active_loops {
                             let iv_n = &loop_forest.loops[lp_i].iv_name;
                             detect_expr_stage_modulus(si_e, iv_n, &mut loop_stage_mods[lp_i]);
                         }
                     }
-                    if phase == PhaseTag::Prologue && *kind == kverify_ir::cfg::SyncKind::Signal {
+                    if phase == PhaseTag::Prologue && *kind == SyncKind::Signal {
                         prologue_signals += 1;
                     }
-                    if phase == PhaseTag::Epilogue && *kind == kverify_ir::cfg::SyncKind::Wait {
+                    if phase == PhaseTag::Epilogue && *kind == SyncKind::Wait {
                         epilogue_waits += 1;
                     }
                     sync_ops.push(LoweredSyncOp {
+                        seq_order: seq_counter,
                         op_id: *op_id,
                         block_id: bb,
                         phase,
@@ -2150,7 +2877,13 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         flag_id: *flag_id,
                         mode_id: *mode_id,
                         step_lag: *explicit_lag,
-                        guard: BoolExpr::and(bb_guard.clone(), ig),
+                        guard: close_inactive_loop_ivs_bool(
+                            BoolExpr::and(bb_guard.clone(), ig),
+                            &active_loops,
+                            &loop_forest,
+                            &final_trips,
+                        ),
+                        pre_peer_wait_guard,
                     });
                 }
                 CfgInst::LifecycleEvent {
@@ -2165,6 +2898,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                     inst_guard,
                     ..
                 } => {
+                    seq_counter += 1;
                     let ig = normalize_bool(inst_guard, &ssa_sym, &ssa_bool, 0);
                     let full_g = close_inactive_loop_ivs_bool(
                         BoolExpr::and(bb_guard.clone(), ig),
@@ -2189,6 +2923,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         )
                     });
                     lifecycle_ops.push(LoweredLifecycleOp {
+                        seq_order: seq_counter,
                         op_id: *op_id,
                         block_id: bb,
                         phase,
@@ -2201,6 +2936,7 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         byte_len: n_len,
                         mode_id: *mode_id,
                         guard: full_g,
+                        pre_peer_wait_guard,
                     });
                 }
                 CfgInst::GlobalBarrier => {
@@ -2213,6 +2949,20 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
                         unsupported_reasons.push(reason.clone());
                     }
                 }
+                CfgInst::OpaqueCompute {
+                    dst: None,
+                    mnemonic,
+                    ..
+                } => {
+                    collect_unknowns_bool(&bb_guard, &mut unsupported_reasons);
+                    let reason = format!(
+                        "Opaque side-effecting instruction '{}' in active slice",
+                        mnemonic
+                    );
+                    if !unsupported_reasons.contains(&reason) {
+                        unsupported_reasons.push(reason);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2220,13 +2970,8 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
 
     let mut loops: Vec<LoopDimension> = Vec::with_capacity(loop_forest.loops.len());
     for (idx, lp) in loop_forest.loops.iter().enumerate() {
-        let (lb, trip, step) = infer_trip_count_for_loop(
-            lp,
-            &sliced_prog,
-            &ssa_sym,
-            &ssa_bool,
-            loop_trip_overrides[idx],
-        );
+        let (lb, step) = bounds[idx].clone();
+        let trip = final_trips[idx].clone();
         let stage_mod = loop_stage_mods[idx].max(1);
         loops.push(LoopDimension {
             loop_idx: idx,
@@ -2235,7 +2980,11 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
             parent_loop: lp.parent,
             iv_name: lp.iv_name.clone(),
             lower_bound: lb,
-            trip_count: trip,
+            trip_count: if expanded_headers.contains(&idx) {
+                SymExpr::add(trip, SymExpr::Const(1))
+            } else {
+                trip
+            },
             step,
             stage_modulus: stage_mod,
             body_blocks: lp.body_blocks.clone(),
@@ -2300,6 +3049,13 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
             live_loops.insert(lp_i);
         }
     }
+    for vop in &val_ops {
+        collect_unknowns_bool(&vop.guard, &mut unsupported_reasons);
+        collect_unknowns_val(&vop.value_expr, &mut unsupported_reasons);
+        for &lp_i in &vop.active_loops {
+            live_loops.insert(lp_i);
+        }
+    }
     if !loops.is_empty() && (!sync_ops.is_empty() || keep_value_exprs) {
         live_loops.insert(0);
     }
@@ -2322,6 +3078,8 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
         name: sliced_prog.name.clone(),
         frontend: sliced_prog.frontend.clone(),
         units_used: sliced_prog.units_used.clone(),
+        abi_bindings: sliced_prog.abi_bindings.clone(),
+        launch_reqs: sliced_prog.launch_reqs.clone(),
         loops,
         prologue_peel_depth: prologue_signals,
         epilogue_drain_depth: epilogue_waits,
@@ -2329,7 +3087,9 @@ pub fn analyze_program(raw_prog: &CfgProgram, keep_value_exprs: bool) -> Analyze
         sync_ops,
         lifecycle_ops,
         cast_obligations,
+        val_ops,
         uses_global_barrier,
+        has_unresolved_peer_sync,
         unsupported_reasons,
         slice_stats,
     }

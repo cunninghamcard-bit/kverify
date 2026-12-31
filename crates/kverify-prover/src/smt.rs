@@ -8,7 +8,23 @@ use kverify_ir::expr::{
 };
 use kverify_middle::model::AnalyzedKernel;
 use z3::ast::{Ast, Bool, Int, BV};
-use z3::{Config, Context, Optimize, Params, SatResult, Solver};
+use z3::{Config, Context, Params, SatResult, Solver};
+
+fn load_bounds(bits: u8, signed: bool) -> Option<(i128, i128)> {
+    if !(1..=64).contains(&bits) {
+        return None;
+    }
+    let limit = 1i128 << (bits - u8::from(signed));
+    Some((if signed { -limit } else { 0 }, limit - 1))
+}
+
+fn implicit_int_domain(name: &str) -> (i64, i64) {
+    if name.starts_with("__f2i_u32_") {
+        (0, i64::from(u32::MAX))
+    } else {
+        (i64::from(i32::MIN), i64::from(i32::MAX))
+    }
+}
 
 const BV_SAFE_LO: i128 = -(1i128 << 61);
 const BV_SAFE_HI: i128 = (1i128 << 61) - 1;
@@ -49,21 +65,79 @@ pub enum BatchOutcome<M> {
 }
 
 pub struct Z3Process {
-    pub ctx: Context,
-    pub transcript: Vec<String>,
+    cert_entries: Vec<String>,
+    obligation_count: usize,
+    pub failed_static: usize,
     pub record_transcript: bool,
+    pub obligation_group: &'static str,
 }
 
 impl Z3Process {
     pub fn spawn(record_transcript: bool) -> Result<Self, String> {
-        let mut cfg = Config::new();
-        cfg.set_model_generation(true);
-        let ctx = Context::new(&cfg);
         Ok(Self {
-            ctx,
-            transcript: Vec::new(),
+            cert_entries: Vec::new(),
+            obligation_count: 0,
+            failed_static: 0,
             record_transcript,
+            obligation_group: "contract",
         })
+    }
+
+    pub fn probe(
+        &mut self,
+        query: impl FnOnce(&mut Self) -> Result<SatOutcome, String>,
+    ) -> Result<SatOutcome, String> {
+        let first_len = self.cert_entries.len();
+        let first_obs = self.obligation_count;
+        let outcome = query(self)?;
+        if matches!(outcome, SatOutcome::Sat(_)) {
+            self.cert_entries.truncate(first_len);
+            self.obligation_count = first_obs;
+            self.record("reachable auxiliary");
+        }
+        Ok(outcome)
+    }
+
+    pub fn probe_seed(
+        &mut self,
+        query: impl FnOnce(&mut Self) -> Result<SatOutcome, String>,
+    ) -> Result<SatOutcome, String> {
+        let first_len = self.cert_entries.len();
+        let first_obs = self.obligation_count;
+        let outcome = query(self)?;
+        self.cert_entries.truncate(first_len);
+        self.obligation_count = first_obs;
+        if matches!(outcome, SatOutcome::Sat(_)) {
+            self.record("reachable auxiliary");
+        }
+        Ok(outcome)
+    }
+
+    pub fn record(&mut self, status: &str) {
+        if self.record_transcript {
+            self.cert_entries
+                .push(format!("; context {} {status}\n", self.obligation_group));
+        }
+    }
+
+    pub fn push_cert(&mut self, block: String, unsat: bool) {
+        if self.record_transcript {
+            self.obligation_count += 1;
+            let id = self.obligation_count;
+            let expected = if unsat { "unsat" } else { "sat" };
+            let grp = self.obligation_group;
+            self.cert_entries.push(format!(
+                "; obligation {id} {grp} smt_{expected}\n; query {id} {grp} expected {expected}\n{block}"
+            ));
+        }
+    }
+
+    pub fn export_certificate(&self) -> String {
+        format!(
+            "; obligations {}\n{}",
+            self.obligation_count,
+            self.cert_entries.concat()
+        )
     }
 }
 
@@ -74,17 +148,119 @@ pub fn f32_bits_to_smt2(bits: u32) -> String {
     format!("(fp #b{} #x{:02x} #b{:023b})", sign, exp, sig)
 }
 
-fn format_solver_certificate(solver: &Solver<'_>) -> String {
-    let dumped = solver.to_string();
-    let mut block = String::from("(reset)\n");
-    block.push_str(&dumped);
-    if !block.ends_with('\n') {
+pub fn sanitize_smt2_script_with_solver(raw: &str, exact_nia: bool) -> String {
+    let solver_id = if exact_nia { 6 } else { 2 };
+    let mut block = format!("(reset)\n(set-option :smt.arith.solver {solver_id})\n");
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t == "(reset)"
+            || t == "(check-sat)"
+            || matches!(t, "(pb2bv-model-converter)" | "pb2bv-model-converter")
+        {
+            continue;
+        }
+        block.push_str(line);
         block.push('\n');
     }
-    if !dumped.contains("(check-sat)") {
-        block.push_str("(check-sat)\n");
-    }
+    block.push_str("(check-sat)\n");
     block
+}
+
+pub fn sanitize_smt2_script(raw: &str) -> String {
+    sanitize_smt2_script_with_solver(raw, false)
+}
+
+fn compute_rlimit_steps(budget_units: u32, is_bitblasted: bool) -> u32 {
+    let scale = if is_bitblasted { 4_000 } else { 10_000 };
+    let floor = if is_bitblasted { 400_000 } else { 100_000 };
+    budget_units.saturating_mul(scale).max(floor)
+}
+
+pub fn make_isolated_z3_context_with_budget(budget_units: u32, is_bitblasted: bool) -> Context {
+    let rlimit_steps = compute_rlimit_steps(budget_units, is_bitblasted).saturating_add(500_000);
+    let mut cfg = Config::new();
+    cfg.set_model_generation(true);
+    cfg.set_param_value("rlimit", &rlimit_steps.to_string());
+    Context::new(&cfg)
+}
+
+pub fn format_assertions_certificate<'ctx>(
+    z3_ctx: &'ctx Context,
+    assertions: &[Bool<'ctx>],
+    exact_nia: bool,
+) -> String {
+    let printer = Solver::new(z3_ctx);
+    for assertion in assertions {
+        printer.assert(assertion);
+    }
+    sanitize_smt2_script_with_solver(&printer.to_string(), exact_nia)
+}
+
+fn parse_decl_sort<'ctx>(z3_ctx: &'ctx Context, sort_raw: &str) -> Option<z3::Sort<'ctx>> {
+    match sort_raw {
+        "Int" => Some(z3::Sort::int(z3_ctx)),
+        "Bool" => Some(z3::Sort::bool(z3_ctx)),
+        "Real" => Some(z3::Sort::real(z3_ctx)),
+        "Float32" | "(_ FloatingPoint 8 24)" => Some(z3::Sort::float32(z3_ctx)),
+        "Float64" | "(_ FloatingPoint 11 53)" => Some(z3::Sort::double(z3_ctx)),
+        _ => {
+            if let Some(bv_sz) = sort_raw
+                .strip_prefix("(_ BitVec ")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                return Some(z3::Sort::bitvector(z3_ctx, bv_sz));
+            }
+            if let Some(fp_dims) = sort_raw
+                .strip_prefix("(_ FloatingPoint ")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let mut parts = fp_dims.split_whitespace();
+                let eb = parts.next()?.parse::<u32>().ok()?;
+                let sb = parts.next()?.parse::<u32>().ok()?;
+                if parts.next().is_none() {
+                    return Some(z3::Sort::float(z3_ctx, eb, sb));
+                }
+            }
+            None
+        }
+    }
+}
+
+pub fn specialize_sat<'ctx>(
+    z3_ctx: &'ctx Context,
+    mut script: String,
+    model: &z3::Model<'ctx>,
+) -> String {
+    let mut pins = String::new();
+    for line in script.lines() {
+        let Some(rest) = line.trim().strip_prefix("(declare-fun ") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_suffix(')') else {
+            continue;
+        };
+        let Some((sym_tok, sort_raw)) = rest.split_once(" () ") else {
+            continue;
+        };
+        let sym = sym_tok.trim();
+        let raw_name = match sym.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+            Some(inner) => inner,
+            None => sym,
+        };
+        let Some(sort) = parse_decl_sort(z3_ctx, sort_raw.trim()) else {
+            continue;
+        };
+        let term = z3::FuncDecl::new(z3_ctx, raw_name, &[], &sort).apply(&[]);
+        if let Some(value) = model.get_const_interp(&term) {
+            pins.push_str(&format!("(assert (= {sym} {value}))\n"));
+        }
+    }
+    if let Some(idx) = script.rfind("(check-sat)") {
+        script.insert_str(idx, &pins);
+    }
+    script
 }
 
 fn parse_z3_int_i128(raw: &str) -> Option<i128> {
@@ -94,6 +270,118 @@ fn parse_z3_int_i128(raw: &str) -> Option<i128> {
         return mag.checked_neg();
     }
     t.parse::<i128>().ok()
+}
+
+pub fn configure_solver_budget<'ctx>(
+    solver: &Solver<'ctx>,
+    z3_ctx: &'ctx Context,
+    budget_units: u32,
+    is_bitblasted: bool,
+) {
+    let rlimit_steps = compute_rlimit_steps(budget_units, is_bitblasted);
+    let mut params = Params::new(z3_ctx);
+    params.set_u32("rlimit", rlimit_steps);
+    params.set_u32("random_seed", 0);
+    solver.set_params(&params);
+}
+
+pub fn verify_raw_smt2_unsat(
+    z3: &mut Z3Process,
+    smt2_body: &str,
+    budget_units: u32,
+    is_bitblasted: bool,
+) -> bool {
+    let local_ctx = make_isolated_z3_context_with_budget(budget_units, is_bitblasted);
+    let solver = Solver::new(&local_ctx);
+    configure_solver_budget(&solver, &local_ctx, budget_units, is_bitblasted);
+    solver.from_string(smt2_body);
+    if solver.check() == SatResult::Unsat {
+        if z3.record_transcript {
+            z3.push_cert(sanitize_smt2_script(smt2_body), true);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn configure_nia_solver_budget<'ctx>(
+    solver: &Solver<'ctx>,
+    z3_ctx: &'ctx Context,
+    budget_units: u32,
+    is_bitblasted: bool,
+) {
+    let rlimit_steps = compute_rlimit_steps(budget_units, is_bitblasted);
+    let mut params = Params::new(z3_ctx);
+    params.set_u32("rlimit", rlimit_steps);
+    params.set_u32("random_seed", 0);
+    if !is_bitblasted {
+        params.set_bool("ignore_solver1", true);
+        params.set_u32("solver2_unknown", 0);
+    }
+    solver.set_params(&params);
+}
+
+struct WideRangeQuery<'a> {
+    base: &'a [BoolExpr],
+    guard: &'a BoolExpr,
+    lo_expr: &'a SymExpr,
+    hi_expr: &'a SymExpr,
+    min_v: i128,
+    max_v: i128,
+}
+
+fn validate_contract_sym_expr(
+    raw: &str,
+    field_ctx: &str,
+    contract: &KernelContract,
+) -> Result<SymExpr, String> {
+    let parsed = parse_contract_expr(raw).map_err(|e| {
+        format!(
+            "Invalid contract expression in {} ('{}'): {}",
+            field_ctx, raw, e
+        )
+    })?;
+    let mut refs = BTreeSet::new();
+    collect_sym_vars(&parsed, &mut refs);
+    for v in refs {
+        if !contract.dims.contains_key(&v) && !contract.scalar_bindings.contains_key(&v) {
+            return Err(format!(
+                "Undeclared symbol '{}' referenced in {} ('{}')",
+                v, field_ctx, raw
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+fn detect_scalar_cycle(
+    node: &str,
+    scalar_exprs: &BTreeMap<String, SymExpr>,
+    visiting: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if visited.contains(node) {
+        return Ok(());
+    }
+    if !visiting.insert(node.to_string()) {
+        return Err(format!(
+            "Cyclic scalar_bindings dependency involving '{}'",
+            node
+        ));
+    }
+    if let Some(expr) = scalar_exprs.get(node) {
+        let mut refs = BTreeSet::new();
+        collect_sym_vars(expr, &mut refs);
+        for dep in refs {
+            if scalar_exprs.contains_key(&dep) {
+                detect_scalar_cycle(&dep, scalar_exprs, visiting, visited)?;
+            }
+        }
+    }
+    visiting.remove(node);
+    visited.insert(node.to_string());
+    Ok(())
 }
 
 fn int_from_i128<'ctx>(ctx: &'ctx Context, val: i128) -> Result<Int<'ctx>, String> {
@@ -165,9 +453,9 @@ impl<'a> SmtContext<'a> {
             domain_empty: false,
             fresh_counter: 0,
         };
-        ctx.set_var_bounds("__dma_row", 0, 4096);
-        ctx.set_var_bounds("__dma_row_1", 0, 4096);
-        ctx.set_var_bounds("__dma_row_2", 0, 4096);
+        ctx.declare_var("__dma_row");
+        ctx.declare_var("__dma_row_1");
+        ctx.declare_var("__dma_row_2");
 
         for d_name in &contract.dim_order {
             if let Some(d_bound) = contract.dims.get(d_name) {
@@ -192,7 +480,7 @@ impl<'a> SmtContext<'a> {
                         ctx.domain_empty = true;
                     }
                 }
-                let d_conjs = vec![
+                let mut d_conjs = vec![
                     BoolExpr::cmp(
                         CmpOp::Ge,
                         SymExpr::Var(d_name.clone()),
@@ -204,24 +492,249 @@ impl<'a> SmtContext<'a> {
                         SymExpr::Const(d_bound.max_val),
                     ),
                 ];
+                if div > 1 {
+                    d_conjs.push(BoolExpr::cmp(
+                        CmpOp::Eq,
+                        SymExpr::Mod(Box::new(SymExpr::Var(d_name.clone())), div),
+                        SymExpr::Const(0),
+                    ));
+                }
                 ctx.dim_constraints.insert(d_name.clone(), d_conjs);
             }
         }
 
         for s_name in &contract.scalar_order {
             if let Some(sb) = contract.scalar_bindings.get(s_name) {
-                let s_expr = parse_contract_expr(&sb.expr)?;
-                let inferred = ctx.infer_bounds(&s_expr);
-                ctx.declare_var(s_name);
-                if let Some((slo, shi)) = inferred {
-                    ctx.set_var_bounds_i128(s_name, slo, shi);
+                if (sb.value_domain.is_some()
+                    || sb.raw_bits.is_some()
+                    || sb.min_abs_f32_bits.is_some()
+                    || sb.max_abs_f32_bits.is_some())
+                    && sb.abi_type.is_none()
+                {
+                    sb.resolve_f32_value(&contract.dims, s_name)?;
+                    continue;
                 }
-                if !matches!(&s_expr, SymExpr::Var(vn) if vn == s_name) {
-                    ctx.scalar_exprs.insert(s_name.clone(), s_expr);
+                match parse_contract_expr(&sb.expr) {
+                    Ok(s_expr) => {
+                        let mut refs = BTreeSet::new();
+                        collect_sym_vars(&s_expr, &mut refs);
+                        for v in refs {
+                            if !contract.dims.contains_key(&v)
+                                && !contract.scalar_bindings.contains_key(&v)
+                            {
+                                return Err(format!(
+                                    "Undeclared symbol '{}' referenced in scalar_bindings.{} ('{}')",
+                                    v, s_name, sb.expr
+                                ));
+                            }
+                        }
+                        ctx.declare_var(s_name);
+                        if !matches!(&s_expr, SymExpr::Var(vn) if vn == s_name) {
+                            ctx.scalar_exprs.insert(s_name.clone(), s_expr);
+                        }
+                    }
+                    Err(e) => {
+                        let is_fp_binding = sb.value_domain.is_some()
+                            || sb.min_abs_f32_bits.is_some()
+                            || sb.max_abs_f32_bits.is_some()
+                            || sb.expr.trim().parse::<f32>().is_ok_and(|v| v.is_finite());
+                        if is_fp_binding {
+                            let _ = sb.resolve_f32_value(&contract.dims, s_name)?;
+                            ctx.declare_var(s_name);
+                        } else {
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
+        let mut visiting = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        for s_name in ctx.scalar_exprs.keys() {
+            detect_scalar_cycle(s_name, &ctx.scalar_exprs, &mut visiting, &mut visited)?;
+        }
+        for s_name in &contract.scalar_order {
+            if let Some(s_expr) = ctx.scalar_exprs.get(s_name).cloned() {
+                if let Some((slo, shi)) = ctx.infer_bounds(&s_expr) {
+                    ctx.set_var_bounds_i128(s_name, slo, shi);
+                }
+            }
+        }
+        let _ = validate_contract_sym_expr(&contract.block_dim_expr, "block_dim_expr", contract)?;
+        if let Some(ref dsm) = contract.dynamic_shared_mem_bytes_expr {
+            let _ = validate_contract_sym_expr(dsm, "dynamic_shared_mem_bytes_expr", contract)?;
+        }
+        if let Some(ref lg) = contract.launch_grid {
+            let _ = validate_contract_sym_expr(&lg.x.expr, "launch_grid.x.expr", contract)?;
+            if let Some(ref y) = lg.y {
+                let _ = validate_contract_sym_expr(&y.expr, "launch_grid.y.expr", contract)?;
+            }
+            if let Some(ref z) = lg.z {
+                let _ = validate_contract_sym_expr(&z.expr, "launch_grid.z.expr", contract)?;
+            }
+        }
+        for t_name in &contract.tensor_order {
+            if let Some(tb) = contract.tensors.get(t_name) {
+                let _ = validate_contract_sym_expr(
+                    &tb.total_elements_expr,
+                    &format!("tensors.{}.total_elements_expr", t_name),
+                    contract,
+                )?;
+                if let Some(ref ls) = tb.logical_slice_bytes_per_block_expr {
+                    let _ = validate_contract_sym_expr(
+                        ls,
+                        &format!("tensors.{}.logical_slice_bytes_per_block_expr", t_name),
+                        contract,
+                    )?;
+                }
+                if let Some(ref us) = tb.updated_slice_bytes_expr {
+                    let _ = validate_contract_sym_expr(
+                        us,
+                        &format!("tensors.{}.updated_slice_bytes_expr", t_name),
+                        contract,
+                    )?;
+                }
+                if let Some(ref bx) = tb.tma_box_bytes_expr {
+                    let _ = validate_contract_sym_expr(
+                        bx,
+                        &format!("tensors.{}.tma_box_bytes_expr", t_name),
+                        contract,
+                    )?;
+                }
+                if let Some(ref idom) = tb.index_domain {
+                    let _ = validate_contract_sym_expr(
+                        &idom.min_expr,
+                        &format!("tensors.{}.index_domain.min_expr", t_name),
+                        contract,
+                    )?;
+                    let _ = validate_contract_sym_expr(
+                        &idom.max_exclusive_dim,
+                        &format!("tensors.{}.index_domain.max_exclusive_dim", t_name),
+                        contract,
+                    )?;
+                }
+            }
+        }
+        if ctx.domain_empty {
+            return Err(
+                "Contract host domain is jointly unsatisfiable (empty dimension domain)"
+                    .to_string(),
+            );
+        }
         Ok(ctx)
+    }
+
+    fn verify_static_obligation(&self, z3: &mut Z3Process, guard: &BoolExpr, violation: &BoolExpr) {
+        if *guard == BoolExpr::Lit(false) || *violation == BoolExpr::Lit(false) {
+            z3.push_cert(
+                "(reset)\n(set-option :smt.arith.solver 2)\n(assert false)\n(check-sat)\n"
+                    .to_string(),
+                true,
+            );
+            return;
+        }
+        let mut used = BTreeSet::new();
+        for ec in &self.exec_constraints {
+            self.collect_expanded_bool_vars(ec, &mut used);
+        }
+        self.collect_expanded_bool_vars(guard, &mut used);
+        self.collect_expanded_bool_vars(violation, &mut used);
+        let record_tr = z3.record_transcript;
+        let prove = |exact| -> Result<Option<String>, String> {
+            let isolated = make_isolated_z3_context_with_budget(200, false);
+            let z3_ctx = &isolated;
+            let mut comp = IntCompiler::new(z3_ctx, self, exact);
+            for d_name in &self.contract.dim_order {
+                if used.contains(d_name) {
+                    if let Some(dcs) = self.dim_constraints.get(d_name) {
+                        for dc in dcs {
+                            let ba = comp.compile_bool(dc)?;
+                            comp.aux_assertions.push(ba);
+                        }
+                    }
+                }
+            }
+            for ec in &self.exec_constraints {
+                let ba = comp.compile_bool(ec)?;
+                comp.aux_assertions.push(ba);
+            }
+            let ga = comp.compile_bool(guard)?;
+            let va = comp.compile_bool(violation)?;
+            comp.aux_assertions.push(ga);
+            comp.aux_assertions.push(va);
+            comp.emit_shared_factor_axioms();
+            let orig_len = comp.aux_assertions.len();
+            let solver = if !exact && !comp.used_bv_bridge {
+                let s = match Solver::new_for_logic(z3_ctx, "QF_LIA") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                };
+                configure_solver_budget(&s, z3_ctx, 200, false);
+                s
+            } else {
+                let s = Solver::new(z3_ctx);
+                configure_nia_solver_budget(&s, z3_ctx, 200, comp.used_bv_bridge);
+                s
+            };
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+            if solver.check() == SatResult::Unsat {
+                let pre = if record_tr {
+                    format_assertions_certificate(z3_ctx, &comp.aux_assertions[..orig_len], exact)
+                } else {
+                    String::new()
+                };
+                Ok(Some(pre))
+            } else {
+                Ok(None)
+            }
+        };
+        let cert_opt = match prove(false) {
+            Ok(Some(proof)) => Ok(Some(proof)),
+            Ok(None) | Err(_) => prove(true),
+        };
+        match cert_opt {
+            Ok(Some(c)) => z3.push_cert(format!("; static range or guard exclusion\n{c}"), true),
+            Ok(None) | Err(_) => {
+                z3.failed_static += 1;
+                z3.record("inconclusive static_exclusion");
+            }
+        }
+    }
+
+    pub fn default_dim_point(&self) -> BTreeMap<String, i64> {
+        self.dim_defaults.clone()
+    }
+
+    fn collect_guard_var_bounds(&self, bexpr: &BoolExpr, out: &mut BTreeMap<String, (i128, i128)>) {
+        match bexpr {
+            BoolExpr::And(l, r) => {
+                self.collect_guard_var_bounds(l, out);
+                self.collect_guard_var_bounds(r, out);
+            }
+            BoolExpr::Cmp { op, lhs, rhs } => {
+                if let SymExpr::Var(vn) = lhs.as_ref() {
+                    if vn.starts_with("__dma_row") {
+                        if let Some((rlo, rhi)) = self.infer_bounds(rhs) {
+                            let entry = out.entry(vn.clone()).or_insert((0, BV_SAFE_HI));
+                            match op {
+                                CmpOp::Ge => entry.0 = entry.0.max(rlo),
+                                CmpOp::Gt => entry.0 = entry.0.max(rlo.saturating_add(1)),
+                                CmpOp::Le => entry.1 = entry.1.min(rhi),
+                                CmpOp::Lt => entry.1 = entry.1.min(rhi.saturating_sub(1)),
+                                CmpOp::Eq => {
+                                    entry.0 = entry.0.max(rlo);
+                                    entry.1 = entry.1.min(rhi);
+                                }
+                                CmpOp::Ne => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn declare_var(&mut self, name: &str) -> String {
@@ -235,7 +748,25 @@ impl<'a> SmtContext<'a> {
         }
         let mut vars = BTreeSet::new();
         collect_sym_vars(expr, &mut vars);
-        vars.iter().all(|v| self.allowed_symbols.contains(v))
+        vars.iter().all(|v| {
+            self.allowed_symbols.contains(v)
+                || v.starts_with("__f2i_")
+                || self.scalar_exprs.contains_key(v)
+        })
+    }
+
+    pub fn can_compile_bool(&self, bexpr: &BoolExpr) -> bool {
+        match bexpr {
+            BoolExpr::Lit(_) => true,
+            BoolExpr::Var(_) | BoolExpr::UnknownPred(_) | BoolExpr::FpCmp { .. } => false,
+            BoolExpr::Not(x) => self.can_compile_bool(x),
+            BoolExpr::And(l, r) | BoolExpr::Or(l, r) | BoolExpr::Xor(l, r) => {
+                self.can_compile_bool(l) && self.can_compile_bool(r)
+            }
+            BoolExpr::Cmp { lhs, rhs, .. } => {
+                self.can_compile_sym(lhs) && self.can_compile_sym(rhs)
+            }
+        }
     }
 
     pub fn set_var_bounds_i128(&mut self, name: &str, lo: i128, hi: i128) {
@@ -297,12 +828,7 @@ impl<'a> SmtContext<'a> {
         }
     }
 
-    pub fn bind_exec_domain(
-        &mut self,
-        arch: &HardwareSpec,
-        kernel: &AnalyzedKernel,
-        active_loops: &[usize],
-    ) -> Result<(), String> {
+    pub fn bind_launch_domain(&mut self, arch: &HardwareSpec) -> Result<(), String> {
         let has_nd_grid = self.contract.has_nd_grid();
         let bdim_e = if has_nd_grid {
             SymExpr::Const(1)
@@ -376,8 +902,21 @@ impl<'a> SmtContext<'a> {
             }
         }
 
+        Ok(())
+    }
+    pub fn bind_exec_domain(
+        &mut self,
+        arch: &HardwareSpec,
+        kernel: &AnalyzedKernel,
+        active_loops: &[usize],
+    ) -> Result<(), String> {
+        self.bind_launch_domain(arch)?;
         for &lp_idx in active_loops {
-            if let Some(lp) = kernel.loops.get(lp_idx) {
+            {
+                let lp = kernel
+                    .loops
+                    .get(lp_idx)
+                    .ok_or_else(|| format!("Missing loop domain {lp_idx}"))?;
                 let t_bounds = self.infer_bounds(&lp.trip_count);
                 let iv = self.declare_var(&lp.iv_name);
                 if let Some((_, hi)) = t_bounds {
@@ -405,18 +944,57 @@ impl<'a> SmtContext<'a> {
                 Some((cv, cv))
             }
             SymExpr::Var(n) => {
-                if n.starts_with("__f2i_") {
-                    return Some((0, i128::from(i32::MAX)));
-                }
                 if let Some(bv) = self.var_bounds.get(n).copied() {
                     return Some(bv);
+                }
+                if n.starts_with("__f2i_") {
+                    let (lo, hi) = implicit_int_domain(n);
+                    return Some((i128::from(lo), i128::from(hi)));
                 }
                 if let Some(se) = self.scalar_exprs.get(n) {
                     return self.infer_bounds(se);
                 }
                 None
             }
-            SymExpr::NarrowCast { expr: inner, .. } => self.infer_bounds(inner),
+            SymExpr::TruncBits { expr: inner, bits } | SymExpr::ZeroExt { expr: inner, bits } => {
+                if *bits == 0 {
+                    return Some((0, 0));
+                }
+                if *bits > 120 {
+                    return None;
+                }
+                let modulus = 1i128 << *bits;
+                if let Some((lo, hi)) = self.infer_bounds(inner) {
+                    if lo >= 0 && hi < modulus {
+                        return Some((lo, hi));
+                    }
+                    if lo.div_euclid(modulus) == hi.div_euclid(modulus) {
+                        return Some((lo.rem_euclid(modulus), hi.rem_euclid(modulus)));
+                    }
+                }
+                Some((0, modulus - 1))
+            }
+            SymExpr::SignExt { expr: inner, bits } => {
+                if *bits == 0 {
+                    return Some((0, 0));
+                }
+                if *bits > 120 {
+                    return None;
+                }
+                let modulus = 1i128 << *bits;
+                let half = 1i128 << (*bits - 1);
+                if let Some((lo, hi)) = self.infer_bounds(inner) {
+                    if let (Some(loh), Some(hih)) = (lo.checked_add(half), hi.checked_add(half)) {
+                        if loh.div_euclid(modulus) == hih.div_euclid(modulus) {
+                            return Some((
+                                loh.rem_euclid(modulus) - half,
+                                hih.rem_euclid(modulus) - half,
+                            ));
+                        }
+                    }
+                }
+                Some((-half, half - 1))
+            }
             SymExpr::Add(l, r) => {
                 let bl = self.infer_bounds(l)?;
                 let br = self.infer_bounds(r)?;
@@ -451,11 +1029,42 @@ impl<'a> SmtContext<'a> {
                     bn.1.checked_add(dv - 1)?.div_euclid(dv),
                 ))
             }
-            SymExpr::Mod(_, d) if *d > 0 => Some((0, i128::from(*d) - 1)),
+            SymExpr::Mod(n, d) if *d > 0 => {
+                let d = i128::from(*d);
+                if let Some((lo, hi)) = self.infer_bounds(n) {
+                    if lo.div_euclid(d) == hi.div_euclid(d) {
+                        return Some((lo.rem_euclid(d), hi.rem_euclid(d)));
+                    }
+                }
+                Some((0, d - 1))
+            }
+            SymExpr::SignedDiv(n, d) | SymExpr::SignedRem(n, d) => {
+                let (l, h) = self.infer_bounds(n)?;
+                let (a, b) = self.infer_bounds(d)?;
+                if a <= 0 && b >= 0 {
+                    return None;
+                }
+                if matches!(expr, SymExpr::SignedRem(..)) {
+                    if l == h && a == b {
+                        let r = l.checked_rem(a)?;
+                        return Some((r, r));
+                    }
+                    let limit = a.checked_abs()?.max(b.checked_abs()?) - 1;
+                    Some((l.min(0).max(-limit), h.max(0).min(limit)))
+                } else {
+                    let qs = [
+                        l.checked_div(a)?,
+                        l.checked_div(b)?,
+                        h.checked_div(a)?,
+                        h.checked_div(b)?,
+                    ];
+                    Some((*qs.iter().min()?, *qs.iter().max()?))
+                }
+            }
             SymExpr::SymDiv(n, d) => {
                 let bn = self.infer_bounds(n)?;
                 let bd = self.infer_bounds(d)?;
-                if bd.1 <= 0 {
+                if bd.0 <= 0 {
                     return None;
                 }
                 let d_min = bd.0.max(1);
@@ -466,9 +1075,16 @@ impl<'a> SmtContext<'a> {
                 let c3 = bn.1.div_euclid(d_max);
                 Some((c0.min(c1).min(c2).min(c3), c0.max(c1).max(c2).max(c3)))
             }
-            SymExpr::SymMod(_, d) => {
+            SymExpr::SymMod(n, d) => {
                 let bd = self.infer_bounds(d)?;
-                if bd.1 <= 0 {
+                if bd.0 == bd.1 && bd.0 > 0 {
+                    if let Some((lo, hi)) = self.infer_bounds(n) {
+                        if lo.div_euclid(bd.0) == hi.div_euclid(bd.0) {
+                            return Some((lo.rem_euclid(bd.0), hi.rem_euclid(bd.0)));
+                        }
+                    }
+                }
+                if bd.0 <= 0 {
                     None
                 } else {
                     Some((0, (bd.1 - 1).max(0)))
@@ -484,11 +1100,46 @@ impl<'a> SmtContext<'a> {
             SymExpr::Ite {
                 then_val, else_val, ..
             } => {
+                if let SymExpr::Ite { cond, .. } = expr {
+                    if let Some(v) = kverify_ir::expr::eval_const_bool(cond) {
+                        return self.infer_bounds(if v { then_val } else { else_val });
+                    }
+                    if let BoolExpr::Cmp { op, lhs, rhs } = cond.as_ref() {
+                        if let (Some((l, h)), Some((a, b))) =
+                            (self.infer_bounds(lhs), self.infer_bounds(rhs))
+                        {
+                            if lhs == then_val && rhs == else_val {
+                                match op {
+                                    CmpOp::Ge | CmpOp::Gt => return Some((l.max(a), h.max(b))),
+                                    CmpOp::Le | CmpOp::Lt => return Some((l.min(a), h.min(b))),
+                                    _ => (),
+                                }
+                            }
+                            if *op == CmpOp::Lt
+                                && a == 0
+                                && b == 0
+                                && rhs == &Box::new(SymExpr::Const(0))
+                            {
+                                if l >= 0 {
+                                    return self.infer_bounds(else_val);
+                                }
+                                if h < 0 {
+                                    return self.infer_bounds(then_val);
+                                }
+                            }
+                        }
+                    }
+                }
                 let bt = self.infer_bounds(then_val)?;
                 let be = self.infer_bounds(else_val)?;
                 Some((bt.0.min(be.0), bt.1.max(be.1)))
             }
-            SymExpr::UninterpretedLoad { tensor, .. } => {
+            SymExpr::UninterpretedLoad {
+                tensor,
+                bits,
+                signed,
+                ..
+            } => {
                 if let Some(tb) = self.contract.tensors.get(tensor) {
                     if let Some(dom) = tb.index_domain.as_ref() {
                         let min_e = parse_contract_expr(&dom.min_expr).ok()?;
@@ -498,7 +1149,7 @@ impl<'a> SmtContext<'a> {
                         return Some((bmin.0, bmax.1.checked_sub(1)?));
                     }
                 }
-                Some((i128::from(i32::MIN), i128::from(i32::MAX)))
+                load_bounds(*bits, *signed)
             }
             SymExpr::BitAnd(l, r) => {
                 let bl = self.infer_bounds(l);
@@ -626,7 +1277,11 @@ impl<'a> SmtContext<'a> {
                 }
                 1
             }
-            SymExpr::NarrowCast { expr: inner, .. } => self.known_pow2_align(inner),
+            SymExpr::TruncBits { expr: inner, bits }
+            | SymExpr::ZeroExt { expr: inner, bits }
+            | SymExpr::SignExt { expr: inner, bits } => self
+                .known_pow2_align(inner)
+                .min(1i64 << (*bits).min(MAX_P2)),
             SymExpr::Add(l, r)
             | SymExpr::Sub(l, r)
             | SymExpr::BitOr(l, r)
@@ -712,12 +1367,11 @@ impl<'a> SmtContext<'a> {
             }
             BoolExpr::Cmp { op, lhs, rhs } => {
                 if let (SymExpr::Mod(inner, d), SymExpr::Const(0))
-                | (SymExpr::Const(0), SymExpr::Mod(inner, d)) =
-                    (lhs.strip_narrow(), rhs.strip_narrow())
+                | (SymExpr::Const(0), SymExpr::Mod(inner, d)) = (&**lhs, &**rhs)
                 {
                     if *d > 0 {
                         let divisible_by_dim =
-                            match inner.strip_narrow() {
+                            match &**inner {
                                 SymExpr::Var(vn) => self.contract.dims.get(vn).is_some_and(|db| {
                                     db.divisible_by > 1 && db.divisible_by % *d == 0
                                 }),
@@ -792,7 +1446,7 @@ impl<'a> SmtContext<'a> {
                     }
                 }
             }
-            BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => None,
+            BoolExpr::Var(_) | BoolExpr::UnknownPred(_) | BoolExpr::FpCmp { .. } => None,
         }
     }
 
@@ -837,8 +1491,10 @@ impl<'a> SmtContext<'a> {
                 .scalar_exprs
                 .get(n)
                 .and_then(|se| self.find_unconstrained_sym(se)),
-            SymExpr::NarrowCast { expr: inner, .. } => self.find_unconstrained_sym(inner),
-            SymExpr::UninterpretedLoad { tensor, index } => {
+            SymExpr::TruncBits { expr: inner, .. }
+            | SymExpr::ZeroExt { expr: inner, .. }
+            | SymExpr::SignExt { expr: inner, .. } => self.find_unconstrained_sym(inner),
+            SymExpr::UninterpretedLoad { tensor, index, .. } => {
                 let has_dom = self
                     .contract
                     .tensors
@@ -854,6 +1510,8 @@ impl<'a> SmtContext<'a> {
             SymExpr::Add(l, r)
             | SymExpr::Sub(l, r)
             | SymExpr::Mul(l, r)
+            | SymExpr::SignedDiv(l, r)
+            | SymExpr::SignedRem(l, r)
             | SymExpr::SymDiv(l, r)
             | SymExpr::SymMod(l, r)
             | SymExpr::BitAnd(l, r)
@@ -880,7 +1538,10 @@ impl<'a> SmtContext<'a> {
 
     fn find_unconstrained_bool(&self, bexpr: &BoolExpr) -> Option<String> {
         match bexpr {
-            BoolExpr::Lit(_) | BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => None,
+            BoolExpr::Lit(_)
+            | BoolExpr::Var(_)
+            | BoolExpr::UnknownPred(_)
+            | BoolExpr::FpCmp { .. } => None,
             BoolExpr::Not(a) => self.find_unconstrained_bool(a),
             BoolExpr::And(l, r) | BoolExpr::Or(l, r) | BoolExpr::Xor(l, r) => self
                 .find_unconstrained_bool(l)
@@ -985,7 +1646,12 @@ impl<'a> SmtContext<'a> {
                     )
                 }
             }
-            SymExpr::NarrowCast { expr: inner, .. } => self.sym_bv64_profile(inner),
+            SymExpr::TruncBits { expr: inner, bits }
+            | SymExpr::ZeroExt { expr: inner, bits }
+            | SymExpr::SignExt { expr: inner, bits } => {
+                let (hl, ok) = self.sym_bv64_profile(inner);
+                (hl, ok && *bits <= 64)
+            }
             SymExpr::Add(l, r) | SymExpr::Sub(l, r) => {
                 let (hl, okl) = self.sym_bv64_profile(l);
                 let (hr, okr) = self.sym_bv64_profile(r);
@@ -1021,12 +1687,16 @@ impl<'a> SmtContext<'a> {
                     return (hn, false);
                 }
                 let ok_div = (*d as u64).is_power_of_two()
+                    || matches!(n.as_ref(), SymExpr::Var(vn) if self.contract.dims.contains_key(vn))
                     || self
                         .infer_bounds(n)
                         .is_some_and(|(n0, n1)| (n1 - n0) <= (1i128 << 32));
                 (hn, ok_div)
             }
-            SymExpr::SymDiv(n, d) | SymExpr::SymMod(n, d) => {
+            SymExpr::SignedDiv(n, d)
+            | SymExpr::SignedRem(n, d)
+            | SymExpr::SymDiv(n, d)
+            | SymExpr::SymMod(n, d) => {
                 let (hn, okn) = self.sym_bv64_profile(n);
                 let (hd, okd) = self.sym_bv64_profile(d);
                 if !okn || !okd {
@@ -1049,7 +1719,7 @@ impl<'a> SmtContext<'a> {
                 let (_, okr) = self.sym_bv64_profile(r);
                 (true, okl && okr)
             }
-            SymExpr::UninterpretedLoad { tensor, index } => {
+            SymExpr::UninterpretedLoad { tensor, index, .. } => {
                 let (hi_idx, ok_idx) = self.sym_bv64_profile(index);
                 if !ok_idx {
                     return (hi_idx, false);
@@ -1101,6 +1771,7 @@ impl<'a> SmtContext<'a> {
                 let (hr, okr) = self.sym_bv64_profile(rhs);
                 (hl || hr, okl && okr)
             }
+            BoolExpr::FpCmp { .. } => (false, true),
             BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => (false, false),
         }
     }
@@ -1183,17 +1854,24 @@ impl<'a> SmtContext<'a> {
         witness_vars: &[&str],
         probe_expr: Option<&SymExpr>,
     ) -> Result<RangeOutcome, String> {
-        if self.domain_empty && !z3.record_transcript {
+        if self.domain_empty {
+            self.verify_static_obligation(z3, guard, &BoolExpr::Lit(true));
             return Ok(RangeOutcome::Unsat);
         }
-        if !z3.record_transcript {
-            if self.eval_static_bool(guard) == Some(false) {
-                return Ok(RangeOutcome::Unsat);
-            }
-            if let (Some((lo_b, _)), Some((_, hi_b))) =
-                (self.infer_bounds(lo_expr), self.infer_bounds(hi_expr))
-            {
-                if lo_b >= min_v && hi_b <= max_v {
+        if self.eval_static_bool(guard) == Some(false) {
+            self.verify_static_obligation(z3, guard, &BoolExpr::Lit(true));
+            return Ok(RangeOutcome::Unsat);
+        }
+        if let (Some((lo_b, _)), Some((_, hi_b))) =
+            (self.infer_bounds(lo_expr), self.infer_bounds(hi_expr))
+        {
+            if lo_b >= min_v && hi_b <= max_v {
+                if min_v >= i128::from(i64::MIN) && max_v <= i128::from(i64::MAX) {
+                    let viol = BoolExpr::or(
+                        BoolExpr::cmp(CmpOp::Lt, lo_expr.clone(), SymExpr::Const(min_v as i64)),
+                        BoolExpr::cmp(CmpOp::Gt, hi_expr.clone(), SymExpr::Const(max_v as i64)),
+                    );
+                    self.verify_static_obligation(z3, guard, &viol);
                     return Ok(RangeOutcome::Unsat);
                 }
             }
@@ -1220,7 +1898,10 @@ impl<'a> SmtContext<'a> {
                 BatchOutcome::Hit {
                     witness, probes, ..
                 } => {
-                    let pv = probes.get("__range_probe").copied().map_or(0, |v| v);
+                    let pv = probes
+                        .get("__range_probe")
+                        .copied()
+                        .ok_or("Missing range model probe")?;
                     Ok(RangeOutcome::Sat {
                         witness,
                         probed: pv,
@@ -1245,7 +1926,7 @@ impl<'a> SmtContext<'a> {
         self.collect_expanded_sym_vars(hi_expr, &mut used);
         let mut base = Vec::new();
         for d_name in &self.contract.dim_order {
-            if z3.record_transcript || used.contains(d_name) {
+            if used.contains(d_name) {
                 if let Some(dcs) = self.dim_constraints.get(d_name) {
                     base.extend(dcs.iter().cloned());
                 }
@@ -1253,50 +1934,31 @@ impl<'a> SmtContext<'a> {
         }
         base.extend(self.exec_constraints.iter().cloned());
 
-        let record_tr = z3.record_transcript;
-        let z3_ctx = &z3.ctx;
-        let run_wide = |exact_products: bool,
-                        timeout_ms: u32|
-         -> Result<(Solver<'_>, IntCompiler<'_, '_>), String> {
-            let mut comp = IntCompiler::new(z3_ctx, self, exact_products);
-            for bc in &base {
-                let ba = comp.compile_bool(bc)?;
-                comp.aux_assertions.push(ba);
-            }
-            let g_ast = comp.compile_bool(guard)?;
-            let lo_ast = comp.compile_sym(lo_expr)?;
-            let hi_ast = comp.compile_sym(hi_expr)?;
-            let min_ast = int_from_i128(z3_ctx, min_v)?;
-            let max_ast = int_from_i128(z3_ctx, max_v)?;
-            let viol_ast = Bool::or(z3_ctx, &[&lo_ast.lt(&min_ast), &hi_ast.gt(&max_ast)]);
-            comp.aux_assertions.push(g_ast);
-            comp.aux_assertions.push(viol_ast);
-            comp.emit_shared_factor_axioms();
-
-            let solver = if !exact_products && !comp.used_bv_bridge {
-                match Solver::new_for_logic(z3_ctx, "QF_LIA") {
-                    Some(s) => s,
-                    None => Solver::new(z3_ctx),
-                }
-            } else {
-                Solver::new(z3_ctx)
-            };
-            let mut params = Params::new(z3_ctx);
-            params.set_u32("timeout", timeout_ms);
-            solver.set_params(&params);
-            for a in &comp.aux_assertions {
-                solver.assert(a);
-            }
-            Ok((solver, comp))
+        let query = WideRangeQuery {
+            base: &base,
+            guard,
+            lo_expr,
+            hi_expr,
+            min_v,
+            max_v,
         };
-
-        let mut cert_opt: Option<String> = None;
+        let record_tr = z3.record_transcript;
+        let mut cert_opt: Option<(String, bool)> = None;
         let out = {
-            let (lia_solver, mut lia_comp) = run_wide(false, 2500)?;
+            let lia_ctx = make_isolated_z3_context_with_budget(1000, false);
+            let (lia_solver, mut lia_comp, lia_orig_len) =
+                self.compile_wide_range_solver(&lia_ctx, &query, false, 1000)?;
             match lia_solver.check() {
                 SatResult::Unsat => {
                     if record_tr {
-                        cert_opt = Some(format_solver_certificate(&lia_solver));
+                        cert_opt = Some((
+                            format_assertions_certificate(
+                                &lia_ctx,
+                                &lia_comp.aux_assertions[..lia_orig_len],
+                                false,
+                            ),
+                            true,
+                        ));
                     }
                     RangeOutcome::Unsat
                 }
@@ -1311,7 +1973,9 @@ impl<'a> SmtContext<'a> {
                     let model = lia_solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 model on SAT outcome".to_string())?;
-                    if lia_comp.bilinear_is_exact(&model) {
+                    if lia_comp.bilinear_obligations.is_empty()
+                        && lia_comp.bilinear_is_exact(&model)
+                    {
                         if let Some(t_unc) = unconstrained {
                             RangeOutcome::Unknown(format!(
                                 "Missing index_domain contract on indirect tensor '{}'",
@@ -1321,19 +1985,38 @@ impl<'a> SmtContext<'a> {
                             let probed = match probe_expr {
                                 Some(pe) => {
                                     let pa = lia_comp.compile_sym(pe)?;
-                                    eval_int_ast_i64(&model, &pa).map_or(0, |v| v)
+                                    eval_int_ast_i64(&model, &pa)
+                                        .ok_or("Unrepresentable range probe")?
                                 }
                                 None => 0,
                             };
                             let witness = self.extract_int_witness(&model, &lia_comp, witness_vars);
+                            if record_tr {
+                                let raw_cert = format_assertions_certificate(
+                                    &lia_ctx,
+                                    &lia_comp.aux_assertions[..lia_orig_len],
+                                    false,
+                                );
+                                cert_opt =
+                                    Some((specialize_sat(&lia_ctx, raw_cert, &model), false));
+                            }
                             RangeOutcome::Sat { witness, probed }
                         }
                     } else {
-                        let (nia_solver, mut nia_comp) = run_wide(true, 600)?;
+                        let nia_ctx = make_isolated_z3_context_with_budget(2500, false);
+                        let (nia_solver, mut nia_comp, nia_orig_len) =
+                            self.compile_wide_range_solver(&nia_ctx, &query, true, 2500)?;
                         match nia_solver.check() {
                             SatResult::Unsat => {
                                 if record_tr {
-                                    cert_opt = Some(format_solver_certificate(&nia_solver));
+                                    cert_opt = Some((
+                                        format_assertions_certificate(
+                                            &nia_ctx,
+                                            &nia_comp.aux_assertions[..nia_orig_len],
+                                            true,
+                                        ),
+                                        true,
+                                    ));
                                 }
                                 RangeOutcome::Unsat
                             }
@@ -1354,19 +2037,14 @@ impl<'a> SmtContext<'a> {
                                         t_unc
                                     ))
                                 } else {
-                                    if record_tr {
-                                        cert_opt = Some(format_solver_certificate(&nia_solver));
-                                    }
                                     let nia_model = nia_solver.get_model().ok_or_else(|| {
                                         "Missing Z3 QF_NIA model on SAT outcome".to_string()
                                     })?;
-                                    if record_tr {
-                                        cert_opt = Some(format_solver_certificate(&lia_solver));
-                                    }
                                     let probed = match probe_expr {
                                         Some(pe) => {
                                             let pa = nia_comp.compile_sym(pe)?;
-                                            eval_int_ast_i64(&nia_model, &pa).map_or(0, |v| v)
+                                            eval_int_ast_i64(&nia_model, &pa)
+                                                .ok_or("Unrepresentable range probe")?
                                         }
                                         None => 0,
                                     };
@@ -1375,6 +2053,17 @@ impl<'a> SmtContext<'a> {
                                         &nia_comp,
                                         witness_vars,
                                     );
+                                    if record_tr {
+                                        let raw_cert = format_assertions_certificate(
+                                            &nia_ctx,
+                                            &nia_comp.aux_assertions[..nia_orig_len],
+                                            true,
+                                        );
+                                        cert_opt = Some((
+                                            specialize_sat(&nia_ctx, raw_cert, &nia_model),
+                                            false,
+                                        ));
+                                    }
                                     RangeOutcome::Sat { witness, probed }
                                 }
                             }
@@ -1383,10 +2072,51 @@ impl<'a> SmtContext<'a> {
                 }
             }
         };
-        if let Some(c_str) = cert_opt {
-            z3.transcript.push(c_str);
+        if let Some((c_str, is_unsat)) = cert_opt {
+            z3.push_cert(c_str, is_unsat);
         }
         Ok(out)
+    }
+
+    fn compile_wide_range_solver<'ctx>(
+        &self,
+        z3_ctx: &'ctx Context,
+        query: &WideRangeQuery<'_>,
+        exact_products: bool,
+        budget_units: u32,
+    ) -> Result<(Solver<'ctx>, IntCompiler<'ctx, '_>, usize), String> {
+        let mut comp = IntCompiler::new(z3_ctx, self, exact_products);
+        for bc in query.base {
+            let ba = comp.compile_bool(bc)?;
+            comp.aux_assertions.push(ba);
+        }
+        let g_ast = comp.compile_bool(query.guard)?;
+        let lo_ast = comp.compile_sym(query.lo_expr)?;
+        let hi_ast = comp.compile_sym(query.hi_expr)?;
+        let min_ast = int_from_i128(z3_ctx, query.min_v)?;
+        let max_ast = int_from_i128(z3_ctx, query.max_v)?;
+        let viol_ast = Bool::or(z3_ctx, &[&lo_ast.lt(&min_ast), &hi_ast.gt(&max_ast)]);
+        comp.aux_assertions.push(g_ast);
+        comp.aux_assertions.push(viol_ast);
+        comp.emit_shared_factor_axioms();
+        let orig_len = comp.aux_assertions.len();
+
+        let solver = if !exact_products && !comp.used_bv_bridge {
+            let s = match Solver::new_for_logic(z3_ctx, "QF_LIA") {
+                Some(s) => s,
+                None => Solver::new(z3_ctx),
+            };
+            configure_solver_budget(&s, z3_ctx, budget_units, false);
+            s
+        } else {
+            let s = Solver::new(z3_ctx);
+            configure_nia_solver_budget(&s, z3_ctx, budget_units, comp.used_bv_bridge);
+            s
+        };
+        for a in &comp.aux_assertions {
+            solver.assert(a);
+        }
+        Ok((solver, comp, orig_len))
     }
 
     pub fn check_batch<M>(
@@ -1397,34 +2127,61 @@ impl<'a> SmtContext<'a> {
         if obligations.is_empty() {
             return Ok(BatchOutcome::AllUnsat);
         }
-        if self.domain_empty && !z3.record_transcript {
+        if self.domain_empty {
+            self.verify_static_obligation(z3, &BoolExpr::Lit(true), &BoolExpr::Lit(true));
             return Ok(BatchOutcome::AllUnsat);
         }
 
-        let env_unconstrained = self.find_any_unconstrained_in_env();
+        let mut scoped_ctx = Self {
+            contract: self.contract,
+            allowed_symbols: self.allowed_symbols.clone(),
+            var_bounds: self.var_bounds.clone(),
+            scalar_exprs: self.scalar_exprs.clone(),
+            dim_defaults: self.dim_defaults.clone(),
+            dim_constraints: self.dim_constraints.clone(),
+            exec_constraints: self.exec_constraints.clone(),
+            domain_empty: self.domain_empty,
+            fresh_counter: self.fresh_counter,
+        };
+
+        let env_unconstrained = scoped_ctx.find_any_unconstrained_in_env();
         let mut constrained_bv: Vec<BatchObligation<M>> = Vec::new();
         let mut constrained_int: Vec<BatchObligation<M>> = Vec::new();
         let mut unconstrained_obs: Vec<(String, BatchObligation<M>)> = Vec::new();
 
-        for ob in obligations {
-            if !z3.record_transcript {
-                if self.eval_static_bool(&ob.guard) == Some(false)
-                    || self.eval_static_bool(&ob.violation) == Some(false)
-                {
-                    continue;
+        for (ob_idx, mut ob) in obligations.into_iter().enumerate() {
+            let mut dma_bounds = BTreeMap::new();
+            scoped_ctx.collect_guard_var_bounds(&ob.guard, &mut dma_bounds);
+            if !dma_bounds.is_empty() {
+                for (old_v, (dlo, dhi)) in dma_bounds {
+                    let scoped_v = format!("{}_s{}", old_v, ob_idx);
+                    let rep_var = SymExpr::Var(scoped_v.clone());
+                    ob.guard = kverify_ir::expr::subst_bool(&ob.guard, &old_v, &rep_var);
+                    ob.violation = kverify_ir::expr::subst_bool(&ob.violation, &old_v, &rep_var);
+                    for (_, pe) in &mut ob.probe_exprs {
+                        *pe = kverify_ir::expr::subst_sym(pe, &old_v, &rep_var);
+                    }
+                    scoped_ctx.set_var_bounds_i128(&scoped_v, dlo, dhi.max(dlo));
                 }
-                let joint = BoolExpr::and(ob.guard.clone(), ob.violation.clone());
-                if self.eval_static_bool(&joint) == Some(false) {
-                    continue;
-                }
+            }
+            if scoped_ctx.eval_static_bool(&ob.guard) == Some(false)
+                || scoped_ctx.eval_static_bool(&ob.violation) == Some(false)
+            {
+                scoped_ctx.verify_static_obligation(z3, &ob.guard, &ob.violation);
+                continue;
+            }
+            let joint = BoolExpr::and(ob.guard.clone(), ob.violation.clone());
+            if scoped_ctx.eval_static_bool(&joint) == Some(false) {
+                scoped_ctx.verify_static_obligation(z3, &ob.guard, &ob.violation);
+                continue;
             }
             let unc = env_unconstrained
                 .clone()
-                .or_else(|| self.find_unconstrained_bool(&ob.guard))
-                .or_else(|| self.find_unconstrained_bool(&ob.violation));
+                .or_else(|| scoped_ctx.find_unconstrained_bool(&ob.guard))
+                .or_else(|| scoped_ctx.find_unconstrained_bool(&ob.violation));
             if let Some(t_name) = unc {
                 unconstrained_obs.push((t_name, ob));
-            } else if self.obligation_uses_bv64(&ob) {
+            } else if scoped_ctx.obligation_uses_bv64(&ob) {
                 constrained_bv.push(ob);
             } else {
                 constrained_int.push(ob);
@@ -1439,7 +2196,7 @@ impl<'a> SmtContext<'a> {
             if chunk.is_empty() {
                 break;
             }
-            match self.solve_bv64_chunk(z3, chunk, 350)? {
+            match scoped_ctx.solve_bv64_chunk(z3, chunk, 350)? {
                 ChunkResult::Unsat => {}
                 ChunkResult::Hit {
                     meta,
@@ -1452,16 +2209,32 @@ impl<'a> SmtContext<'a> {
                         probes,
                     });
                 }
-                ChunkResult::NeedSplit(mut items, reason) => {
+                ChunkResult::NeedSplit(mut items, _) => {
                     if items.len() <= 1 {
-                        if first_unknown.is_none() {
-                            first_unknown = Some(reason);
+                        match scoped_ctx.solve_bv64_chunk(z3, items, 1500)? {
+                            ChunkResult::Unsat => {}
+                            ChunkResult::Hit {
+                                meta,
+                                witness,
+                                probes,
+                            } => {
+                                return Ok(BatchOutcome::Hit {
+                                    meta,
+                                    witness,
+                                    probes,
+                                });
+                            }
+                            ChunkResult::NeedSplit(_, r2) => {
+                                if first_unknown.is_none() {
+                                    first_unknown = Some(r2);
+                                }
+                            }
                         }
                     } else {
                         let mid = items.len() / 2;
                         let right = items.split_off(mid);
                         for sub in [items, right] {
-                            match self.solve_bv64_chunk(z3, sub, 120)? {
+                            match scoped_ctx.solve_bv64_chunk(z3, sub, 200)? {
                                 ChunkResult::Unsat => {}
                                 ChunkResult::Hit {
                                     meta,
@@ -1492,7 +2265,7 @@ impl<'a> SmtContext<'a> {
             if chunk.is_empty() {
                 break;
             }
-            match self.solve_int_chunk(z3, chunk, 350, true)? {
+            match scoped_ctx.solve_int_chunk(z3, chunk, 350, true)? {
                 ChunkResult::Unsat => {}
                 ChunkResult::Hit {
                     meta,
@@ -1514,7 +2287,7 @@ impl<'a> SmtContext<'a> {
                         let mid = items.len() / 2;
                         let right = items.split_off(mid);
                         for sub in [items, right] {
-                            match self.solve_int_chunk(z3, sub, 120, false)? {
+                            match scoped_ctx.solve_int_chunk(z3, sub, 200, false)? {
                                 ChunkResult::Unsat => {}
                                 ChunkResult::Hit {
                                     meta,
@@ -1544,10 +2317,10 @@ impl<'a> SmtContext<'a> {
         }
 
         for (t_name, u_ob) in unconstrained_obs {
-            let single_res = if self.obligation_uses_bv64(&u_ob) {
-                self.solve_bv64_chunk(z3, vec![u_ob], 250)?
+            let single_res = if scoped_ctx.obligation_uses_bv64(&u_ob) {
+                scoped_ctx.solve_bv64_chunk(z3, vec![u_ob], 250)?
             } else {
-                self.solve_int_chunk(z3, vec![u_ob], 250, true)?
+                scoped_ctx.solve_int_chunk(z3, vec![u_ob], 250, true)?
             };
             match single_res {
                 ChunkResult::Unsat => {}
@@ -1570,14 +2343,15 @@ impl<'a> SmtContext<'a> {
         &self,
         z3: &mut Z3Process,
         mut chunk: Vec<BatchObligation<M>>,
-        timeout_ms: u32,
+        budget_units: u32,
     ) -> Result<ChunkResult<M>, String> {
         let refs: Vec<&BatchObligation<M>> = chunk.iter().collect();
-        let base = self.build_active_base_constraints(&refs, z3.record_transcript);
+        let base = self.build_active_base_constraints(&refs, false);
         let record_tr = z3.record_transcript;
-        let mut cert_opt: Option<String> = None;
+        let mut cert_opt: Option<(String, bool)> = None;
         let res = {
-            let z3_ctx = &z3.ctx;
+            let local_ctx = make_isolated_z3_context_with_budget(budget_units, true);
+            let z3_ctx = &local_ctx;
             let mut comp = BvCompiler::new(z3_ctx, self);
             for bc in &base {
                 let ba = comp.compile_bool(bc)?;
@@ -1602,14 +2376,13 @@ impl<'a> SmtContext<'a> {
                 let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
                 comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
             }
+            let orig_len = comp.aux_assertions.len();
 
             let solver = match Solver::new_for_logic(z3_ctx, "QF_BV") {
                 Some(s) => s,
                 None => Solver::new(z3_ctx),
             };
-            let mut params = Params::new(z3_ctx);
-            params.set_u32("timeout", timeout_ms);
-            solver.set_params(&params);
+            configure_solver_budget(&solver, z3_ctx, budget_units, true);
             for a in &comp.aux_assertions {
                 solver.assert(a);
             }
@@ -1617,7 +2390,14 @@ impl<'a> SmtContext<'a> {
             match solver.check() {
                 SatResult::Unsat => {
                     if record_tr {
-                        cert_opt = Some(format_solver_certificate(&solver));
+                        cert_opt = Some((
+                            format_assertions_certificate(
+                                z3_ctx,
+                                &comp.aux_assertions[..orig_len],
+                                false,
+                            ),
+                            true,
+                        ));
                     }
                     ChunkResult::Unsat
                 }
@@ -1629,9 +2409,6 @@ impl<'a> SmtContext<'a> {
                     ChunkResult::NeedSplit(chunk, format!("Z3 QF_BV returned unknown ({})", reason))
                 }
                 SatResult::Sat => {
-                    if record_tr {
-                        cert_opt = Some(format_solver_certificate(&solver));
-                    }
                     let model = solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 QF_BV model on SAT outcome".to_string())?;
@@ -1658,6 +2435,14 @@ impl<'a> SmtContext<'a> {
                     let witness_refs: Vec<&str> =
                         hit_ob.witness_vars.iter().map(|s| s.as_str()).collect();
                     let witness = self.extract_bv_witness(&model, &comp, &witness_refs);
+                    if record_tr {
+                        let raw_cert = format_assertions_certificate(
+                            z3_ctx,
+                            &comp.aux_assertions[..orig_len],
+                            false,
+                        );
+                        cert_opt = Some((specialize_sat(z3_ctx, raw_cert, &model), false));
+                    }
                     ChunkResult::Hit {
                         meta: hit_ob.meta,
                         witness,
@@ -1666,8 +2451,8 @@ impl<'a> SmtContext<'a> {
                 }
             }
         };
-        if let Some(c_str) = cert_opt {
-            z3.transcript.push(c_str);
+        if let Some((c_str, is_unsat)) = cert_opt {
+            z3.push_cert(c_str, is_unsat);
         }
         Ok(res)
     }
@@ -1711,17 +2496,18 @@ impl<'a> SmtContext<'a> {
         &self,
         z3: &mut Z3Process,
         mut chunk: Vec<BatchObligation<M>>,
-        timeout_ms: u32,
+        budget_units: u32,
         allow_split: bool,
     ) -> Result<ChunkResult<M>, String> {
         let refs: Vec<&BatchObligation<M>> = chunk.iter().collect();
-        let base = self.build_active_base_constraints(&refs, z3.record_transcript);
+        let base = self.build_active_base_constraints(&refs, false);
         let record_tr = z3.record_transcript;
-        let mut cert_opt: Option<String> = None;
+        let mut cert_opt: Option<(String, bool)> = None;
         let mut fallback_nia: Option<(Vec<(String, i64)>, Option<String>)> = None;
 
         let initial_res = {
-            let z3_ctx = &z3.ctx;
+            let local_ctx = make_isolated_z3_context_with_budget(budget_units, false);
+            let z3_ctx = &local_ctx;
             let mut comp = IntCompiler::new(z3_ctx, self, false);
             for bc in &base {
                 let ba = comp.compile_bool(bc)?;
@@ -1747,6 +2533,7 @@ impl<'a> SmtContext<'a> {
                 comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
             }
             comp.emit_shared_factor_axioms();
+            let orig_len = comp.aux_assertions.len();
 
             let solver = if !comp.used_bv_bridge {
                 match Solver::new_for_logic(z3_ctx, "QF_LIA") {
@@ -1756,9 +2543,7 @@ impl<'a> SmtContext<'a> {
             } else {
                 Solver::new(z3_ctx)
             };
-            let mut params = Params::new(z3_ctx);
-            params.set_u32("timeout", timeout_ms);
-            solver.set_params(&params);
+            configure_solver_budget(&solver, z3_ctx, budget_units, comp.used_bv_bridge);
             for a in &comp.aux_assertions {
                 solver.assert(a);
             }
@@ -1766,7 +2551,14 @@ impl<'a> SmtContext<'a> {
             match solver.check() {
                 SatResult::Unsat => {
                     if record_tr {
-                        cert_opt = Some(format_solver_certificate(&solver));
+                        cert_opt = Some((
+                            format_assertions_certificate(
+                                z3_ctx,
+                                &comp.aux_assertions[..orig_len],
+                                false,
+                            ),
+                            true,
+                        ));
                     }
                     Some(ChunkResult::Unsat)
                 }
@@ -1782,16 +2574,10 @@ impl<'a> SmtContext<'a> {
                     None
                 }
                 SatResult::Sat => {
-                    if record_tr {
-                        cert_opt = Some(format_solver_certificate(&solver));
-                    }
                     let model = solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 model on SAT outcome".to_string())?;
-                    if comp.bilinear_is_exact(&model) {
-                        if record_tr {
-                            cert_opt = Some(format_solver_certificate(&solver));
-                        }
+                    if comp.bilinear_obligations.is_empty() && comp.bilinear_is_exact(&model) {
                         let hit_idx = if chunk.len() == 1 {
                             0usize
                         } else {
@@ -1815,6 +2601,14 @@ impl<'a> SmtContext<'a> {
                         let witness_refs: Vec<&str> =
                             hit_ob.witness_vars.iter().map(|s| s.as_str()).collect();
                         let witness = self.extract_int_witness(&model, &comp, &witness_refs);
+                        if record_tr {
+                            let raw_cert = format_assertions_certificate(
+                                z3_ctx,
+                                &comp.aux_assertions[..orig_len],
+                                false,
+                            );
+                            cert_opt = Some((specialize_sat(z3_ctx, raw_cert, &model), false));
+                        }
                         Some(ChunkResult::Hit {
                             meta: hit_ob.meta,
                             witness,
@@ -1838,8 +2632,8 @@ impl<'a> SmtContext<'a> {
             }
         };
 
-        if let Some(c_str) = cert_opt {
-            z3.transcript.push(c_str);
+        if let Some((c_str, is_unsat)) = cert_opt {
+            z3.push_cert(c_str, is_unsat);
         }
         if let Some(done) = initial_res {
             return Ok(done);
@@ -1851,66 +2645,82 @@ impl<'a> SmtContext<'a> {
         };
         let candidate_pins = self.build_candidate_dim_pins(&lia_dim_pin);
 
-        let mut nia_cert: Option<String> = None;
-        let out = {
-            let z3_ctx = &z3.ctx;
-            let try_batch_nia = |items: &[BatchObligation<M>],
-                                 pins: &[(String, i64)],
-                                 t_ms: u32|
-             -> Result<
-                (SatResult, Solver<'_>, IntCompiler<'_, '_>, Vec<Bool<'_>>),
-                String,
-            > {
-                let mut comp = IntCompiler::new(z3_ctx, self, true);
-                for bc in &base {
-                    let ba = comp.compile_bool(bc)?;
-                    comp.aux_assertions.push(ba);
-                }
-                let mut indicators: Vec<Bool<'_>> = Vec::with_capacity(items.len());
-                if items.len() == 1 {
-                    let ga = comp.compile_bool(&items[0].guard)?;
-                    let va = comp.compile_bool(&items[0].violation)?;
-                    comp.aux_assertions.push(ga);
-                    comp.aux_assertions.push(va);
-                } else {
-                    for (idx, ob) in items.iter().enumerate() {
-                        let ga = comp.compile_bool(&ob.guard)?;
-                        let va = comp.compile_bool(&ob.violation)?;
-                        let conj = Bool::and(z3_ctx, &[&ga, &va]);
-                        let ind = Bool::new_const(z3_ctx, format!("__nia_ind_{}", idx));
-                        comp.aux_assertions.push(ind._eq(&conj));
-                        indicators.push(ind);
-                    }
-                    let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
-                    comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
-                }
-                for (dn, dv) in pins {
-                    let d_ast = comp.get_or_declare_var(dn);
-                    comp.aux_assertions
-                        .push(d_ast._eq(&Int::from_i64(z3_ctx, *dv)));
-                }
-                let solver = Solver::new(z3_ctx);
-                let mut params = Params::new(z3_ctx);
-                params.set_u32("timeout", t_ms);
-                solver.set_params(&params);
-                for a in &comp.aux_assertions {
-                    solver.assert(a);
-                }
-                let res = solver.check();
-                Ok((res, solver, comp, indicators))
-            };
+        enum NiaOutcome {
+            Unsat(Option<String>),
+            Unknown(String),
+            Sat {
+                hit_idx: usize,
+                witness: BTreeMap<String, i64>,
+                probes: BTreeMap<String, i64>,
+                cert: Option<String>,
+            },
+        }
 
-            let mut pin_hit = None;
-            for pin_set in &candidate_pins {
-                let (res, solver, mut comp, indicators) = try_batch_nia(&chunk, pin_set, 45)?;
-                if res == SatResult::Sat {
-                    if record_tr {
-                        nia_cert = Some(format_solver_certificate(&solver));
-                    }
+        let run_nia_attempt = |items: &[BatchObligation<M>],
+                               pins: &[(String, i64)],
+                               t_ms: u32|
+         -> Result<NiaOutcome, String> {
+            let local_ctx = make_isolated_z3_context_with_budget(t_ms, false);
+            let z3_ctx = &local_ctx;
+            let mut comp = IntCompiler::new(z3_ctx, self, true);
+            for bc in &base {
+                let ba = comp.compile_bool(bc)?;
+                comp.aux_assertions.push(ba);
+            }
+            let mut indicators: Vec<Bool<'_>> = Vec::with_capacity(items.len());
+            if items.len() == 1 {
+                let ga = comp.compile_bool(&items[0].guard)?;
+                let va = comp.compile_bool(&items[0].violation)?;
+                comp.aux_assertions.push(ga);
+                comp.aux_assertions.push(va);
+            } else {
+                for (idx, ob) in items.iter().enumerate() {
+                    let ga = comp.compile_bool(&ob.guard)?;
+                    let va = comp.compile_bool(&ob.violation)?;
+                    let conj = Bool::and(z3_ctx, &[&ga, &va]);
+                    let ind = Bool::new_const(z3_ctx, format!("__nia_ind_{}", idx));
+                    comp.aux_assertions.push(ind._eq(&conj));
+                    indicators.push(ind);
+                }
+                let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
+                comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
+            }
+            for (dn, dv) in pins {
+                let d_ast = comp.get_or_declare_var(dn);
+                comp.aux_assertions
+                    .push(d_ast._eq(&Int::from_i64(z3_ctx, *dv)));
+            }
+            let orig_len = comp.aux_assertions.len();
+            let solver = Solver::new(z3_ctx);
+            configure_nia_solver_budget(&solver, z3_ctx, t_ms, comp.used_bv_bridge);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+            match solver.check() {
+                SatResult::Unsat => {
+                    let cert = if record_tr {
+                        Some(format_assertions_certificate(
+                            z3_ctx,
+                            &comp.aux_assertions[..orig_len],
+                            true,
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok(NiaOutcome::Unsat(cert))
+                }
+                SatResult::Unknown => {
+                    let reason = match solver.get_reason_unknown() {
+                        Some(r) => r,
+                        None => "unknown".to_string(),
+                    };
+                    Ok(NiaOutcome::Unknown(reason))
+                }
+                SatResult::Sat => {
                     let model = solver
                         .get_model()
                         .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
-                    let hit_idx = if chunk.len() == 1 {
+                    let hit_idx = if items.len() == 1 {
                         0usize
                     } else {
                         let mut found = 0usize;
@@ -1923,18 +2733,52 @@ impl<'a> SmtContext<'a> {
                         found
                     };
                     let mut probes = BTreeMap::new();
-                    for (pname, pexpr) in &chunk[hit_idx].probe_exprs {
+                    for (pname, pexpr) in &items[hit_idx].probe_exprs {
                         let past = comp.compile_sym(pexpr)?;
                         if let Some(pv) = eval_int_ast_i64(&model, &past) {
                             probes.insert(pname.clone(), pv);
                         }
                     }
-                    let witness_refs: Vec<&str> = chunk[hit_idx]
+                    let witness_refs: Vec<&str> = items[hit_idx]
                         .witness_vars
                         .iter()
                         .map(|s| s.as_str())
                         .collect();
                     let witness = self.extract_int_witness(&model, &comp, &witness_refs);
+                    let cert = if record_tr {
+                        let raw = format_assertions_certificate(
+                            z3_ctx,
+                            &comp.aux_assertions[..orig_len],
+                            true,
+                        );
+                        Some(specialize_sat(z3_ctx, raw, &model))
+                    } else {
+                        None
+                    };
+                    Ok(NiaOutcome::Sat {
+                        hit_idx,
+                        witness,
+                        probes,
+                        cert,
+                    })
+                }
+            }
+        };
+
+        let mut nia_cert: Option<(String, bool)> = None;
+        let out = {
+            let mut pin_hit = None;
+            for pin_set in &candidate_pins {
+                if let NiaOutcome::Sat {
+                    hit_idx,
+                    witness,
+                    probes,
+                    cert,
+                } = run_nia_attempt(&chunk, pin_set, 120)?
+                {
+                    if let Some(c) = cert {
+                        nia_cert = Some((c, false));
+                    }
                     pin_hit = Some((hit_idx, witness, probes));
                     break;
                 }
@@ -1947,61 +2791,42 @@ impl<'a> SmtContext<'a> {
                     witness,
                     probes,
                 }
-            } else if let Some(lia_reason) = lia_timeout_reason {
-                let rest = if allow_split { chunk } else { Vec::new() };
-                ChunkResult::NeedSplit(rest, lia_reason)
+            } else if allow_split && chunk.len() > 1 && lia_timeout_reason.is_some() {
+                let msg = match lia_timeout_reason {
+                    Some(r) => r,
+                    None => String::from("Z3 returned unknown"),
+                };
+                ChunkResult::NeedSplit(chunk, msg)
             } else {
-                let nia_timeout_ms = if allow_split { 450 } else { 2500 };
-                let (res, solver, mut comp, indicators) =
-                    try_batch_nia(&chunk, &[], nia_timeout_ms)?;
-                match res {
-                    SatResult::Unsat => {
-                        if record_tr {
-                            nia_cert = Some(format_solver_certificate(&solver));
+                let nia_budget_units = if allow_split && chunk.len() > 1 {
+                    1000
+                } else {
+                    2500
+                };
+                match run_nia_attempt(&chunk, &[], nia_budget_units)? {
+                    NiaOutcome::Unsat(cert) => {
+                        if let Some(c) = cert {
+                            nia_cert = Some((c, true));
                         }
                         ChunkResult::Unsat
                     }
-                    SatResult::Unknown => {
-                        let reason = match solver.get_reason_unknown() {
-                            Some(r) => r,
-                            None => "unknown".to_string(),
-                        };
+                    NiaOutcome::Unknown(reason) => {
                         let rest = if allow_split { chunk } else { Vec::new() };
                         ChunkResult::NeedSplit(
                             rest,
                             format!("Z3 QF_NIA returned unknown ({})", reason),
                         )
                     }
-                    SatResult::Sat => {
-                        if record_tr {
-                            nia_cert = Some(format_solver_certificate(&solver));
+                    NiaOutcome::Sat {
+                        hit_idx,
+                        witness,
+                        probes,
+                        cert,
+                    } => {
+                        if let Some(c) = cert {
+                            nia_cert = Some((c, false));
                         }
-                        let model = solver
-                            .get_model()
-                            .ok_or_else(|| "Missing Z3 QF_NIA model on SAT outcome".to_string())?;
-                        let hit_idx = if chunk.len() == 1 {
-                            0usize
-                        } else {
-                            let mut found = 0usize;
-                            for (idx, ind) in indicators.iter().enumerate() {
-                                if model.eval(ind, true).and_then(|b| b.as_bool()) == Some(true) {
-                                    found = idx;
-                                    break;
-                                }
-                            }
-                            found
-                        };
                         let hit_ob = chunk.swap_remove(hit_idx);
-                        let mut probes = BTreeMap::new();
-                        for (pname, pexpr) in &hit_ob.probe_exprs {
-                            let past = comp.compile_sym(pexpr)?;
-                            if let Some(pv) = eval_int_ast_i64(&model, &past) {
-                                probes.insert(pname.clone(), pv);
-                            }
-                        }
-                        let witness_refs: Vec<&str> =
-                            hit_ob.witness_vars.iter().map(|s| s.as_str()).collect();
-                        let witness = self.extract_int_witness(&model, &comp, &witness_refs);
                         ChunkResult::Hit {
                             meta: hit_ob.meta,
                             witness,
@@ -2011,8 +2836,8 @@ impl<'a> SmtContext<'a> {
                 }
             }
         };
-        if let Some(c_str) = nia_cert {
-            z3.transcript.push(c_str);
+        if let Some((c_str, is_unsat)) = nia_cert {
+            z3.push_cert(c_str, is_unsat);
         }
         Ok(out)
     }
@@ -2036,17 +2861,32 @@ impl<'a> SmtContext<'a> {
             }
         }
         for &wv in witness_vars {
-            if !witness.contains_key(wv) {
+            let pub_k = match wv.strip_prefix("__kv_") {
+                Some(clean) => clean,
+                None => wv,
+            };
+            if !witness.contains_key(pub_k) {
                 if let Some(ast) = comp.var_map.get(wv) {
                     if let Some(v) = eval_bv_ast_i64(model, ast) {
-                        witness.insert(wv.to_string(), v);
+                        witness.insert(pub_k.to_string(), v);
                     }
                 }
             }
         }
-        for ((t_name, _), ast) in &comp.uninterp_map {
+        for (name, ast) in &comp.var_map {
+            if name.starts_with("step_") || name.starts_with("__f2i_") {
+                if let Some(v) = eval_bv_ast_i64(model, ast) {
+                    witness.insert(name.clone(), v);
+                }
+            }
+        }
+        for ((t_name, offset, _, _), (address, ast)) in &comp.uninterp_map {
             if let Some(v) = eval_bv_ast_i64(model, ast) {
-                witness.insert(format!("load({})", t_name), v);
+                if let Some(addr) = eval_bv_ast_i64(model, address) {
+                    witness.insert(format!("load({t_name},{addr})"), v);
+                } else {
+                    witness.insert(format!("load({t_name},{offset:?})"), v);
+                }
             }
         }
         witness
@@ -2071,17 +2911,32 @@ impl<'a> SmtContext<'a> {
             }
         }
         for &wv in witness_vars {
-            if !witness.contains_key(wv) {
+            let pub_k = match wv.strip_prefix("__kv_") {
+                Some(clean) => clean,
+                None => wv,
+            };
+            if !witness.contains_key(pub_k) {
                 if let Some(ast) = comp.var_map.get(wv) {
                     if let Some(v) = eval_int_ast_i64(model, ast) {
-                        witness.insert(wv.to_string(), v);
+                        witness.insert(pub_k.to_string(), v);
                     }
                 }
             }
         }
-        for ((t_name, _), ast) in &comp.uninterp_map {
+        for (name, ast) in &comp.var_map {
+            if name.starts_with("step_") || name.starts_with("__f2i_") {
+                if let Some(v) = eval_int_ast_i64(model, ast) {
+                    witness.insert(name.clone(), v);
+                }
+            }
+        }
+        for ((t_name, offset, _, _), (address, ast)) in &comp.uninterp_map {
             if let Some(v) = eval_int_ast_i64(model, ast) {
-                witness.insert(format!("load({})", t_name), v);
+                if let Some(addr) = eval_int_ast_i64(model, address) {
+                    witness.insert(format!("load({t_name},{addr})"), v);
+                } else {
+                    witness.insert(format!("load({t_name},{offset:?})"), v);
+                }
             }
         }
         witness
@@ -2094,9 +2949,31 @@ impl<'a> SmtContext<'a> {
         tensor_leaves: &[(String, String, Option<SymExpr>)],
         fp_smt2_script: &str,
         witness_vars: &[&str],
-        timeout_ms: u32,
+        budget_units: u32,
     ) -> Result<SatOutcome, String> {
-        if self.domain_empty && !z3.record_transcript {
+        self.check_combined_int_fp(
+            z3,
+            guard,
+            tensor_leaves,
+            &[],
+            fp_smt2_script,
+            witness_vars,
+            budget_units,
+        )
+    }
+
+    pub fn check_combined_int_fp(
+        &self,
+        z3: &mut Z3Process,
+        guard: &BoolExpr,
+        tensor_leaves: &[(String, String, Option<SymExpr>)],
+        int_bool_bindings: &[(String, BoolExpr)],
+        fp_smt2_script: &str,
+        witness_vars: &[&str],
+        budget_units: u32,
+    ) -> Result<SatOutcome, String> {
+        if self.domain_empty {
+            self.verify_static_obligation(z3, &BoolExpr::Lit(true), &BoolExpr::Lit(true));
             return Ok(SatOutcome::Unsat);
         }
         let mut unc = self
@@ -2119,164 +2996,501 @@ impl<'a> SmtContext<'a> {
             )));
         }
 
+        let mut used = BTreeSet::new();
+        for ec in &self.exec_constraints {
+            self.collect_expanded_bool_vars(ec, &mut used);
+        }
+        self.collect_expanded_bool_vars(guard, &mut used);
+        for (_, be) in int_bool_bindings {
+            self.collect_expanded_bool_vars(be, &mut used);
+        }
+        for (_, _, oe_opt) in tensor_leaves {
+            if let Some(oe) = oe_opt {
+                self.collect_expanded_sym_vars(oe, &mut used);
+            }
+        }
+
         let record_tr = z3.record_transcript;
-        let mut fp_eq_lines = String::new();
-        let mut neq_witness: Option<BTreeMap<String, i64>> = None;
-        for i in 0..tensor_leaves.len() {
-            for j in (i + 1)..tensor_leaves.len() {
-                if tensor_leaves[i].1 != tensor_leaves[j].1 {
-                    continue;
+        let (cert_opt, out) = {
+            let local_ctx = make_isolated_z3_context_with_budget(budget_units, true);
+            let mut off_vars: Vec<Option<String>> = Vec::with_capacity(tensor_leaves.len());
+            let mut active_offs: Vec<(usize, String)> = Vec::new();
+            for (idx, (_, _, oe_opt)) in tensor_leaves.iter().enumerate() {
+                if oe_opt.is_some() {
+                    let oname = format!("__leaf_off_{}", idx);
+                    active_offs.push((idx, oname.clone()));
+                    off_vars.push(Some(oname));
+                } else {
+                    off_vars.push(None);
                 }
-                let (Some(off_i), Some(off_j)) = (&tensor_leaves[i].2, &tensor_leaves[j].2) else {
-                    continue;
-                };
-                if off_i == off_j {
-                    fp_eq_lines.push_str(&format!(
-                        "(assert (= {} {}))\n",
-                        tensor_leaves[i].0, tensor_leaves[j].0
-                    ));
-                    continue;
-                }
-                let neq_cond = BoolExpr::cmp(CmpOp::Ne, off_i.clone(), off_j.clone());
-                z3.record_transcript = false;
-                let sub_res = self.check_single(z3, guard, &neq_cond, witness_vars);
-                z3.record_transcript = record_tr;
-                match sub_res? {
-                    SatOutcome::Unsat => {
-                        fp_eq_lines.push_str(&format!(
-                            "(assert (= {} {}))\n",
-                            tensor_leaves[i].0, tensor_leaves[j].0
+            }
+
+            let mut bridge_decls = String::new();
+            for (bname, _) in int_bool_bindings {
+                bridge_decls.push_str(&format!("(declare-const {} Bool)\n", bname));
+            }
+            for (_, oname) in &active_offs {
+                bridge_decls.push_str(&format!("(declare-const {} Int)\n", oname));
+            }
+
+            let mut alias_lines = String::new();
+            for i in 0..tensor_leaves.len() {
+                for j in (i + 1)..tensor_leaves.len() {
+                    if matches!((&tensor_leaves[i].2,&tensor_leaves[j].2),(Some(SymExpr::Const(a)),Some(SymExpr::Const(b))) if a!=b)
+                        || tensor_leaves[i].1 != tensor_leaves[j].1
+                    {
+                        continue;
+                    }
+                    if let (Some(oi), Some(oj)) = (&off_vars[i], &off_vars[j]) {
+                        alias_lines.push_str(&format!(
+                            "(assert (=> (= {} {}) (= {} {})))\n",
+                            oi, oj, tensor_leaves[i].0, tensor_leaves[j].0
                         ));
                     }
-                    SatOutcome::Sat(w) => {
-                        if neq_witness.is_none() {
-                            neq_witness = Some(w);
+                }
+            }
+            let fp_inputs: Vec<_> = fp_smt2_script
+                .lines()
+                .filter_map(|line| {
+                    line.trim()
+                        .strip_prefix("(declare-const ")?
+                        .strip_suffix(" (_ FloatingPoint 8 24))")
+                })
+                .collect();
+            for (i, name) in fp_inputs.iter().enumerate() {
+                alias_lines.push_str(&format!(
+                    "(declare-const __kv_fp_bits_{i} (_ BitVec 32))\n(assert (= __kv_fp_bits_{i} (fp.to_ieee_bv {name})))\n"
+                ));
+            }
+            let hazard_names: Vec<String> = fp_smt2_script
+                .lines()
+                .filter_map(|line| {
+                    let label = line
+                        .trim()
+                        .strip_prefix("(declare-const __hazard_")?
+                        .strip_suffix(" Bool)")?;
+                    Some(format!("__hazard_{label}"))
+                })
+                .collect();
+
+            let mut probe_lines = String::from("(declare-const __kv_bridge_probe Bool)\n");
+            for (bname, _) in int_bool_bindings {
+                probe_lines.push_str(&format!("(assert (=> __kv_bridge_probe {bname}))\n"));
+            }
+            for (_, oname) in &active_offs {
+                probe_lines.push_str(&format!("(assert (=> __kv_bridge_probe (= {oname} 0)))\n"));
+            }
+            for i in 0..fp_inputs.len() {
+                probe_lines.push_str(&format!(
+                    "(assert (=> __kv_bridge_probe (= __kv_fp_bits_{i} #x00000000)))\n"
+                ));
+            }
+            for hname in &hazard_names {
+                probe_lines.push_str(&format!("(assert (=> __kv_bridge_probe {hname}))\n"));
+            }
+
+            let fp_stage = Solver::new(&local_ctx);
+            let staged_script = format!("{bridge_decls}{fp_smt2_script}{alias_lines}{probe_lines}");
+            fp_stage.from_string(staged_script.as_str());
+            let staged_asts = fp_stage.get_assertions();
+            let probe_count =
+                int_bool_bindings.len() + active_offs.len() + fp_inputs.len() + hazard_names.len();
+            if staged_asts.len() < probe_count {
+                return Err("Incomplete staged QF_FP assertion vector".to_string());
+            }
+            let real_fp_len = staged_asts.len() - probe_count;
+            let fp_asts = &staged_asts[..real_fp_len];
+            let probe_slice = &staged_asts[real_fp_len..];
+            let mut p_cursor = 0usize;
+
+            let mut parsed_bools = Vec::with_capacity(int_bool_bindings.len());
+            for _ in 0..int_bool_bindings.len() {
+                let b_ast = probe_slice[p_cursor]
+                    .nth_child(1)
+                    .and_then(|d| d.as_bool())
+                    .ok_or_else(|| "Failed extracting bridged Bool AST node".to_string())?;
+                parsed_bools.push(b_ast);
+                p_cursor += 1;
+            }
+
+            let mut parsed_offs = Vec::with_capacity(active_offs.len());
+            for _ in 0..active_offs.len() {
+                let eq_node = probe_slice[p_cursor]
+                    .nth_child(1)
+                    .ok_or_else(|| "Failed extracting bridged Int equality node".to_string())?;
+                let c0 = eq_node
+                    .nth_child(0)
+                    .and_then(|d| d.as_int())
+                    .ok_or_else(|| "Missing LHS Int child on bridge probe".to_string())?;
+                let c1 = eq_node
+                    .nth_child(1)
+                    .and_then(|d| d.as_int())
+                    .ok_or_else(|| "Missing RHS Int child on bridge probe".to_string())?;
+                let o_ast = if c0.as_i64().is_none() { c0 } else { c1 };
+                parsed_offs.push(o_ast);
+                p_cursor += 1;
+            }
+
+            let mut parsed_fp_bits = Vec::with_capacity(fp_inputs.len());
+            for _ in 0..fp_inputs.len() {
+                let eq_node = probe_slice[p_cursor]
+                    .nth_child(1)
+                    .ok_or_else(|| "Failed extracting bridged BV equality node".to_string())?;
+                let c0 = eq_node
+                    .nth_child(0)
+                    .and_then(|d| d.as_bv())
+                    .ok_or_else(|| "Missing LHS BV child on bridge probe".to_string())?;
+                let c1 = eq_node
+                    .nth_child(1)
+                    .and_then(|d| d.as_bv())
+                    .ok_or_else(|| "Missing RHS BV child on bridge probe".to_string())?;
+                let bv_ast = if c0.as_u64().is_none() { c0 } else { c1 };
+                parsed_fp_bits.push(bv_ast);
+                p_cursor += 1;
+            }
+
+            let mut parsed_hazards = Vec::with_capacity(hazard_names.len());
+            for _ in 0..hazard_names.len() {
+                let h_ast = probe_slice[p_cursor]
+                    .nth_child(1)
+                    .and_then(|d| d.as_bool())
+                    .ok_or_else(|| "Failed extracting bridged hazard Bool AST node".to_string())?;
+                parsed_hazards.push(h_ast);
+                p_cursor += 1;
+            }
+
+            let mut comp = IntCompiler::new(&local_ctx, self, true);
+            for d_name in &self.contract.dim_order {
+                if used.contains(d_name) {
+                    if let Some(dcs) = self.dim_constraints.get(d_name) {
+                        for dc in dcs {
+                            let ba = comp.compile_bool(dc)?;
+                            comp.aux_assertions.push(ba);
                         }
-                    }
-                    SatOutcome::Unknown(r) => {
-                        return Ok(SatOutcome::Unknown(r));
                     }
                 }
             }
-        }
+            for ec in &self.exec_constraints {
+                let ba = comp.compile_bool(ec)?;
+                comp.aux_assertions.push(ba);
+            }
+            let ga = comp.compile_bool(guard)?;
+            comp.aux_assertions.push(ga);
 
-        let full_fp_script = if fp_eq_lines.is_empty() {
-            fp_smt2_script.to_string()
-        } else {
-            format!("{}{}", fp_eq_lines, fp_smt2_script)
+            for ((_, bexpr), b_ast) in int_bool_bindings.iter().zip(&parsed_bools) {
+                let compiled = comp.compile_bool(bexpr)?;
+                comp.aux_assertions.push(b_ast._eq(&compiled));
+            }
+            for (&(leaf_idx, _), ov) in active_offs.iter().zip(&parsed_offs) {
+                if let Some(ref oe) = tensor_leaves[leaf_idx].2 {
+                    let oa = comp.compile_sym(oe)?;
+                    comp.aux_assertions.push(ov._eq(&oa));
+                }
+            }
+            comp.aux_assertions.extend(fp_asts.iter().cloned());
+            let orig_len = comp.aux_assertions.len();
+
+            let solver = Solver::new(&local_ctx);
+            configure_solver_budget(&solver, &local_ctx, budget_units, true);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+
+            match solver.check() {
+                SatResult::Unsat => {
+                    let cert = if record_tr {
+                        Some((
+                            format_assertions_certificate(
+                                &local_ctx,
+                                &comp.aux_assertions[..orig_len],
+                                false,
+                            ),
+                            true,
+                        ))
+                    } else {
+                        None
+                    };
+                    (cert, SatOutcome::Unsat)
+                }
+                SatResult::Unknown => {
+                    let reason = match solver.get_reason_unknown() {
+                        Some(r) => r,
+                        None => "unknown".to_string(),
+                    };
+                    (
+                        None,
+                        SatOutcome::Unknown(format!(
+                            "Z3 combined Int+FP returned unknown ({})",
+                            reason
+                        )),
+                    )
+                }
+                SatResult::Sat => {
+                    let model = solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 model on combined Int+FP SAT".to_string())?;
+                    let mut witness = self.extract_int_witness(&model, &comp, witness_vars);
+                    for (name, bits_ast) in fp_inputs.iter().zip(&parsed_fp_bits) {
+                        let v = model
+                            .eval(bits_ast, true)
+                            .and_then(|a| a.as_u64())
+                            .ok_or_else(|| format!("Missing bits for {name}"))?;
+                        witness.insert(format!("bits({name})"), v as i64);
+                    }
+                    for (hname, h_ast) in hazard_names.iter().zip(&parsed_hazards) {
+                        if model.eval(h_ast, true).and_then(|b| b.as_bool()) == Some(true) {
+                            witness.insert(hname.clone(), 1);
+                        }
+                    }
+                    for (&(leaf_idx, _), o_ast) in active_offs.iter().zip(&parsed_offs) {
+                        if let Some(v) = eval_int_ast_i64(&model, o_ast) {
+                            witness.insert(
+                                format!(
+                                    "offset({},{})",
+                                    tensor_leaves[leaf_idx].1, tensor_leaves[leaf_idx].0
+                                ),
+                                v,
+                            );
+                        }
+                    }
+                    let cert = if record_tr {
+                        let raw_cert = format_assertions_certificate(
+                            &local_ctx,
+                            &comp.aux_assertions[..orig_len],
+                            false,
+                        );
+                        Some((specialize_sat(&local_ctx, raw_cert, &model), false))
+                    } else {
+                        None
+                    };
+                    (cert, SatOutcome::Sat(witness))
+                }
+            }
         };
+        if let Some((c, is_unsat)) = cert_opt {
+            z3.push_cert(c, is_unsat);
+        }
+        Ok(out)
+    }
 
-        let mut probe_lines = String::new();
-        if !tensor_leaves.is_empty() && tensor_leaves.len() <= 4 {
-            let basis_bits: [u32; 10] = [
-                0.0f32.to_bits(),
-                (-0.0f32).to_bits(),
-                1.0f32.to_bits(),
-                (-1.0f32).to_bits(),
-                2.0f32.to_bits(),
-                0.5f32.to_bits(),
-                1.0e10f32.to_bits(),
-                (-1.0e10f32).to_bits(),
-                1.8446744e19f32.to_bits(),
-                (-1.8446744e19f32).to_bits(),
-            ];
-            let basis_lits: Vec<String> = basis_bits.iter().map(|b| f32_bits_to_smt2(*b)).collect();
-            for (fp_var, _, _) in tensor_leaves {
-                let mut opts = Vec::with_capacity(basis_lits.len());
-                for lit in &basis_lits {
-                    opts.push(format!("(= {} {})", fp_var, lit));
-                }
-                probe_lines.push_str(&format!("(assert (or {}))\n", opts.join(" ")));
-            }
+    pub fn verify_concrete_division_obligation(
+        &self,
+        z3: &mut Z3Process,
+        obligations: &[(BoolExpr, SymExpr)],
+        witness: &BTreeMap<String, i64>,
+    ) -> Result<SatOutcome, String> {
+        if self.domain_empty {
+            self.verify_static_obligation(z3, &BoolExpr::Lit(true), &BoolExpr::Lit(true));
+            return Ok(SatOutcome::Unsat);
+        }
+        if obligations.is_empty() {
+            return Ok(SatOutcome::Unknown(
+                "Concrete division witness lacks a lowered divisor obligation".to_string(),
+            ));
         }
 
-        let mut cert_opt: Option<String> = None;
-        let fp_res = {
-            let z3_ctx = &z3.ctx;
-            let mut quick_sat = false;
-            if !probe_lines.is_empty() {
-                let probe_solver = match Solver::new_for_logic(z3_ctx, "QF_FP") {
-                    Some(s) => s,
-                    None => Solver::new(z3_ctx),
-                };
-                let mut p_params = Params::new(z3_ctx);
-                p_params.set_u32("timeout", 600);
-                probe_solver.set_params(&p_params);
-                let probe_script = format!("{}{}", full_fp_script, probe_lines);
-                probe_solver.from_string(probe_script.as_str());
-                if probe_solver.check() == SatResult::Sat {
-                    quick_sat = true;
-                    if record_tr {
-                        cert_opt = Some(format!("(reset)\n{}(check-sat)\n", probe_script));
+        let record_tr = z3.record_transcript;
+        let (cert_opt, out) = {
+            let local_ctx = make_isolated_z3_context_with_budget(1000, true);
+            let fp_stage = Solver::new(&local_ctx);
+            let mut comp = IntCompiler::new(&local_ctx, self, true);
+
+            for d_name in &self.contract.dim_order {
+                if let Some(dcs) = self.dim_constraints.get(d_name) {
+                    for dc in dcs {
+                        let ba = comp.compile_bool(dc)?;
+                        comp.aux_assertions.push(ba);
+                    }
+                }
+                if let Some(&dv) = witness.get(d_name) {
+                    let da = comp.get_or_declare_var(d_name);
+                    comp.aux_assertions
+                        .push(da._eq(&Int::from_i64(&local_ctx, dv)));
+                }
+            }
+            for s_name in &self.contract.scalar_order {
+                if let Some(&sv) = witness.get(s_name) {
+                    let sa = comp.get_or_declare_var(s_name);
+                    comp.aux_assertions
+                        .push(sa._eq(&Int::from_i64(&local_ctx, sv)));
+                }
+            }
+            for ec in &self.exec_constraints {
+                let ba = comp.compile_bool(ec)?;
+                comp.aux_assertions.push(ba);
+            }
+            for coord in ["block_idx", "tid", "ctaid_x", "ctaid_y", "ctaid_z"] {
+                if let Some(&cv) = witness.get(coord) {
+                    let ca = comp.get_or_declare_var(coord);
+                    comp.aux_assertions
+                        .push(ca._eq(&Int::from_i64(&local_ctx, cv)));
+                }
+            }
+
+            let mut f2i_vars = BTreeSet::new();
+            let mut disjuncts = Vec::with_capacity(obligations.len());
+            for (g_expr, div_expr) in obligations {
+                collect_sym_vars(div_expr, &mut f2i_vars);
+                let mut g_vars = BTreeSet::new();
+                kverify_ir::expr::collect_bool_vars(g_expr, &mut g_vars);
+                f2i_vars.extend(g_vars);
+                let ga = comp.compile_bool(g_expr)?;
+                let da = comp.compile_sym(div_expr)?;
+                let zero_div = da._eq(&Int::from_i64(&local_ctx, 0));
+                disjuncts.push(Bool::and(&local_ctx, &[&ga, &zero_div]));
+            }
+            let disj_refs: Vec<&Bool<'_>> = disjuncts.iter().collect();
+            comp.aux_assertions.push(Bool::or(&local_ctx, &disj_refs));
+
+            let mut fp_regs: Vec<(String, u32)> = Vec::new();
+            for (wk, &wv) in witness {
+                if let Some(inner) = wk.strip_prefix("bits(").and_then(|s| s.strip_suffix(')')) {
+                    if let Ok(bits_u32) = u32::try_from(wv) {
+                        let safe_sym = format!(
+                            "__witness_fp_{}",
+                            inner.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+                        );
+                        fp_regs.push((safe_sym, bits_u32));
                     }
                 }
             }
 
-            if quick_sat {
-                Ok(Some(()))
-            } else {
-                let solver = match Solver::new_for_logic(z3_ctx, "QF_FP") {
-                    Some(s) => s,
-                    None => Solver::new(z3_ctx),
-                };
-                let mut params = Params::new(z3_ctx);
-                params.set_u32("timeout", timeout_ms);
-                solver.set_params(&params);
-                solver.from_string(full_fp_script.as_str());
+            let mut extra_fp_smt2 = String::new();
+            for (fp_sym, bits_u32) in &fp_regs {
+                extra_fp_smt2.push_str(&format!(
+                    "(declare-const {fp_sym} (_ FloatingPoint 8 24))\n(assert (= {fp_sym} {}))\n",
+                    f32_bits_to_smt2(*bits_u32)
+                ));
+            }
 
-                match solver.check() {
-                    SatResult::Unsat => {
-                        if record_tr {
-                            cert_opt = Some(format!("(reset)\n{}(check-sat)\n", full_fp_script));
-                        }
-                        Ok(None)
-                    }
-                    SatResult::Unknown => {
-                        let reason = match solver.get_reason_unknown() {
-                            Some(r) => r,
-                            None => "unknown".to_string(),
+            for fv in f2i_vars {
+                if !fv.starts_with("__f2i_") {
+                    continue;
+                }
+                let reg_stem = fv
+                    .find('%')
+                    .map(|idx| &fv[idx..])
+                    .map(|s| match s.find("__ssa") {
+                        Some(p) => &s[..p],
+                        None => s,
+                    });
+                let Some(stem) = reg_stem else {
+                    continue;
+                };
+                let Some(&rv) = witness.get(stem) else {
+                    continue;
+                };
+                let fa = comp.get_or_declare_var(&fv);
+                comp.aux_assertions
+                    .push(fa._eq(&Int::from_i64(&local_ctx, rv)));
+                if !fp_regs.is_empty() {
+                    let is_unsigned = fv.starts_with("__f2i_u32_");
+                    let is_ftz = fv.contains("_ftz_");
+                    let bv_target = if is_unsigned {
+                        let Ok(uv) = u32::try_from(rv) else {
+                            return Ok(SatOutcome::Unknown(format!(
+                                "Out-of-range unsigned witness value {} for {}",
+                                rv, fv
+                            )));
                         };
-                        Err(format!("Z3 QF_FP returned unknown ({})", reason))
+                        format!("#x{:08x}", uv)
+                    } else {
+                        let Ok(sv) = i32::try_from(rv) else {
+                            return Ok(SatOutcome::Unknown(format!(
+                                "Out-of-range signed witness value {} for {}",
+                                rv, fv
+                            )));
+                        };
+                        format!("#x{:08x}", sv as u32)
+                    };
+                    let cvt_op = if is_unsigned {
+                        "(_ fp.to_ubv 32)"
+                    } else {
+                        "(_ fp.to_sbv 32)"
+                    };
+                    let mut preimage_clauses = Vec::with_capacity(fp_regs.len());
+                    for (fp_sym, _) in &fp_regs {
+                        let src_term = if is_ftz {
+                            format!(
+                                "(ite (fp.isSubnormal {fp_sym}) (fp #b0 #x00 #b00000000000000000000000) {fp_sym})"
+                            )
+                        } else {
+                            fp_sym.clone()
+                        };
+                        preimage_clauses.push(format!(
+                            "(and (not (fp.isNaN {src_term})) (not (fp.isInfinite {src_term})) (= ({cvt_op} RTZ {src_term}) {bv_target}))"
+                        ));
                     }
-                    SatResult::Sat => {
-                        if record_tr {
-                            cert_opt = Some(format!("(reset)\n{}(check-sat)\n", full_fp_script));
-                        }
-                        Ok(Some(()))
-                    }
+                    extra_fp_smt2
+                        .push_str(&format!("(assert (or {}))\n", preimage_clauses.join(" ")));
+                }
+            }
+
+            comp.emit_shared_factor_axioms();
+            if !extra_fp_smt2.is_empty() {
+                fp_stage.from_string(extra_fp_smt2.as_str());
+            }
+            let staged_fp = fp_stage.get_assertions();
+            comp.aux_assertions.extend(staged_fp);
+            let orig_len = comp.aux_assertions.len();
+
+            let solver = Solver::new(&local_ctx);
+            configure_solver_budget(&solver, &local_ctx, 1000, true);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+
+            match solver.check() {
+                SatResult::Unsat => {
+                    let cert = if record_tr {
+                        Some((
+                            format_assertions_certificate(
+                                &local_ctx,
+                                &comp.aux_assertions[..orig_len],
+                                true,
+                            ),
+                            true,
+                        ))
+                    } else {
+                        None
+                    };
+                    (cert, SatOutcome::Unsat)
+                }
+                SatResult::Unknown => {
+                    let reason = match solver.get_reason_unknown() {
+                        Some(r) => r,
+                        None => "unknown".to_string(),
+                    };
+                    (
+                        None,
+                        SatOutcome::Unknown(format!(
+                            "Concrete division witness check returned unknown ({})",
+                            reason
+                        )),
+                    )
+                }
+                SatResult::Sat => {
+                    let model = solver
+                        .get_model()
+                        .ok_or_else(|| "Missing Z3 model on division witness SAT".to_string())?;
+                    let cert = if record_tr {
+                        let raw_cert = format_assertions_certificate(
+                            &local_ctx,
+                            &comp.aux_assertions[..orig_len],
+                            true,
+                        );
+                        Some((specialize_sat(&local_ctx, raw_cert, &model), false))
+                    } else {
+                        None
+                    };
+                    (cert, SatOutcome::Sat(witness.clone()))
                 }
             }
         };
-
-        match fp_res {
-            Ok(None) => {
-                if let Some(c_str) = cert_opt {
-                    z3.transcript.push(c_str);
-                }
-                Ok(SatOutcome::Unsat)
-            }
-            Err(r) => Ok(SatOutcome::Unknown(r)),
-            Ok(Some(())) => {
-                let witness = match neq_witness {
-                    Some(w) => w,
-                    None => {
-                        z3.record_transcript = false;
-                        let g_res =
-                            self.check_single(z3, &BoolExpr::Lit(true), guard, witness_vars);
-                        z3.record_transcript = record_tr;
-                        match g_res? {
-                            SatOutcome::Unsat => return Ok(SatOutcome::Unsat),
-                            SatOutcome::Unknown(r) => return Ok(SatOutcome::Unknown(r)),
-                            SatOutcome::Sat(w) => w,
-                        }
-                    }
-                };
-                if let Some(c_str) = cert_opt {
-                    z3.transcript.push(c_str);
-                }
-                Ok(SatOutcome::Sat(witness))
-            }
+        if let Some((c, is_unsat)) = cert_opt {
+            z3.push_cert(c, is_unsat);
         }
+        Ok(out)
     }
 
     pub fn minimize_dims_exprs(
@@ -2288,13 +3502,15 @@ impl<'a> SmtContext<'a> {
         if self.contract.dim_order.is_empty() || self.domain_empty {
             return Ok(None);
         }
-        let mut cfg = Config::new();
-        cfg.set_model_generation(true);
-        cfg.set_timeout_msec(1000);
-        let opt_ctx = Context::new(&cfg);
-        let mut comp = IntCompiler::new(&opt_ctx, self, true);
+        let local_ctx = make_isolated_z3_context_with_budget(20_000, false);
+        let z3_ctx = &local_ctx;
+        let mut comp = IntCompiler::new(z3_ctx, self, true);
+        let mut min_possible_sum: i128 = 0;
         for d_name in &self.contract.dim_order {
             comp.get_or_declare_var(d_name);
+            if let Some(db) = self.contract.dims.get(d_name) {
+                min_possible_sum = min_possible_sum.saturating_add(i128::from(db.min_val));
+            }
             if let Some(dcs) = self.dim_constraints.get(d_name) {
                 for dc in dcs {
                     let a = comp.compile_bool(dc)?;
@@ -2312,13 +3528,14 @@ impl<'a> SmtContext<'a> {
         }
         if let Some((se, target_v)) = i128_eq {
             let lhs = comp.compile_sym(se)?;
-            let rhs = int_from_i128(&opt_ctx, target_v)?;
+            let rhs = int_from_i128(z3_ctx, target_v)?;
             comp.aux_assertions.push(lhs._eq(&rhs));
         }
 
-        let opt = Optimize::new(&opt_ctx);
+        let solver = Solver::new(z3_ctx);
+        configure_nia_solver_budget(&solver, z3_ctx, 250, comp.used_bv_bridge);
         for a in &comp.aux_assertions {
-            opt.assert(a);
+            solver.assert(a);
         }
 
         let dim_asts: Vec<Int<'_>> = self
@@ -2328,26 +3545,88 @@ impl<'a> SmtContext<'a> {
             .map(|d| comp.get_or_declare_var(d))
             .collect();
         let dim_refs: Vec<&Int<'_>> = dim_asts.iter().collect();
-        let sum_ast = Int::add(&opt_ctx, &dim_refs);
-        opt.minimize(&sum_ast);
+        let sum_ast = Int::add(z3_ctx, &dim_refs);
 
-        if opt.check(&[]) != SatResult::Sat {
+        if solver.check() != SatResult::Sat {
             return Ok(None);
         }
-        let model = match opt.get_model() {
-            Some(m) => m,
-            None => return Ok(None),
+        let extract_sol = |s: &Solver<'_>| -> Option<(BTreeMap<String, i64>, i128)> {
+            let m = s.get_model()?;
+            let mut map = BTreeMap::new();
+            let mut acc: i128 = 0;
+            for (d_name, d_ast) in self.contract.dim_order.iter().zip(dim_asts.iter()) {
+                let v = eval_int_ast_i64(&m, d_ast)?;
+                acc = acc.saturating_add(i128::from(v));
+                map.insert(d_name.clone(), v);
+            }
+            Some((map, acc))
         };
-        let mut sol = BTreeMap::new();
-        for (d_name, d_ast) in self.contract.dim_order.iter().zip(dim_asts.iter()) {
-            match eval_int_ast_i64(&model, d_ast) {
-                Some(v) => {
-                    sol.insert(d_name.clone(), v);
+        let Some((mut best_sol, mut hi_sum)) = extract_sol(&solver) else {
+            return Ok(None);
+        };
+        let mut lo_sum = min_possible_sum;
+        if lo_sum < hi_sum {
+            let mut gallop: i128 = 0;
+            for step_idx in 0..24 {
+                let probe = lo_sum.saturating_add(gallop);
+                if probe >= hi_sum {
+                    break;
                 }
-                None => return Ok(None),
+                let probe_ast = int_from_i128(z3_ctx, probe)?;
+                solver.push();
+                solver.assert(&sum_ast.le(&probe_ast));
+                match solver.check() {
+                    SatResult::Sat => {
+                        if let Some((cand_sol, cand_sum)) = extract_sol(&solver) {
+                            best_sol = cand_sol;
+                            hi_sum = cand_sum.min(probe);
+                        }
+                        solver.pop(1);
+                        break;
+                    }
+                    SatResult::Unsat => {
+                        solver.pop(1);
+                        lo_sum = probe.saturating_add(1);
+                        gallop = if step_idx == 0 {
+                            16
+                        } else {
+                            gallop.saturating_mul(4)
+                        };
+                    }
+                    SatResult::Unknown => {
+                        solver.pop(1);
+                        return Err("Shape optimum unproved after solver interruption".into());
+                    }
+                }
             }
         }
-        Ok(Some(sol))
+        while lo_sum < hi_sum {
+            let mid = lo_sum + (hi_sum - lo_sum) / 2;
+            let mid_ast = int_from_i128(z3_ctx, mid)?;
+            solver.push();
+            solver.assert(&sum_ast.le(&mid_ast));
+            match solver.check() {
+                SatResult::Sat => {
+                    if let Some((cand_sol, cand_sum)) = extract_sol(&solver) {
+                        best_sol = cand_sol;
+                        hi_sum = cand_sum.min(mid);
+                    } else {
+                        solver.pop(1);
+                        return Err("Missing shape optimization model".into());
+                    }
+                    solver.pop(1);
+                }
+                SatResult::Unsat => {
+                    solver.pop(1);
+                    lo_sum = mid.saturating_add(1);
+                }
+                SatResult::Unknown => {
+                    solver.pop(1);
+                    return Err("Shape optimization inconclusive".into());
+                }
+            }
+        }
+        Ok(Some(best_sol))
     }
 }
 
@@ -2367,7 +3646,7 @@ struct BvCompiler<'ctx, 'a> {
     var_map: BTreeMap<String, BV<'ctx>>,
     sym_memo: BTreeMap<SymExpr, BV<'ctx>>,
     bool_memo: BTreeMap<BoolExpr, Bool<'ctx>>,
-    uninterp_map: BTreeMap<(String, SymExpr), BV<'ctx>>,
+    uninterp_map: BTreeMap<(String, SymExpr, u8, bool), (BV<'ctx>, BV<'ctx>)>,
     aux_assertions: Vec<Bool<'ctx>>,
     fresh_seq: usize,
 }
@@ -2397,10 +3676,23 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
         }
         let ast = BV::new_const(self.ctx, name, 64);
         if name.starts_with("__f2i_") {
-            self.aux_assertions
-                .push(ast.bvsge(&BV::from_i64(self.ctx, 0, 64)));
-            self.aux_assertions
-                .push(ast.bvsle(&BV::from_i64(self.ctx, i64::from(i32::MAX), 64)));
+            if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
+                self.aux_assertions
+                    .push(ast.bvsge(&BV::from_i64(self.ctx, lo as i64, 64)));
+                self.aux_assertions
+                    .push(ast.bvsle(&BV::from_i64(self.ctx, hi as i64, 64)));
+            } else {
+                self.aux_assertions.push(ast.bvsge(&BV::from_i64(
+                    self.ctx,
+                    implicit_int_domain(name).0,
+                    64,
+                )));
+                self.aux_assertions.push(ast.bvsle(&BV::from_i64(
+                    self.ctx,
+                    implicit_int_domain(name).1,
+                    64,
+                )));
+            }
         } else if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
             if lo >= BV_SAFE_LO && hi <= BV_SAFE_HI {
                 self.aux_assertions
@@ -2485,7 +3777,27 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                     self.get_or_declare_var(n)
                 }
             }
-            SymExpr::NarrowCast { expr: inner, .. } => self.compile_sym(inner)?,
+            SymExpr::TruncBits { expr: inner, bits } | SymExpr::ZeroExt { expr: inner, bits } => {
+                let ia = self.compile_sym(inner)?;
+                if *bits == 0 {
+                    BV::from_i64(self.ctx, 0, 64)
+                } else if *bits >= 64 {
+                    ia
+                } else {
+                    ia.bvand(&BV::from_u64(self.ctx, (1u64 << *bits) - 1, 64))
+                }
+            }
+            SymExpr::SignExt { expr: inner, bits } => {
+                let ia = self.compile_sym(inner)?;
+                if *bits == 0 {
+                    BV::from_i64(self.ctx, 0, 64)
+                } else if *bits >= 64 {
+                    ia
+                } else {
+                    let sh = BV::from_u64(self.ctx, u64::from(64 - *bits), 64);
+                    ia.bvshl(&sh).bvashr(&sh)
+                }
+            }
             SymExpr::Add(l, r) => {
                 let la = self.compile_sym(l)?;
                 let rb = self.compile_sym(r)?;
@@ -2506,7 +3818,7 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                 if *d > 0 {
                     if (*d as u64).is_power_of_two() && self.env.known_pow2_align(n) >= *d {
                         BV::from_i64(self.ctx, 0, 64)
-                    } else if let SymExpr::Var(vn) = n.strip_narrow() {
+                    } else if let SymExpr::Var(vn) = &**n {
                         if self
                             .env
                             .contract
@@ -2546,8 +3858,10 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                     q_up.bvmul(&BV::from_i64(self.ctx, *a, 64))
                 }
             }
+            SymExpr::SignedDiv(n, d) => self.compile_sym(n)?.bvsdiv(&self.compile_sym(d)?),
+            SymExpr::SignedRem(n, d) => self.compile_sym(n)?.bvsrem(&self.compile_sym(d)?),
             SymExpr::SymDiv(n, d) => {
-                if let SymExpr::Const(c) = d.strip_narrow() {
+                if let SymExpr::Const(c) = &**d {
                     self.compile_euclid_const(n, *c)?.0
                 } else {
                     let na = self.compile_sym(n)?;
@@ -2563,7 +3877,7 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                 }
             }
             SymExpr::SymMod(n, d) => {
-                if let SymExpr::Const(c) = d.strip_narrow() {
+                if let SymExpr::Const(c) = &**d {
                     self.compile_euclid_const(n, *c)?.1
                 } else {
                     let na = self.compile_sym(n)?;
@@ -2606,13 +3920,37 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                     la.bvashr(&rb)
                 }
             }
-            SymExpr::UninterpretedLoad { tensor, index } => {
-                let key = (tensor.clone(), (**index).clone());
-                if let Some(existing) = self.uninterp_map.get(&key) {
-                    return Ok(existing.clone());
-                }
-                let _ = self.compile_sym(index)?;
+            SymExpr::UninterpretedLoad {
+                tensor,
+                index,
+                bits,
+                signed,
+            } => {
+                let key = (tensor.clone(), (**index).clone(), *bits, *signed);
+                let address = self.compile_sym(index)?;
                 let sym = self.fresh_bv(&format!("load_{}", tensor));
+                let (lo, hi) = load_bounds(*bits, *signed).ok_or("Invalid indirect load width")?;
+                let min = i64::try_from(lo).map_err(|_| "Load below signed bridge range")?;
+                let max = i64::try_from(hi).map_err(|_| "Load exceeds signed bridge range")?;
+                self.aux_assertions
+                    .push(sym.bvsge(&BV::from_i64(self.ctx, min, 64)));
+                self.aux_assertions
+                    .push(sym.bvsle(&BV::from_i64(self.ctx, max, 64)));
+                for ((other, _, width, sign), (addr, value)) in &self.uninterp_map {
+                    if other != tensor {
+                        continue;
+                    }
+                    if width != bits {
+                        return Err(format!("Mixed-width reads of {tensor}"));
+                    }
+                    let same = if sign == signed {
+                        sym._eq(value)
+                    } else {
+                        sym.extract(u32::from(*bits) - 1, 0)
+                            ._eq(&value.extract(u32::from(*bits) - 1, 0))
+                    };
+                    self.aux_assertions.push(address._eq(addr).implies(&same));
+                }
                 if let Some(dom) = self
                     .env
                     .contract
@@ -2626,19 +3964,8 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                     let max_bv = self.compile_sym(&max_e)?;
                     self.aux_assertions.push(sym.bvsge(&min_bv));
                     self.aux_assertions.push(sym.bvslt(&max_bv));
-                } else {
-                    self.aux_assertions.push(sym.bvsge(&BV::from_i64(
-                        self.ctx,
-                        i64::from(i32::MIN),
-                        64,
-                    )));
-                    self.aux_assertions.push(sym.bvsle(&BV::from_i64(
-                        self.ctx,
-                        i64::from(i32::MAX),
-                        64,
-                    )));
                 }
-                self.uninterp_map.insert(key, sym.clone());
+                self.uninterp_map.insert(key, (address, sym.clone()));
                 sym
             }
             SymExpr::Ite {
@@ -2696,6 +4023,21 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
                     CmpOp::Ge => la.bvsge(&rb),
                 }
             }
+            BoolExpr::FpCmp {
+                op: CmpOp::Lt | CmpOp::Gt | CmpOp::Ne,
+                unordered_true: false,
+                lhs,
+                rhs,
+            } if lhs == rhs => Bool::from_bool(self.ctx, false),
+            BoolExpr::FpCmp {
+                op: CmpOp::Eq | CmpOp::Ge | CmpOp::Le,
+                unordered_true: true,
+                lhs,
+                rhs,
+            } if lhs == rhs => Bool::from_bool(self.ctx, true),
+            BoolExpr::FpCmp { .. } => {
+                return Err("Floating predicate requires IEEE-754 reachability".into())
+            }
             BoolExpr::Var(v) | BoolExpr::UnknownPred(v) => {
                 return Err(format!("Unresolved predicate '{}' in SMT context", v));
             }
@@ -2716,7 +4058,7 @@ struct IntCompiler<'ctx, 'a> {
     euclid_memo: BTreeMap<(SymExpr, i64), (Int<'ctx>, Int<'ctx>)>,
     sym_euclid_memo: BTreeMap<(SymExpr, SymExpr), (Int<'ctx>, Int<'ctx>)>,
     prod_memo: BTreeMap<(SymExpr, SymExpr), Int<'ctx>>,
-    uninterp_map: BTreeMap<(String, SymExpr), Int<'ctx>>,
+    uninterp_map: BTreeMap<(String, SymExpr, u8, bool), (Int<'ctx>, Int<'ctx>)>,
     bilinear_obligations: Vec<(Int<'ctx>, Int<'ctx>, Int<'ctx>)>,
     aux_assertions: Vec<Bool<'ctx>>,
     fresh_seq: usize,
@@ -2753,10 +4095,19 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         }
         let ast = Int::new_const(self.ctx, name);
         if name.starts_with("__f2i_") {
-            self.aux_assertions
-                .push(ast.ge(&Int::from_i64(self.ctx, 0)));
-            self.aux_assertions
-                .push(ast.le(&Int::from_i64(self.ctx, i64::from(i32::MAX))));
+            if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
+                if let Ok(lo_a) = int_from_i128(self.ctx, lo) {
+                    self.aux_assertions.push(ast.ge(&lo_a));
+                }
+                if let Ok(hi_a) = int_from_i128(self.ctx, hi) {
+                    self.aux_assertions.push(ast.le(&hi_a));
+                }
+            } else {
+                self.aux_assertions
+                    .push(ast.ge(&Int::from_i64(self.ctx, implicit_int_domain(name).0)));
+                self.aux_assertions
+                    .push(ast.le(&Int::from_i64(self.ctx, implicit_int_domain(name).1)));
+            }
         } else if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
             if let Ok(lo_a) = int_from_i128(self.ctx, lo) {
                 self.aux_assertions.push(ast.ge(&lo_a));
@@ -2797,7 +4148,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         if (divisor as u64).is_power_of_two() && self.env.known_pow2_align(expr) >= divisor {
             return true;
         }
-        if let SymExpr::Var(vn) = expr.strip_narrow() {
+        if let SymExpr::Var(vn) = self.unwrap_scalar_expr(expr) {
             if self
                 .env
                 .contract
@@ -2817,7 +4168,36 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
     fn unwrap_scalar_expr<'b>(&'b self, mut expr: &'b SymExpr) -> &'b SymExpr {
         let mut depth = 0usize;
         while depth < 16 {
-            expr = expr.strip_narrow();
+            if let SymExpr::TruncBits { expr: inner, bits }
+            | SymExpr::ZeroExt { expr: inner, bits } = expr
+            {
+                if *bits <= 120 {
+                    let m = 1i128 << *bits;
+                    if self
+                        .env
+                        .infer_bounds(inner)
+                        .is_some_and(|(lo, hi)| lo >= 0 && hi < m)
+                    {
+                        expr = inner;
+                        depth += 1;
+                        continue;
+                    }
+                }
+            }
+            if let SymExpr::SignExt { expr: inner, bits } = expr {
+                if *bits >= 1 && *bits <= 120 {
+                    let h = 1i128 << (*bits - 1);
+                    if self
+                        .env
+                        .infer_bounds(inner)
+                        .is_some_and(|(lo, hi)| lo >= -h && hi < h)
+                    {
+                        expr = inner;
+                        depth += 1;
+                        continue;
+                    }
+                }
+            }
             if let SymExpr::Var(vn) = expr {
                 if !vn.starts_with("__f2i_") {
                     if let Some(se) = self.env.scalar_exprs.get(vn) {
@@ -2955,10 +4335,13 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         num_e: &SymExpr,
         den_e: &SymExpr,
     ) -> Result<(Int<'ctx>, Int<'ctx>), String> {
-        if let SymExpr::Const(c) = den_e.strip_narrow() {
+        if let SymExpr::Const(c) = self.unwrap_scalar_expr(den_e) {
             return self.decompose_euclid_const(num_e, *c);
         }
-        let key = (num_e.strip_narrow().clone(), den_e.strip_narrow().clone());
+        let key = (
+            self.unwrap_scalar_expr(num_e).clone(),
+            self.unwrap_scalar_expr(den_e).clone(),
+        );
         if let Some(pair) = self.sym_euclid_memo.get(&key) {
             return Ok(pair.clone());
         }
@@ -2972,28 +4355,38 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
             .env
             .infer_bounds(den_e)
             .ok_or_else(|| format!("Unbounded denominator in symbolic division: {:?}", den_e))?;
+        if d_lo <= 0 {
+            return Ok((num_a.div(&den_a), num_a.modulo(&den_a)));
+        }
         let q = self.fresh_int("sym_q");
         let r = self.fresh_int("sym_r");
-        let q_lo = if n_lo >= 0 { 0 } else { n_lo.min(-n_hi) };
-        let q_hi = n_hi.abs().max(n_lo.abs());
+        let q_lo = n_lo.div_euclid(if n_lo < 0 { d_lo } else { d_hi });
+        let q_hi = n_hi.div_euclid(if n_hi < 0 { d_hi } else { d_lo });
         let q_lo_a = int_from_i128(self.ctx, q_lo)?;
         let q_hi_a = int_from_i128(self.ctx, q_hi)?;
-        self.aux_assertions
-            .push(den_a.ge(&Int::from_i64(self.ctx, 1)));
+        let zero = Int::from_i64(self.ctx, 0);
         self.aux_assertions.push(q.ge(&q_lo_a));
         self.aux_assertions.push(q.le(&q_hi_a));
-        self.aux_assertions.push(r.ge(&Int::from_i64(self.ctx, 0)));
-        self.aux_assertions.push(r.lt(&den_a));
+        self.aux_assertions.push(r.ge(&zero));
+        for k in 0..=2 {
+            if q_lo < k && k <= q_hi {
+                let cutoff = int_from_i128(self.ctx, k)?;
+                let multiple = Int::mul(self.ctx, &[&cutoff, &den_a]);
+                self.aux_assertions
+                    .push(q.lt(&cutoff)._eq(&num_a.lt(&multiple)));
+            }
+        }
 
         let prod_a = self.build_mccormick_ast(
             &q,
             &den_a,
             (q_lo, q_hi),
-            (d_lo.max(1), d_hi.max(1)),
+            (d_lo, d_hi),
             &SymExpr::Var("__sym_q".to_string()),
             den_e,
         )?;
         let sum_a = Int::add(self.ctx, &[&prod_a, &r]);
+        self.aux_assertions.push(r.lt(&den_a));
         self.aux_assertions.push(num_a._eq(&sum_a));
         self.sym_euclid_memo.insert(key, (q.clone(), r.clone()));
         Ok((q, r))
@@ -3026,12 +4419,14 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
             None
         };
         let small_side = match (x_span, y_span) {
-            (Some(xs), Some(ys)) if xs <= 16 && xs <= ys => Some((x_ast, y_ast, x_lo, x_hi)),
-            (_, Some(ys)) if ys <= 16 => Some((y_ast, x_ast, y_lo, y_hi)),
-            (Some(xs), _) if xs <= 16 => Some((x_ast, y_ast, x_lo, x_hi)),
+            (Some(xs), Some(ys)) if xs <= 64 && xs <= ys => Some((x_ast, y_ast, x_lo, x_hi)),
+            (_, Some(ys)) if ys <= 64 => Some((y_ast, x_ast, y_lo, y_hi)),
+            (Some(xs), _) if xs <= 64 => Some((x_ast, y_ast, x_lo, x_hi)),
             _ => None,
         };
-        if let Some((disc_ast, other_ast, lo, hi)) = small_side {
+        if let Some((disc_ast, other_ast, lo, hi)) =
+            small_side.filter(|(_, _, lo, hi)| self.exact_products || lo == hi)
+        {
             let hi_c = int_from_i128(self.ctx, hi)?;
             let mut acc = if hi == 0 {
                 Int::from_i64(self.ctx, 0)
@@ -3215,6 +4610,60 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         true
     }
 
+    fn bv_to_int_exact(&self, bv: &BV<'ctx>, width: u32, signed: bool) -> Int<'ctx> {
+        let one_bit = BV::from_u64(self.ctx, 1, 1);
+        let zero_int = Int::from_i64(self.ctx, 0);
+        let mut terms: Vec<Int<'ctx>> = Vec::with_capacity(width as usize);
+        for k in 0..width {
+            let bit = bv.extract(k, k);
+            let weight = if signed && k + 1 == width {
+                if width == 64 {
+                    Int::from_i64(self.ctx, i64::MIN)
+                } else {
+                    Int::from_i64(self.ctx, -(1i64 << k))
+                }
+            } else {
+                Int::from_i64(self.ctx, 1i64 << k)
+            };
+            terms.push(bit._eq(&one_bit).ite(&weight, &zero_int));
+        }
+        let refs: Vec<&Int<'ctx>> = terms.iter().collect();
+        Int::add(self.ctx, &refs)
+    }
+
+    fn int_to_bv_exact(
+        &mut self,
+        ia: &Int<'ctx>,
+        bounds: Option<(i128, i128)>,
+        width: u32,
+        signed: bool,
+    ) -> BV<'ctx> {
+        self.fresh_seq += 1;
+        let bv = BV::new_const(self.ctx, format!("__bv_bridge_{}", self.fresh_seq), width);
+        let decoded = self.bv_to_int_exact(&bv, width, signed);
+        let in_range = if signed {
+            let half = 1i128 << (width - 1);
+            bounds.is_some_and(|(lo, hi)| lo >= -half && hi < half)
+        } else {
+            let lim = 1i128 << width;
+            bounds.is_some_and(|(lo, hi)| lo >= 0 && hi < lim)
+        };
+        if in_range {
+            self.aux_assertions.push(ia._eq(&decoded));
+        } else {
+            let q = self.fresh_int("bv_wrap_q");
+            let modulus = if width == 64 {
+                let two32 = Int::from_i64(self.ctx, 1i64 << 32);
+                Int::mul(self.ctx, &[&two32, &two32])
+            } else {
+                Int::from_i64(self.ctx, 1i64 << width)
+            };
+            let wrapped = Int::add(self.ctx, &[&Int::mul(self.ctx, &[&modulus, &q]), &decoded]);
+            self.aux_assertions.push(ia._eq(&wrapped));
+        }
+        bv
+    }
+
     fn compile_bv_bridge_op(
         &mut self,
         l: &SymExpr,
@@ -3233,43 +4682,43 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                 while width < 31 && (1u64 << width) <= max_v {
                     width += 1;
                 }
-                let lbv = BV::from_int(la, width);
-                let rbv = BV::from_int(rb, width);
+                let lbv = self.int_to_bv_exact(la, bl, width, false);
+                let rbv = self.int_to_bv_exact(rb, br, width, false);
                 let obv = op(&lbv, &rbv);
-                return Int::from_bv(&obv, false);
+                return self.bv_to_int_exact(&obv, width, false);
             }
         }
-        let lbv = BV::from_int(la, 64);
-        let rbv = BV::from_int(rb, 64);
+        let lbv = self.int_to_bv_exact(la, bl, 64, true);
+        let rbv = self.int_to_bv_exact(rb, br, 64, true);
         let obv = op(&lbv, &rbv);
-        Int::from_bv(&obv, true)
+        self.bv_to_int_exact(&obv, 64, true)
     }
 
-    fn collect_mul_factors(&self, expr: &SymExpr, scale: &mut i128, factors: &mut Vec<SymExpr>) {
+    fn collect_mul_factors(
+        &self,
+        expr: &SymExpr,
+        scale: &mut i128,
+        factors: &mut Vec<SymExpr>,
+    ) -> Result<(), String> {
         match expr {
             SymExpr::Const(c) => {
-                *scale = scale.saturating_mul(i128::from(*c));
+                *scale = scale
+                    .checked_mul(i128::from(*c))
+                    .ok_or("Integer coefficient exceeds 128 bits")?;
             }
-            SymExpr::NarrowCast { expr: inner, .. } => {
-                self.collect_mul_factors(inner, scale, factors);
-            }
-            SymExpr::Var(vn) => {
-                if !vn.starts_with("__f2i_") {
-                    if let Some(se) = self.env.scalar_exprs.get(vn) {
-                        self.collect_mul_factors(se, scale, factors);
-                        return;
-                    }
+            SymExpr::Var(vn) if !vn.starts_with("__f2i_") => {
+                if let Some(se) = self.env.scalar_exprs.get(vn) {
+                    return self.collect_mul_factors(se, scale, factors);
                 }
-                factors.push(SymExpr::Var(vn.clone()));
+                factors.push(expr.clone());
             }
             SymExpr::Mul(l, r) => {
-                self.collect_mul_factors(l, scale, factors);
-                self.collect_mul_factors(r, scale, factors);
+                self.collect_mul_factors(l, scale, factors)?;
+                self.collect_mul_factors(r, scale, factors)?;
             }
-            other => {
-                factors.push(other.clone());
-            }
+            other => factors.push(other.clone()),
         }
+        Ok(())
     }
 
     fn try_compile_const_bitand(
@@ -3334,7 +4783,75 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     self.get_or_declare_var(n)
                 }
             }
-            SymExpr::NarrowCast { expr: inner, .. } => self.compile_sym(inner)?,
+            SymExpr::TruncBits { expr: inner, bits } | SymExpr::ZeroExt { expr: inner, bits } => {
+                if *bits == 0 {
+                    Int::from_i64(self.ctx, 0)
+                } else if *bits > 120 {
+                    return Err(format!("Unsupported bit-width {} in IntCompiler", bits));
+                } else {
+                    let modulus = 1i128 << *bits;
+                    if self
+                        .env
+                        .infer_bounds(inner)
+                        .is_some_and(|(lo, hi)| lo >= 0 && hi < modulus)
+                    {
+                        self.compile_sym(inner)?
+                    } else if *bits <= 62 {
+                        self.decompose_euclid_const(inner, 1i64 << *bits)?.1
+                    } else {
+                        let ia = self.compile_sym(inner)?;
+                        let ma = int_from_i128(self.ctx, modulus)?;
+                        let q = self.fresh_int("trunc_q");
+                        let r = self.fresh_int("trunc_r");
+                        let mq = Int::mul(self.ctx, &[&ma, &q]);
+                        let rhs = Int::add(self.ctx, &[&mq, &r]);
+                        self.aux_assertions.push(ia._eq(&rhs));
+                        self.aux_assertions.push(r.ge(&Int::from_i64(self.ctx, 0)));
+                        self.aux_assertions.push(r.lt(&ma));
+                        r
+                    }
+                }
+            }
+            SymExpr::SignExt { expr: inner, bits } => {
+                if *bits == 0 {
+                    Int::from_i64(self.ctx, 0)
+                } else if *bits > 120 {
+                    return Err(format!("Unsupported SignExt width {} in IntCompiler", bits));
+                } else {
+                    let modulus = 1i128 << *bits;
+                    let half = 1i128 << (*bits - 1);
+                    if self
+                        .env
+                        .infer_bounds(inner)
+                        .is_some_and(|(lo, hi)| lo >= -half && hi < half)
+                    {
+                        self.compile_sym(inner)?
+                    } else {
+                        let peeled = match inner.as_ref() {
+                            SymExpr::TruncBits { expr: e, bits: b2 }
+                            | SymExpr::ZeroExt { expr: e, bits: b2 }
+                            | SymExpr::SignExt { expr: e, bits: b2 }
+                                if *b2 >= *bits =>
+                            {
+                                e.as_ref()
+                            }
+                            other => other,
+                        };
+                        let ia = self.compile_sym(peeled)?;
+                        let ha = int_from_i128(self.ctx, half)?;
+                        let ma = int_from_i128(self.ctx, modulus)?;
+                        let shifted = Int::add(self.ctx, &[&ia, &ha]);
+                        let q = self.fresh_int("sext_q");
+                        let r = self.fresh_int("sext_r");
+                        let mq = Int::mul(self.ctx, &[&ma, &q]);
+                        let rhs = Int::add(self.ctx, &[&mq, &r]);
+                        self.aux_assertions.push(shifted._eq(&rhs));
+                        self.aux_assertions.push(r.ge(&Int::from_i64(self.ctx, 0)));
+                        self.aux_assertions.push(r.lt(&ma));
+                        Int::sub(self.ctx, &[&r, &ha])
+                    }
+                }
+            }
             SymExpr::Add(l, r) => {
                 let la = self.compile_sym(l)?;
                 let rb = self.compile_sym(r)?;
@@ -3348,9 +4865,22 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
             SymExpr::Mul(_, _) => {
                 let mut scale: i128 = 1;
                 let mut factors: Vec<SymExpr> = Vec::new();
-                self.collect_mul_factors(expr, &mut scale, &mut factors);
+                self.collect_mul_factors(expr, &mut scale, &mut factors)?;
                 let mut factor_asts: Vec<(SymExpr, Int<'ctx>)> = Vec::with_capacity(factors.len());
                 factors.sort();
+                factors.sort_by_cached_key(|factor| {
+                    let span = self
+                        .env
+                        .infer_bounds(factor)
+                        .map(|(lo, hi)| hi.abs_diff(lo));
+                    let axis = match factor {
+                        SymExpr::Var(name) => {
+                            self.env.contract.dim_order.iter().position(|d| d == name)
+                        }
+                        _ => None,
+                    };
+                    std::cmp::Reverse((span, axis))
+                });
                 for f in factors {
                     let fa = self.compile_sym(&f)?;
                     factor_asts.push((f, fa));
@@ -3419,6 +4949,39 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     return Err(format!("Non-positive Euclidean divisor {}", d));
                 }
             }
+            SymExpr::SignedDiv(n, d) | SymExpr::SignedRem(n, d) => {
+                let rem = matches!(expr, SymExpr::SignedRem(..));
+                let zero = Int::from_i64(self.ctx, 0);
+                let num = self.compile_sym(n)?;
+                let den = self.compile_sym(d)?;
+                if self.env.infer_bounds(d).is_some_and(|(l, _)| l > 0) {
+                    let (q, r) = self.decompose_euclid_sym(n, d)?;
+                    if self.env.infer_bounds(n).is_some_and(|(l, _)| l >= 0) {
+                        if rem {
+                            r
+                        } else {
+                            q
+                        }
+                    } else {
+                        let adjust = Bool::and(self.ctx, &[&num.lt(&zero), &r.gt(&zero)]);
+                        if rem {
+                            adjust.ite(&Int::sub(self.ctx, &[&r, &den]), &r)
+                        } else {
+                            adjust.ite(&Int::add(self.ctx, &[&q, &Int::from_i64(self.ctx, 1)]), &q)
+                        }
+                    }
+                } else {
+                    let abs = |a: &Int<'ctx>| a.lt(&zero).ite(&a.unary_minus(), a);
+                    let x = abs(&num);
+                    let y = abs(&den);
+                    let (neg, v) = if rem {
+                        (num.lt(&zero), x.modulo(&y))
+                    } else {
+                        (num.lt(&zero).xor(&den.lt(&zero)), x.div(&y))
+                    };
+                    neg.ite(&v.unary_minus(), &v)
+                }
+            }
             SymExpr::SymDiv(n, d) => self.decompose_euclid_sym(n, d)?.0,
             SymExpr::SymMod(n, d) => self.decompose_euclid_sym(n, d)?.1,
             SymExpr::CeilDiv(n, d) => {
@@ -3449,12 +5012,12 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
             SymExpr::BitAnd(l, r) => {
                 let la = self.compile_sym(l)?;
                 let rb = self.compile_sym(r)?;
-                if let SymExpr::Const(m) = r.strip_narrow() {
+                if let SymExpr::Const(m) = &**r {
                     if let Some(res) = self.try_compile_const_bitand(l, &la, *m)? {
                         return Ok(res);
                     }
                 }
-                if let SymExpr::Const(m) = l.strip_narrow() {
+                if let SymExpr::Const(m) = &**l {
                     if let Some(res) = self.try_compile_const_bitand(r, &rb, *m)? {
                         return Ok(res);
                     }
@@ -3554,13 +5117,35 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     self.compile_bv_bridge_op(l, r, &la, &rb, BV::bvashr)
                 }
             }
-            SymExpr::UninterpretedLoad { tensor, index } => {
-                let key = (tensor.clone(), (**index).clone());
-                if let Some(existing) = self.uninterp_map.get(&key) {
-                    return Ok(existing.clone());
-                }
-                let _ = self.compile_sym(index)?;
+            SymExpr::UninterpretedLoad {
+                tensor,
+                index,
+                bits,
+                signed,
+            } => {
+                let key = (tensor.clone(), (**index).clone(), *bits, *signed);
+                let address = self.compile_sym(index)?;
                 let sym = self.fresh_int(&format!("load_{}", tensor));
+                let (lo, hi) = load_bounds(*bits, *signed).ok_or("Invalid indirect load width")?;
+                self.aux_assertions
+                    .push(sym.ge(&int_from_i128(self.ctx, lo)?));
+                self.aux_assertions
+                    .push(sym.le(&int_from_i128(self.ctx, hi)?));
+                for ((other, _, width, sign), (addr, value)) in &self.uninterp_map {
+                    if other != tensor {
+                        continue;
+                    }
+                    if width != bits {
+                        return Err(format!("Mixed-width reads of {tensor}"));
+                    }
+                    let same = if sign == signed {
+                        sym._eq(value)
+                    } else {
+                        let modulus = int_from_i128(self.ctx, 1i128 << *bits)?;
+                        sym.modulo(&modulus)._eq(&value.modulo(&modulus))
+                    };
+                    self.aux_assertions.push(address._eq(addr).implies(&same));
+                }
                 if let Some(dom) = self
                     .env
                     .contract
@@ -3574,13 +5159,8 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     let max_a = self.compile_sym(&max_e)?;
                     self.aux_assertions.push(sym.ge(&min_a));
                     self.aux_assertions.push(sym.lt(&max_a));
-                } else {
-                    self.aux_assertions
-                        .push(sym.ge(&Int::from_i64(self.ctx, i64::from(i32::MIN))));
-                    self.aux_assertions
-                        .push(sym.le(&Int::from_i64(self.ctx, i64::from(i32::MAX))));
                 }
-                self.uninterp_map.insert(key, sym.clone());
+                self.uninterp_map.insert(key, (address, sym.clone()));
                 sym
             }
             SymExpr::Ite {
@@ -3639,6 +5219,21 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     CmpOp::Gt => la.gt(&rb),
                     CmpOp::Ge => la.ge(&rb),
                 }
+            }
+            BoolExpr::FpCmp {
+                op: CmpOp::Lt | CmpOp::Gt | CmpOp::Ne,
+                unordered_true: false,
+                lhs,
+                rhs,
+            } if lhs == rhs => Bool::from_bool(self.ctx, false),
+            BoolExpr::FpCmp {
+                op: CmpOp::Eq | CmpOp::Ge | CmpOp::Le,
+                unordered_true: true,
+                lhs,
+                rhs,
+            } if lhs == rhs => Bool::from_bool(self.ctx, true),
+            BoolExpr::FpCmp { .. } => {
+                return Err("Floating predicate requires IEEE-754 reachability".into())
             }
             BoolExpr::Var(v) | BoolExpr::UnknownPred(v) => {
                 return Err(format!("Unresolved predicate '{}' in SMT context", v));

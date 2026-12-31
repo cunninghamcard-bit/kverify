@@ -1,8 +1,21 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::contract::Verdict;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiParamBinding {
+    pub param_index: usize,
+    pub param_symbol: String,
+    pub byte_offset: i64,
+    pub byte_width: i64,
+    pub ir_type: String,
+    pub binding_kind: String,
+    pub contract_target: String,
+    pub access: Option<String>,
+    pub binding_source: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -35,6 +48,7 @@ pub struct VerificationReport {
     pub exit_code: i32,
     pub elapsed_ms: f64,
     pub slice_stats: SliceStats,
+    pub abi_bindings: Vec<AbiParamBinding>,
     pub findings: Vec<Finding>,
     pub critical_shapes: Vec<CriticalShape>,
 }

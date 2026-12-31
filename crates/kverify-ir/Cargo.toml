@@ -6,4 +6,6 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+kverify-core = { path = "../kverify-core" }
+logos = { workspace = true }
 petgraph = { workspace = true }

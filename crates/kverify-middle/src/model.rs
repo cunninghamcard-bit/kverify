@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use kverify_core::report::SliceStats;
-use kverify_ir::cfg::{BlockId, LifecycleKind, MemKind, SyncKind};
+use kverify_core::report::{AbiParamBinding, SliceStats};
+use kverify_ir::cfg::{BlockId, LaunchRequirements, LifecycleKind, MemKind, SyncKind};
 use kverify_ir::expr::{BoolExpr, SymExpr, ValueExpr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,16 +28,20 @@ pub enum PhaseTag {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoweredCastObligation {
+    pub seq_order: usize,
+    pub block_id: BlockId,
     pub site: String,
     pub expr: SymExpr,
     pub bits: u32,
     pub signed: bool,
     pub guard: BoolExpr,
+    pub pre_peer_wait_guard: BoolExpr,
     pub active_loops: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoweredMemOp {
+    pub seq_order: usize,
     pub op_id: usize,
     pub block_id: BlockId,
     pub phase: PhaseTag,
@@ -52,6 +56,7 @@ pub struct LoweredMemOp {
     pub physical_hi: SymExpr,
     pub alignment_req: i64,
     pub guard: BoolExpr,
+    pub pre_peer_wait_guard: BoolExpr,
     pub dcci_covered: bool,
     pub proxy_fenced: bool,
     pub value_expr: Option<ValueExpr>,
@@ -59,6 +64,7 @@ pub struct LoweredMemOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoweredSyncOp {
+    pub seq_order: usize,
     pub op_id: usize,
     pub block_id: BlockId,
     pub phase: PhaseTag,
@@ -73,10 +79,12 @@ pub struct LoweredSyncOp {
     pub mode_id: i64,
     pub step_lag: i64,
     pub guard: BoolExpr,
+    pub pre_peer_wait_guard: BoolExpr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoweredLifecycleOp {
+    pub seq_order: usize,
     pub op_id: usize,
     pub block_id: BlockId,
     pub phase: PhaseTag,
@@ -89,6 +97,19 @@ pub struct LoweredLifecycleOp {
     pub byte_len: Option<SymExpr>,
     pub mode_id: i64,
     pub guard: BoolExpr,
+    pub pre_peer_wait_guard: BoolExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredValOp {
+    pub seq_order: usize,
+    pub block_id: BlockId,
+    pub phase: PhaseTag,
+    pub active_loops: Vec<usize>,
+    pub dst: String,
+    pub guard: BoolExpr,
+    pub pre_peer_wait_guard: BoolExpr,
+    pub value_expr: ValueExpr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +117,8 @@ pub struct AnalyzedKernel {
     pub name: String,
     pub frontend: String,
     pub units_used: BTreeSet<String>,
+    pub abi_bindings: Vec<AbiParamBinding>,
+    pub launch_reqs: LaunchRequirements,
     pub loops: Vec<LoopDimension>,
     pub prologue_peel_depth: i64,
     pub epilogue_drain_depth: i64,
@@ -103,7 +126,9 @@ pub struct AnalyzedKernel {
     pub sync_ops: Vec<LoweredSyncOp>,
     pub lifecycle_ops: Vec<LoweredLifecycleOp>,
     pub cast_obligations: Vec<LoweredCastObligation>,
+    pub val_ops: Vec<LoweredValOp>,
     pub uses_global_barrier: bool,
+    pub has_unresolved_peer_sync: bool,
     pub unsupported_reasons: Vec<String>,
     pub slice_stats: SliceStats,
 }

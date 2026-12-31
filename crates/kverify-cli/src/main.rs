@@ -57,6 +57,8 @@ enum Commands {
         archs_dir: Option<PathBuf>,
         #[arg(long = "out-report")]
         out_report: Option<PathBuf>,
+        #[arg(long = "dump-smt2")]
+        dump_smt2: Option<PathBuf>,
     },
 }
 
@@ -125,6 +127,7 @@ fn run_cli() -> Result<i32, String> {
             arch_spec,
             archs_dir,
             out_report,
+            dump_smt2,
         } => {
             let rep = verify_equivalence_files(
                 &baseline_ir,
@@ -132,6 +135,7 @@ fn run_cli() -> Result<i32, String> {
                 &contract_path,
                 &arch_spec,
                 archs_dir.as_deref(),
+                dump_smt2.as_deref(),
             )?;
             let json_str = rep.to_json_string();
             if let Some(rp) = out_report {

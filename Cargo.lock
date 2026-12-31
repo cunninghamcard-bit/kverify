@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "kverify-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "kverify-core",
@@ -347,11 +347,12 @@ dependencies = [
  "kverify-middle",
  "kverify-prover",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
 name = "kverify-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -361,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "kverify-frontends"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kverify-core",
  "kverify-ir",
@@ -371,14 +372,16 @@ dependencies = [
 
 [[package]]
 name = "kverify-ir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "kverify-core",
+ "logos",
  "petgraph",
 ]
 
 [[package]]
 name = "kverify-middle"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "egg",
  "kverify-core",
@@ -388,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "kverify-prover"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "egg",
  "kverify-core",

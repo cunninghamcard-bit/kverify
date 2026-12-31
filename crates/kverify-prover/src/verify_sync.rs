@@ -1,20 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use kverify_core::arch::HardwareSpec;
-use kverify_core::contract::KernelContract;
+use crate::smt::{
+    format_assertions_certificate, make_isolated_z3_context_with_budget, specialize_sat,
+    BatchObligation, BatchOutcome, SatOutcome, SmtContext, Z3Process,
+};
+use kverify_core::arch::{HardwareSpec, SemaphoreProtocol};
+use kverify_core::contract::{KernelContract, RacePolicy};
 use kverify_core::report::Finding;
 use kverify_ir::cfg::{LifecycleKind, MemKind, SyncKind};
+use kverify_ir::expr::eval_const_bool;
 use kverify_ir::expr::{
-    cancel_affine_difference, parse_contract_expr, split_affine_base_and_const, subst_bool,
-    subst_sym, BoolExpr, CmpOp, SymExpr,
+    cancel_affine_difference, collect_bool_vars, collect_sym_vars, parse_contract_expr,
+    split_affine_base_and_const, subst_bool, subst_sym, BoolExpr, CmpOp, SymExpr,
 };
 use kverify_middle::model::{
     AnalyzedKernel, LoweredLifecycleOp, LoweredMemOp, LoweredSyncOp, PhaseTag,
 };
-use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::DiGraphMap;
-
-use crate::smt::{BatchObligation, BatchOutcome, SatOutcome, SmtContext, Z3Process};
+use z3::ast::{Ast, Bool, Int};
+use z3::{SatResult, Solver};
 
 struct SyncMemFamily<'a> {
     rep: &'a LoweredMemOp,
@@ -73,7 +77,7 @@ impl<'a> SyncMemFamily<'a> {
 
 fn coalesce_mem_ops_by_epoch<'a>(
     mem_ops: &'a [LoweredMemOp],
-    sync_op_ids: &[usize],
+    sync_positions: &[usize],
 ) -> Vec<SyncMemFamily<'a>> {
     let mut out = Vec::new();
     let mut buckets: BTreeMap<
@@ -94,7 +98,7 @@ fn coalesce_mem_ops_by_epoch<'a>(
     > = BTreeMap::new();
 
     for mop in mem_ops {
-        let epoch = sync_op_ids.partition_point(|&sid| sid < mop.op_id);
+        let epoch = sync_positions.partition_point(|&pos| pos < mop.seq_order);
         let span_e = cancel_affine_difference(&mop.physical_hi, &mop.physical_lo);
         let SymExpr::Const(span_b) = span_e else {
             out.push(SyncMemFamily {
@@ -217,6 +221,306 @@ fn merge_loop_indices(a: &[usize], b: &[usize]) -> Vec<usize> {
     set.into_iter().collect()
 }
 
+struct AccessInstance<'a> {
+    tid: SymExpr,
+    loops: &'a [usize],
+    coordinates: Vec<(&'a str, SymExpr)>,
+}
+
+impl<'a> AccessInstance<'a> {
+    fn bind(
+        ctx: &mut SmtContext<'_>,
+        kernel: &'a AnalyzedKernel,
+        loops: &'a [usize],
+        side: &str,
+        max_tid: i64,
+        witness: &mut Vec<String>,
+    ) -> Self {
+        let tid = ctx.declare_bounded_var(&format!("__kv_tid_{side}"), 0, max_tid);
+        witness.push(tid.clone());
+        let mut instance = Self {
+            tid: SymExpr::Var(tid),
+            loops,
+            coordinates: Vec::new(),
+        };
+        for &id in loops {
+            let lp = &kernel.loops[id];
+            let trip = instance.sym(&lp.trip_count);
+            let name = ctx.declare_var(&format!("__kv_iv_{side}_{}", lp.iv_name));
+            if let Some((_, upper)) = ctx.infer_bounds(&trip) {
+                ctx.set_var_bounds_i128(&name, 0, (upper - 1).max(0));
+            }
+            witness.push(name.clone());
+            let iv = SymExpr::Var(name);
+            ctx.add_constraint(BoolExpr::cmp(CmpOp::Ge, iv.clone(), SymExpr::Const(0)));
+            ctx.add_constraint(BoolExpr::cmp(CmpOp::Lt, iv.clone(), trip));
+            instance.coordinates.push((&lp.iv_name, iv));
+        }
+        instance
+    }
+
+    fn sym(&self, expr: &SymExpr) -> SymExpr {
+        self.coordinates
+            .iter()
+            .fold(subst_sym(expr, "tid", &self.tid), |value, (name, iv)| {
+                subst_sym(&value, name, iv)
+            })
+    }
+
+    fn guard(&self, guard: &BoolExpr) -> BoolExpr {
+        self.coordinates
+            .iter()
+            .fold(subst_bool(guard, "tid", &self.tid), |value, (name, iv)| {
+                subst_bool(&value, name, iv)
+            })
+    }
+
+    fn barrier_count(
+        &self,
+        position: usize,
+        barrier: &LoweredSyncOp,
+        trips: &[SymExpr],
+    ) -> SymExpr {
+        let mut count = SymExpr::Const(i64::from(barrier.seq_order < position));
+        let mut inner_count = SymExpr::Const(1);
+        for (depth, &id) in barrier.active_loops.iter().enumerate().rev() {
+            if self.loops.get(depth) == Some(&id) {
+                count = SymExpr::add(
+                    SymExpr::mul(self.coordinates[depth].1.clone(), inner_count.clone()),
+                    count,
+                );
+            } else {
+                count = SymExpr::mul(count, trips[depth].clone());
+            }
+            inner_count = SymExpr::mul(inner_count, trips[depth].clone());
+        }
+        count
+    }
+
+    fn earlier_iteration(&self, other: &Self) -> BoolExpr {
+        let mut before = BoolExpr::Lit(false);
+        let mut equal = BoolExpr::Lit(true);
+        for (depth, (left, right)) in self.loops.iter().zip(other.loops).enumerate() {
+            if left != right {
+                break;
+            }
+            let a = self.coordinates[depth].1.clone();
+            let b = other.coordinates[depth].1.clone();
+            let earlier = BoolExpr::cmp(CmpOp::Lt, a.clone(), b.clone());
+            before = BoolExpr::or(before, BoolExpr::and(equal.clone(), earlier));
+            equal = BoolExpr::and(equal, BoolExpr::cmp(CmpOp::Eq, a, b));
+        }
+        before
+    }
+}
+
+pub(crate) fn independent_loop_writes(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    z3: &mut Z3Process,
+) -> BTreeSet<usize> {
+    let mut independent = BTreeSet::new();
+    for w in &kernel.mem_ops {
+        if w.space != "gm" || w.kind != MemKind::Write || w.active_loops.is_empty() {
+            continue;
+        }
+        let mut proven = false;
+        for r in kernel.mem_ops.iter().filter(|r| {
+            r.buffer == w.buffer
+                && r.space == "gm"
+                && r.kind == MemKind::Read
+                && r.active_loops.iter().any(|id| w.active_loops.contains(id))
+        }) {
+            let mut check = || -> Result<SatOutcome, String> {
+                let mut ctx = SmtContext::new(contract)?;
+                ctx.bind_exec_domain(arch, kernel, &[])?;
+                let mut variables = Vec::new();
+                let a = AccessInstance::bind(
+                    &mut ctx,
+                    kernel,
+                    &w.active_loops,
+                    "store",
+                    contract.threads_per_block - 1,
+                    &mut variables,
+                );
+                let b = AccessInstance::bind(
+                    &mut ctx,
+                    kernel,
+                    &r.active_loops,
+                    "load",
+                    contract.threads_per_block - 1,
+                    &mut variables,
+                );
+                let path = BoolExpr::and(
+                    a.earlier_iteration(&b),
+                    BoolExpr::and(a.guard(&w.guard), b.guard(&r.guard)),
+                );
+                let overlap = BoolExpr::and(
+                    BoolExpr::cmp(CmpOp::Lt, a.sym(&w.logical_lo), b.sym(&r.logical_hi)),
+                    BoolExpr::cmp(CmpOp::Lt, b.sym(&r.logical_lo), a.sym(&w.logical_hi)),
+                );
+                z3.probe(|z| ctx.check_single(z, &path, &overlap, &[]))
+            };
+            proven = matches!(check(), Ok(SatOutcome::Unsat));
+            if !proven {
+                break;
+            }
+        }
+        if proven {
+            independent.insert(w.op_id);
+        }
+    }
+    independent
+}
+
+fn same_barrier_epoch(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    barriers: &[&LoweredSyncOp],
+    conditional: &BTreeSet<usize>,
+    a: (&AccessInstance<'_>, &LoweredMemOp),
+    b: (&AccessInstance<'_>, &LoweredMemOp),
+) -> (BoolExpr, bool) {
+    let mut same = BoolExpr::Lit(true);
+    let mut complete = true;
+    for &barrier in barriers {
+        if barrier.src_unit != a.1.unit {
+            continue;
+        }
+        let mut vars = BTreeSet::new();
+        let guard = if conditional.contains(&barrier.op_id) {
+            collect_bool_vars(&barrier.guard, &mut vars);
+            barrier.guard.clone()
+        } else {
+            BoolExpr::Lit(true)
+        };
+        let mut trips = Vec::new();
+        for &id in &barrier.active_loops {
+            let trip = &kernel.loops[id].trip_count;
+            collect_sym_vars(trip, &mut vars);
+            trips.push(SymExpr::Ite {
+                cond: Box::new(BoolExpr::cmp(CmpOp::Gt, trip.clone(), SymExpr::Const(0))),
+                then_val: Box::new(trip.clone()),
+                else_val: Box::new(SymExpr::Const(0)),
+            });
+        }
+        let ca = a.0.barrier_count(a.1.seq_order, barrier, &trips);
+        let cb = b.0.barrier_count(b.1.seq_order, barrier, &trips);
+        if ca == cb {
+            continue;
+        }
+        if (barrier.mode_id != 0 && barrier.mode_id != contract.threads_per_block)
+            || vars.contains("tid")
+            || kernel.loops.iter().any(|lp| vars.contains(&lp.iv_name))
+        {
+            complete = false;
+            continue;
+        }
+        same = BoolExpr::and(
+            same,
+            BoolExpr::or(BoolExpr::not(guard), BoolExpr::cmp(CmpOp::Eq, ca, cb)),
+        );
+        if same == BoolExpr::Lit(false) {
+            break;
+        }
+    }
+    (same, complete)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccessOrder {
+    DistinctThreads,
+    SameIteration,
+    LaterIteration,
+}
+
+fn copy_unordered(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    (a, first): (&AccessInstance<'_>, &LoweredMemOp),
+    (b, last): (&AccessInstance<'_>, &LoweredMemOp),
+    order: AccessOrder,
+    source_copy: bool,
+) -> (BoolExpr, bool) {
+    let same_thread = BoolExpr::cmp(CmpOp::Eq, a.tid.clone(), b.tid.clone());
+    let mut commits = SymExpr::Const(0);
+    let mut done = BoolExpr::Lit(!source_copy);
+    let mut visible = BoolExpr::Lit(false);
+    let mut complete = true;
+    let mut visit = |s: &LoweredSyncOp, instance: &AccessInstance<'_>| {
+        let mut g = instance.guard(&s.guard);
+        g = subst_bool(
+            &g,
+            match &instance.tid {
+                SymExpr::Var(t) => t,
+                _ => return,
+            },
+            &a.tid,
+        );
+        if s.kind == SyncKind::Barrier
+            && s.src_unit == s.dst_unit
+            && (s.src_unit == first.unit || s.src_unit == last.unit)
+            && (s.mode_id == 0 || s.mode_id == contract.threads_per_block)
+        {
+            let mut vars = BTreeSet::new();
+            collect_bool_vars(&s.guard, &mut vars);
+            if !vars.contains("tid") {
+                visible = BoolExpr::or(visible.clone(), BoolExpr::and(done.clone(), g));
+            } else {
+                complete = false
+            }
+        } else if s.src_unit == first.unit {
+            match s.kind {
+                SyncKind::AsyncCommit => {
+                    commits = SymExpr::add(
+                        commits.clone(),
+                        SymExpr::Ite {
+                            cond: Box::new(g),
+                            then_val: Box::new(SymExpr::Const(1)),
+                            else_val: Box::new(SymExpr::Const(0)),
+                        },
+                    );
+                }
+                SyncKind::AsyncWaitAll => done = BoolExpr::or(done.clone(), g),
+                SyncKind::AsyncWait if s.mode_id == 0 || first.kind == MemKind::Read => {
+                    let enough =
+                        BoolExpr::cmp(CmpOp::Gt, commits.clone(), SymExpr::Const(s.step_lag));
+                    done = BoolExpr::or(done.clone(), BoolExpr::and(g, enough));
+                }
+                _ => (),
+            }
+        }
+    };
+    if order == AccessOrder::LaterIteration {
+        if a.loops != b.loops || a.loops.len() != 1 {
+            return (BoolExpr::Lit(true), false);
+        }
+        for s in &kernel.sync_ops {
+            if s.seq_order > first.seq_order && s.active_loops == a.loops {
+                visit(s, a)
+            }
+        }
+        for s in &kernel.sync_ops {
+            if s.seq_order < last.seq_order && s.active_loops == b.loops {
+                visit(s, b)
+            }
+        }
+    } else {
+        for s in &kernel.sync_ops {
+            if first.seq_order < s.seq_order && s.seq_order < last.seq_order {
+                if s.active_loops == a.loops {
+                    visit(s, a)
+                } else if s.active_loops == b.loops {
+                    visit(s, b)
+                }
+            }
+        }
+    }
+    let ordered = BoolExpr::or(visible, BoolExpr::and(same_thread, done));
+    (BoolExpr::not(ordered), complete)
+}
+
 pub fn verify_synchronization(
     kernel: &AnalyzedKernel,
     contract: &KernelContract,
@@ -225,6 +529,113 @@ pub fn verify_synchronization(
 ) -> (Vec<Finding>, Vec<String>) {
     let mut findings: Vec<Finding> = Vec::new();
     let mut unknowns: Vec<String> = Vec::new();
+
+    if kernel.has_unresolved_peer_sync {
+        unknowns.push(
+            "Single-half MIX kernel contains unresolved cross-core peer synchronization"
+                .to_string(),
+        );
+    }
+
+    let uses_mbarrier_phase_tx = arch
+        .semaphores
+        .values()
+        .any(|s| s.protocol == SemaphoreProtocol::MbarrierPhaseTx);
+    if uses_mbarrier_phase_tx {
+        let mut phases: BTreeMap<_, Vec<&LoweredLifecycleOp>> = BTreeMap::new();
+        for op in &kernel.lifecycle_ops {
+            if op.kind == LifecycleKind::TmaTensorRead {
+                if op.mode_id == 0 {
+                    unknowns
+                        .push("Unproved async proxy fence visibility before tensor copy".into());
+                }
+                if !contract
+                    .tensors
+                    .get(&op.target)
+                    .is_some_and(|t| t.tma_box_bytes_expr.is_some())
+                {
+                    unknowns.push(format!("Missing transaction size for {}", op.target));
+                }
+            }
+            if !matches!(
+                op.kind,
+                LifecycleKind::BarrierExpectTx | LifecycleKind::BarrierCompleteTx
+            ) {
+                continue;
+            }
+            let preceding = kernel
+                .sync_ops
+                .iter()
+                .filter(|w| {
+                    w.kind == SyncKind::Wait
+                        && w.channel == op.target
+                        && w.slot_index == op.slot_index
+                        && w.op_id < op.op_id
+                })
+                .map(|w| w.op_id)
+                .max();
+            phases
+                .entry((&op.target, &op.slot_index, preceding))
+                .or_default()
+                .push(op);
+        }
+        for ((channel, slot, _), events) in phases {
+            let first = events[0];
+            let last = events
+                .iter()
+                .map(|e| e.op_id)
+                .max()
+                .expect("nonempty transaction phase");
+            let wait = kernel
+                .sync_ops
+                .iter()
+                .filter(|w| {
+                    w.kind == SyncKind::Wait
+                        && &w.channel == channel
+                        && &w.slot_index == slot
+                        && w.op_id > last
+                })
+                .min_by_key(|w| w.op_id);
+            if !wait.is_some_and(|w| {
+                w.active_loops == first.active_loops
+                    && (w.guard == first.guard || w.guard == BoolExpr::Lit(true))
+            }) || events.iter().any(|e| {
+                e.guard != first.guard
+                    || e.active_loops != first.active_loops
+                    || e.byte_len.is_none()
+            }) || !events
+                .iter()
+                .any(|e| e.kind == LifecycleKind::BarrierExpectTx)
+            {
+                unknowns.push(format!(
+                    "Unresolved transaction phase on {channel} at event {}",
+                    first.op_id
+                ));
+                continue;
+            }
+            let total = |kind| {
+                events
+                    .iter()
+                    .filter(|e| e.kind == kind)
+                    .filter_map(|e| e.byte_len.clone())
+                    .fold(SymExpr::Const(0), SymExpr::add)
+            };
+            let mismatch = BoolExpr::cmp(
+                CmpOp::Ne,
+                total(LifecycleKind::BarrierExpectTx),
+                total(LifecycleKind::BarrierCompleteTx),
+            );
+            let res = SmtContext::new(contract).and_then(|mut ctx| {
+                ctx.bind_exec_domain(arch, kernel, &first.active_loops)?;
+                ctx.check_single(z3, &first.guard, &mismatch, &["block_idx", "tid"])
+            });
+            match res{
+                Ok(SatOutcome::Unsat)=>(),
+                Ok(SatOutcome::Sat(witness))=>findings.push(Finding{category:"sync".into(),rule_id:"BARRIER_PHASE_IMBALANCE".into(),message:format!("Expected and completed transaction byte totals differ on {channel} at event {}",first.op_id),witness}),
+                Ok(SatOutcome::Unknown(e))|Err(e)=>unknowns.push(e),
+            }
+        }
+    }
 
     if kernel.uses_global_barrier {
         let res_gb: Result<(), String> = (|| {
@@ -261,6 +672,7 @@ pub fn verify_synchronization(
     let mut signals_by_chan: BTreeMap<String, Vec<&LoweredSyncOp>> = BTreeMap::new();
     let mut waits_by_chan: BTreeMap<String, Vec<&LoweredSyncOp>> = BTreeMap::new();
 
+    let mut lifetime_queries = Vec::new();
     for pool in arch.sram_pools.values() {
         if !pool.dynamic_lifecycle {
             continue;
@@ -279,55 +691,61 @@ pub fn verify_synchronization(
                 LifecycleKind::PoolAlloc => allocs.push(lop),
                 LifecycleKind::PoolDealloc => deallocs.push(lop),
                 LifecycleKind::PoolAsyncRead => async_reads.push(lop),
-                LifecycleKind::PoolAsyncWrite => async_writes.push(lop),
+                LifecycleKind::PoolAsyncWrite | LifecycleKind::PoolEngineWrite => {
+                    async_writes.push(lop)
+                }
                 LifecycleKind::PoolWaitRead => wait_reads.push(lop),
                 LifecycleKind::PoolWaitWrite => wait_writes.push(lop),
                 _ => {}
             }
         }
-        let has_pool_mop = kernel.mem_ops.iter().any(|m| m.space == pool.name);
-        let has_pool_use = has_pool_mop || !async_reads.is_empty() || !async_writes.is_empty();
-        if has_pool_use && allocs.is_empty() {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                message: format!(
-                    "Dynamic on-chip pool '{}' accessed without prior allocation",
-                    pool.name
-                ),
-                witness: BTreeMap::new(),
-            });
-            continue;
+        let uses = async_reads
+            .iter()
+            .chain(&async_writes)
+            .map(|u| (u.op_id, &u.active_loops, &u.guard))
+            .chain(
+                kernel
+                    .mem_ops
+                    .iter()
+                    .filter(|m| m.space == pool.name)
+                    .map(|m| (m.op_id, &m.active_loops, &m.guard)),
+            );
+        for (id, loops, guard) in uses {
+            let mut missing = guard.clone();
+            for a in allocs.iter().filter(|a| a.op_id < id) {
+                if !loops.starts_with(&a.active_loops) {
+                    unknowns.push(format!("Unresolved allocation iteration for {}", pool.name));
+                    missing = BoolExpr::Lit(false);
+                    break;
+                }
+                missing = BoolExpr::and(missing, BoolExpr::not(a.guard.clone()));
+            }
+            lifetime_queries.push((
+                loops,
+                missing,
+                format!("Pool {} used before allocation at {id}", pool.name),
+            ));
         }
         if allocs.is_empty() {
             continue;
         }
-        let min_alloc_id = allocs.iter().map(|a| a.op_id).min().map_or(0, |v| v);
-        let pre_alloc_use = async_reads
-            .iter()
-            .chain(async_writes.iter())
-            .any(|u| u.op_id < min_alloc_id && u.active_loops.is_empty());
-        if pre_alloc_use {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                message: format!(
-                    "Dynamic on-chip pool '{}' accessed before allocation completes",
-                    pool.name
-                ),
-                witness: BTreeMap::new(),
-            });
+        for a in &allocs {
+            let mut missing = a.guard.clone();
+            for d in deallocs.iter().filter(|d| d.op_id > a.op_id) {
+                if !a.active_loops.starts_with(&d.active_loops) {
+                    unknowns.push(format!("Unresolved release iteration for {}", pool.name));
+                    missing = BoolExpr::Lit(false);
+                    break;
+                }
+                missing = BoolExpr::and(missing, BoolExpr::not(d.guard.clone()));
+            }
+            lifetime_queries.push((
+                &a.active_loops,
+                missing,
+                format!("Pool {} allocation {} lacks release", pool.name, a.op_id),
+            ));
         }
         if deallocs.is_empty() {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                message: format!(
-                    "Allocated dynamic on-chip pool '{}' lacks deallocation before CTA exit",
-                    pool.name
-                ),
-                witness: BTreeMap::new(),
-            });
             continue;
         }
         if allocs.len() == 1 && deallocs.len() >= 2 {
@@ -344,10 +762,12 @@ pub fn verify_synchronization(
                         let union_loops = merge_loop_indices(&d1.active_loops, &d2.active_loops);
                         ctx.bind_exec_domain(arch, kernel, &union_loops)?;
                         let max_tid = (contract.threads_per_block - 1).max(0);
-                        ctx.declare_bounded_var("tid_a", 0, max_tid);
-                        ctx.declare_bounded_var("tid_b", 0, max_tid);
-                        let g1 = subst_bool(&d1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
-                        let g2 = subst_bool(&d2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                        ctx.declare_bounded_var("__kv_tid_a", 0, max_tid);
+                        ctx.declare_bounded_var("__kv_tid_b", 0, max_tid);
+                        let g1 =
+                            subst_bool(&d1.guard, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                        let g2 =
+                            subst_bool(&d2.guard, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
                         let warp_w = arch.warp_threads.max(1);
                         let cond = if d1.block_id == d2.block_id {
                             BoolExpr::Lit(true)
@@ -355,11 +775,11 @@ pub fn verify_synchronization(
                             BoolExpr::cmp(
                                 CmpOp::Ne,
                                 SymExpr::FloorDiv(
-                                    Box::new(SymExpr::Var("tid_a".to_string())),
+                                    Box::new(SymExpr::Var("__kv_tid_a".to_string())),
                                     warp_w,
                                 ),
                                 SymExpr::FloorDiv(
-                                    Box::new(SymExpr::Var("tid_b".to_string())),
+                                    Box::new(SymExpr::Var("__kv_tid_b".to_string())),
                                     warp_w,
                                 ),
                             )
@@ -368,7 +788,7 @@ pub fn verify_synchronization(
                             z3,
                             &BoolExpr::and(g1, g2),
                             &cond,
-                            &["tid_a", "tid_b"],
+                            &["__kv_tid_a", "__kv_tid_b"],
                         )? {
                             SatOutcome::Sat(witness) => {
                                 findings.push(Finding {
@@ -382,85 +802,122 @@ pub fn verify_synchronization(
                                 });
                                 Ok(true)
                             }
-                            _ => Ok(false),
+                            SatOutcome::Unsat => Ok(false),
+                            SatOutcome::Unknown(r) => Err(format!(
+                                "Inconclusive multi-dealloc pool lifetime check on '{}': {}",
+                                pool.name, r
+                            )),
                         }
                     })();
-                    if let Ok(true) = res_md {
-                        reported_multi_dealloc = true;
-                        break;
+                    match res_md {
+                        Ok(true) => {
+                            reported_multi_dealloc = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => unknowns.push(e),
                     }
                 }
             }
         }
 
-        let max_dealloc_id = deallocs.iter().map(|d| d.op_id).max().map_or(0, |v| v);
-        let unwaited_read = async_reads.iter().any(|r| {
-            !wait_reads.iter().any(|w| {
-                (w.op_id > r.op_id && w.op_id < max_dealloc_id)
-                    || (!r.active_loops.is_empty() && w.active_loops == r.active_loops)
-            })
-        });
-        if unwaited_read {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                message: format!(
-                    "Asynchronous read on dynamic pool '{}' lacks completion wait before deallocation",
-                    pool.name
-                ),
-                witness: BTreeMap::new(),
-            });
-        }
-
-        let unwaited_st = async_writes
+        let first_release = deallocs
             .iter()
-            .filter(|w| w.target == "tcgen05_st")
-            .any(|st_op| {
-                !wait_writes.iter().any(|ww| {
-                    (ww.op_id > st_op.op_id && ww.op_id < max_dealloc_id)
-                        || (!st_op.active_loops.is_empty() && ww.active_loops == st_op.active_loops)
-                })
-            });
-        if unwaited_st {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                message: format!(
-                    "Asynchronous store on dynamic pool '{}' lacks completion wait before deallocation",
-                    pool.name
-                ),
-                witness: BTreeMap::new(),
-            });
+            .map(|d| d.op_id)
+            .min()
+            .map_or(usize::MAX, |v| v);
+        for (ops, waits) in [(&async_reads, &wait_reads), (&async_writes, &wait_writes)] {
+            for op in ops
+                .iter()
+                .filter(|o| o.kind != LifecycleKind::PoolEngineWrite)
+            {
+                for d in &deallocs {
+                    if d.op_id <= op.op_id || !op.active_loops.starts_with(&d.active_loops) {
+                        unknowns.push(format!(
+                            "Unresolved pool use/release order {} {}",
+                            op.op_id, d.op_id
+                        ));
+                        continue;
+                    }
+                    let mut missing = BoolExpr::and(op.guard.clone(), d.guard.clone());
+                    for w in waits
+                        .iter()
+                        .filter(|w| w.op_id > op.op_id && w.op_id < d.op_id)
+                    {
+                        if !op.active_loops.starts_with(&w.active_loops) {
+                            unknowns.push(format!("Unresolved wait iteration {}", w.op_id));
+                            missing = BoolExpr::Lit(false);
+                            break;
+                        }
+                        missing = BoolExpr::and(missing, BoolExpr::not(w.guard.clone()));
+                    }
+                    lifetime_queries.push((
+                        &op.active_loops,
+                        missing,
+                        format!(
+                            "Pool {} {:?} {} lacks completion wait before release {}",
+                            pool.name, op.kind, op.op_id, d.op_id
+                        ),
+                    ));
+                }
+            }
         }
 
         let engine_writes: Vec<&LoweredLifecycleOp> = async_writes
             .iter()
             .copied()
-            .filter(|w| w.target == "tcgen05_engine")
+            .filter(|w| w.kind == LifecycleKind::PoolEngineWrite)
             .collect();
         if !engine_writes.is_empty() {
             let commits: Vec<&LoweredSyncOp> = kernel
                 .sync_ops
                 .iter()
-                .filter(|s| s.src_unit == "TCGEN05_ENGINE" && s.kind == SyncKind::Signal)
+                .filter(|s| {
+                    engine_writes.iter().any(|w| w.unit == s.src_unit) && s.kind == SyncKind::Signal
+                })
                 .collect();
             if commits.is_empty() {
-                findings.push(Finding {
-                    category: "sync".to_string(),
-                    rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                    message: format!(
-                        "Asynchronous tensor engine write on '{}' lacks commit before deallocation",
-                        pool.name
-                    ),
-                    witness: BTreeMap::new(),
-                });
+                for ew in &engine_writes {
+                    for d in &deallocs {
+                        if ew.op_id < d.op_id && ew.active_loops.starts_with(&d.active_loops) {
+                            lifetime_queries.push((
+                                &ew.active_loops,
+                                BoolExpr::and(ew.guard.clone(), d.guard.clone()),
+                                format!(
+                                    "Pool {} engine write {} lacks commit",
+                                    pool.name, ew.op_id
+                                ),
+                            ));
+                        } else {
+                            unknowns.push(format!("Unresolved engine release {}", d.op_id));
+                        }
+                    }
+                }
             } else {
                 for ew in &engine_writes {
                     let after_commits: Vec<&LoweredSyncOp> = commits
                         .iter()
                         .copied()
-                        .filter(|c| c.op_id > ew.op_id || !c.active_loops.is_empty())
+                        .filter(|c| {
+                            c.src_unit == ew.unit && c.op_id > ew.op_id && c.op_id < first_release
+                        })
                         .collect();
+                    if after_commits.is_empty() {
+                        unknowns.push(format!(
+                            "No commit proven between engine write {} and release",
+                            ew.op_id
+                        ));
+                        continue;
+                    }
+                    if !after_commits.iter().any(|c| {
+                        ew.active_loops.starts_with(&c.active_loops)
+                            && (c.guard == ew.guard || c.guard == BoolExpr::Lit(true))
+                    }) {
+                        unknowns.push(format!(
+                            "Incomplete conditional commit coverage for engine write {}",
+                            ew.op_id
+                        ));
+                    }
                     let all_deeper = !after_commits.is_empty()
                         && after_commits
                             .iter()
@@ -497,24 +954,38 @@ pub fn verify_synchronization(
                             if covered_count != after_commits.len() {
                                 return Ok(false);
                             }
-                            if let SatOutcome::Sat(witness) =
-                                ctx.check_single(z3, &ew.guard, &skip_all, &["block_idx", "tid"])?
-                            {
-                                findings.push(Finding {
-                                    category: "sync".to_string(),
-                                    rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
-                                    message: format!(
-                                        "Asynchronous tensor copy/MMA on '{}' remains uncommitted before deallocation on zero-trip inner loop",
-                                        pool.name
-                                    ),
-                                    witness,
-                                });
-                                return Ok(true);
+                            match ctx.check_single(
+                                z3,
+                                &ew.guard,
+                                &skip_all,
+                                &["block_idx", "tid"],
+                            )? {
+                                SatOutcome::Sat(witness) => {
+                                    findings.push(Finding {
+                                        category: "sync".to_string(),
+                                        rule_id: "POOL_LIFETIME_VIOLATION".to_string(),
+                                        message: format!(
+                                            "Asynchronous tensor copy/MMA on '{}' remains uncommitted before deallocation on zero-trip inner loop",
+                                            pool.name
+                                        ),
+                                        witness,
+                                    });
+                                    return Ok(true);
+                                }
+                                SatOutcome::Unsat => {}
+                                SatOutcome::Unknown(r) => {
+                                    return Err(format!(
+                                        "Inconclusive zero-trip pool lifetime check on '{}': {}",
+                                        pool.name, r
+                                    ));
+                                }
                             }
                             Ok(false)
                         })();
-                        if let Ok(true) = res_skip {
-                            break;
+                        match res_skip {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(e) => unknowns.push(e),
                         }
                     }
                 }
@@ -537,36 +1008,48 @@ pub fn verify_synchronization(
                 let mut ctx = SmtContext::new(contract)?;
                 ctx.bind_exec_domain(arch, kernel, &bi.active_loops)?;
                 let max_tid = (contract.threads_per_block - 1).max(0);
-                ctx.declare_bounded_var("tid_a", 0, max_tid);
-                ctx.declare_bounded_var("tid_b", 0, max_tid);
+                ctx.declare_bounded_var("__kv_tid_a", 0, max_tid);
+                ctx.declare_bounded_var("__kv_tid_b", 0, max_tid);
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Ne,
-                    SymExpr::Var("tid_a".to_string()),
-                    SymExpr::Var("tid_b".to_string()),
+                    SymExpr::Var("__kv_tid_a".to_string()),
+                    SymExpr::Var("__kv_tid_b".to_string()),
                 ));
-                let ga = subst_bool(&bi.guard, "tid", &SymExpr::Var("tid_a".to_string()));
-                let gb = subst_bool(&bi.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                let ga = subst_bool(&bi.guard, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let gb = subst_bool(&bi.guard, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
                 let slot_eq = match &bi.slot_index {
                     Some(si) => {
-                        let sa = subst_sym(si, "tid", &SymExpr::Var("tid_a".to_string()));
-                        let sb = subst_sym(si, "tid", &SymExpr::Var("tid_b".to_string()));
+                        let sa = subst_sym(si, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                        let sb = subst_sym(si, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
                         BoolExpr::cmp(CmpOp::Eq, sa, sb)
                     }
                     None => BoolExpr::Lit(true),
                 };
-                if let SatOutcome::Sat(witness) =
-                    ctx.check_single(z3, &BoolExpr::and(ga, gb), &slot_eq, &["tid_a", "tid_b"])?
-                {
-                    seen_bar_init_targets.insert(bi.target.clone());
-                    findings.push(Finding {
-                        category: "sync".to_string(),
-                        rule_id: "BARRIER_MULTI_LANE_INIT".to_string(),
-                        message: format!(
-                            "Hardware barrier '{}' initialized concurrently by multiple threads",
-                            bi.target
-                        ),
-                        witness,
-                    });
+                match ctx.check_single(
+                    z3,
+                    &BoolExpr::and(ga, gb),
+                    &slot_eq,
+                    &["__kv_tid_a", "__kv_tid_b"],
+                )? {
+                    SatOutcome::Sat(witness) => {
+                        seen_bar_init_targets.insert(bi.target.clone());
+                        findings.push(Finding {
+                            category: "sync".to_string(),
+                            rule_id: "BARRIER_MULTI_LANE_INIT".to_string(),
+                            message: format!(
+                                "Hardware barrier '{}' initialized concurrently by multiple threads",
+                                bi.target
+                            ),
+                            witness,
+                        });
+                    }
+                    SatOutcome::Unsat => {}
+                    SatOutcome::Unknown(r) => {
+                        unknowns.push(format!(
+                            "Inconclusive multi-lane barrier init check on '{}': {}",
+                            bi.target, r
+                        ));
+                    }
                 }
                 Ok(())
             })();
@@ -576,150 +1059,123 @@ pub fn verify_synchronization(
         }
     }
 
-    let bar_invals: Vec<&LoweredLifecycleOp> = kernel
-        .lifecycle_ops
-        .iter()
-        .filter(|l| l.kind == LifecycleKind::BarrierInvalidate)
-        .collect();
-    for inv in &bar_invals {
-        let post_arrival = kernel.sync_ops.iter().any(|s| {
-            s.channel == inv.target
-                && s.kind == SyncKind::Signal
-                && s.op_id > inv.op_id
-                && s.slot_index == inv.slot_index
-                && !kernel.lifecycle_ops.iter().any(|reinit| {
-                    reinit.kind == LifecycleKind::BarrierInit
-                        && reinit.target == inv.target
-                        && reinit.slot_index == inv.slot_index
-                        && reinit.op_id > inv.op_id
-                        && reinit.op_id < s.op_id
-                })
-        });
-        if post_arrival {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "BARRIER_PHASE_IMBALANCE".to_string(),
-                message: format!(
-                    "Barrier '{}' receives asynchronous arrival after invalidation",
-                    inv.target
-                ),
-                witness: BTreeMap::new(),
-            });
+    for (loops, guard, message) in lifetime_queries {
+        let check = (|| {
+            let mut ctx = SmtContext::new(contract)?;
+            ctx.bind_exec_domain(arch, kernel, loops)?;
+            let mut vars = execution_coordinates(contract);
+            vars.extend(loops.iter().map(|&i| kernel.loops[i].iv_name.as_str()));
+            ctx.check_single(z3, &guard, &BoolExpr::Lit(true), &vars)
+        })();
+        match check {
+            Ok(SatOutcome::Unsat) => (),
+            Ok(SatOutcome::Sat(witness)) => findings.push(Finding {
+                category: "sync".into(),
+                rule_id: "POOL_LIFETIME_VIOLATION".into(),
+                message,
+                witness,
+            }),
+            Ok(SatOutcome::Unknown(e)) | Err(e) => unknowns.push(e),
         }
     }
-
-    let cluster_arrives: Vec<&LoweredLifecycleOp> = kernel
-        .lifecycle_ops
-        .iter()
-        .filter(|l| l.kind == LifecycleKind::ClusterArrive)
-        .collect();
-    let cluster_waits: Vec<&LoweredLifecycleOp> = kernel
-        .lifecycle_ops
-        .iter()
-        .filter(|l| l.kind == LifecycleKind::ClusterWait)
-        .collect();
-    if cluster_arrives.len() != cluster_waits.len() {
-        findings.push(Finding {
-            category: "sync".to_string(),
-            rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
-            message: format!(
-                "Cluster barrier imbalance: {} arrives vs {} waits",
-                cluster_arrives.len(),
-                cluster_waits.len()
-            ),
-            witness: BTreeMap::new(),
-        });
-    } else if !cluster_arrives.is_empty() {
-        if cluster_waits[0].op_id < cluster_arrives[0].op_id {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
-                message: "Cluster barrier wait precedes initial cluster barrier arrival"
-                    .to_string(),
-                witness: BTreeMap::new(),
-            });
-        }
-        let mut misnested_block = false;
-        for idx in 0..cluster_arrives.len().saturating_sub(1) {
-            let a1 = cluster_arrives[idx];
-            let a2 = cluster_arrives[idx + 1];
-            if a1.block_id == a2.block_id
-                && !cluster_waits
-                    .iter()
-                    .any(|w| w.op_id > a1.op_id && w.op_id < a2.op_id)
-            {
-                misnested_block = true;
-                break;
-            }
-        }
-        if misnested_block {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
-                message: "Repeated cluster barrier arrival without intervening cluster wait"
-                    .to_string(),
-                witness: BTreeMap::new(),
-            });
-        }
+    match check_barrier_lifetimes(kernel, contract, arch, z3) {
+        Ok(Some(finding)) => findings.push(finding),
+        Ok(None) => (),
+        Err(e) => unknowns.push(e),
     }
 
-    if contract.cluster_ctas() > 1 {
-        let has_dsmem = kernel
-            .lifecycle_ops
-            .iter()
-            .any(|l| l.kind == LifecycleKind::ClusterSharedAccess);
-        let has_2cta_dealloc = kernel
-            .lifecycle_ops
-            .iter()
-            .any(|l| l.kind == LifecycleKind::PoolDealloc && l.mode_id == 2);
-        if has_dsmem && cluster_waits.is_empty() && !has_2cta_dealloc {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "CLUSTER_BARRIER_MISNEST".to_string(),
-                message: "Distributed cluster shared memory accessed without cluster barrier synchronization before CTA exit".to_string(),
-                witness: BTreeMap::new(),
-            });
-        }
-    }
-
+    let mut conditional = BTreeSet::new();
+    let mut reachable_sync_ops: Vec<&LoweredSyncOp> = Vec::new();
+    let mut checked_ids = BTreeSet::new();
     for sop in &kernel.sync_ops {
-        if sop.sem_class == "crosscore_flag" {
-            if arch.reserved_crosscore_flags.contains(&sop.flag_id) {
-                findings.push(Finding {
-                    category: "sync".to_string(),
-                    rule_id: "RESERVED_FLAG_CONFLICT".to_string(),
-                    message: format!(
+        if kernel.has_unresolved_peer_sync && sop.pre_peer_wait_guard == BoolExpr::Lit(false) {
+            continue;
+        }
+        let mut violations = Vec::new();
+        if let Some(spec) = arch.semaphores.get(&sop.sem_class) {
+            let cross_core = spec.protocol == SemaphoreProtocol::CrossCoreCounting;
+            if cross_core && arch.reserved_crosscore_flags.contains(&sop.flag_id) {
+                violations.push((
+                    "RESERVED_FLAG_CONFLICT",
+                    format!(
                         "Cross-core flag_id={} is reserved by hardware global sync",
                         sop.flag_id
                     ),
-                    witness: BTreeMap::new(),
-                });
+                ));
             }
-            if arch.max_crosscore_flag_id < 0 || sop.flag_id > arch.max_crosscore_flag_id {
-                findings.push(Finding {
-                    category: "sync".to_string(),
-                    rule_id: "ILLEGAL_SEMAPHORE_ID".to_string(),
-                    message: format!(
-                        "Cross-core flag_id={} unsupported on {} (max={})",
-                        sop.flag_id, arch.arch_id, arch.max_crosscore_flag_id
+            let max_id = if cross_core {
+                arch.max_crosscore_flag_id
+            } else {
+                spec.max_id
+            };
+            if sop.flag_id < 0 || sop.flag_id > max_id {
+                violations.push((
+                    "ILLEGAL_SEMAPHORE_ID",
+                    format!(
+                        "Semaphore id={} outside {} range [0, {max_id}]",
+                        sop.flag_id, sop.sem_class
                     ),
-                    witness: BTreeMap::new(),
-                });
-            }
-        } else if let Some(sem_spec) = arch.semaphores.get(&sop.sem_class) {
-            if sop.flag_id < 0 || sop.flag_id > sem_spec.max_id {
-                findings.push(Finding {
-                    category: "sync".to_string(),
-                    rule_id: "ILLEGAL_SEMAPHORE_ID".to_string(),
-                    message: format!(
-                        "Semaphore id={} exceeds {} max_id={}",
-                        sop.flag_id, sop.sem_class, sem_spec.max_id
-                    ),
-                    witness: BTreeMap::new(),
-                });
+                ));
             }
         }
-
+        if sop.guard != BoolExpr::Lit(true) || !violations.is_empty() {
+            let reachable = (|| -> Result<bool, String> {
+                let mut ctx = SmtContext::new(contract)?;
+                ctx.bind_exec_domain(arch, kernel, &sop.active_loops)?;
+                let validity = if violations.is_empty() {
+                    z3.probe(|z3| ctx.check_single(z3, &sop.guard, &BoolExpr::Lit(true), &[]))
+                } else {
+                    let mut vars = execution_coordinates(contract);
+                    vars.extend(
+                        sop.active_loops
+                            .iter()
+                            .map(|&id| kernel.loops[id].iv_name.as_str()),
+                    );
+                    ctx.check_single(z3, &sop.guard, &BoolExpr::Lit(true), &vars)
+                };
+                let witness = match validity? {
+                    SatOutcome::Unsat => return Ok(false),
+                    SatOutcome::Unknown(e) => return Err(e),
+                    SatOutcome::Sat(model) => model,
+                };
+                for (rule_id, message) in violations {
+                    if checked_ids.insert((sop.op_id, rule_id)) {
+                        findings.push(Finding {
+                            category: "sync".into(),
+                            rule_id: rule_id.into(),
+                            message,
+                            witness: witness.clone(),
+                        });
+                    }
+                }
+                if sop.guard != BoolExpr::Lit(true) {
+                    match z3.probe(|z3| {
+                        ctx.check_single(
+                            z3,
+                            &BoolExpr::Lit(true),
+                            &BoolExpr::not(sop.guard.clone()),
+                            &[],
+                        )
+                    })? {
+                        SatOutcome::Sat(_) => {
+                            conditional.insert(sop.op_id);
+                        }
+                        SatOutcome::Unknown(e) => return Err(e),
+                        SatOutcome::Unsat => (),
+                    }
+                }
+                Ok(true)
+            })();
+            match reachable {
+                Ok(false) => continue,
+                Ok(true) => (),
+                Err(e) => {
+                    unknowns.push(e);
+                    conditional.insert(sop.op_id);
+                }
+            }
+        }
+        reachable_sync_ops.push(sop);
         if sop.kind == SyncKind::Signal {
             signals_by_chan
                 .entry(sop.channel.clone())
@@ -741,7 +1197,7 @@ pub fn verify_synchronization(
         all_channels.insert(k.clone());
     }
 
-    let mut matched_unit_edges: Vec<(String, String, i64)> = Vec::new();
+    let mut carried_edges = Vec::new();
     let mut matched_event_edges: Vec<(usize, usize)> = Vec::new();
 
     for chan in all_channels {
@@ -756,115 +1212,12 @@ pub fn verify_synchronization(
         };
         wts.sort_by_key(|w| w.op_id);
         if sigs.is_empty() || wts.is_empty() {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "UNPAIRED_SEMAPHORE_OPERATION".to_string(),
-                message: format!(
-                    "Channel '{}' has {} signals vs {} waits",
-                    chan,
-                    sigs.len(),
-                    wts.len()
-                ),
-                witness: BTreeMap::new(),
-            });
             continue;
         }
-
-        let sem_cls = &sigs[0].sem_class;
-        let max_cap = match arch.semaphores.get(sem_cls) {
-            Some(sp) => sp.max_capacity,
-            None => 1,
-        };
-
         let s_pre = sigs
             .iter()
             .filter(|s| s.phase == PhaseTag::Prologue)
             .count();
-        let s_loop = sigs
-            .iter()
-            .filter(|s| matches!(s.phase, PhaseTag::LoopBody(_)))
-            .count();
-        let s_epi = sigs
-            .iter()
-            .filter(|s| s.phase == PhaseTag::Epilogue)
-            .count();
-        let w_pre = wts.iter().filter(|w| w.phase == PhaseTag::Prologue).count();
-        let w_loop = wts
-            .iter()
-            .filter(|w| matches!(w.phase, PhaseTag::LoopBody(_)))
-            .count();
-        let w_epi = wts.iter().filter(|w| w.phase == PhaseTag::Epilogue).count();
-
-        if max_cap == 1 && sigs.len() != wts.len() {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "UNPAIRED_SEMAPHORE_OPERATION".to_string(),
-                message: format!(
-                    "Channel '{}' has {} signals vs {} waits",
-                    chan,
-                    sigs.len(),
-                    wts.len()
-                ),
-                witness: BTreeMap::new(),
-            });
-            continue;
-        }
-
-        if !kernel.loops.is_empty()
-            && !chan.contains("empty")
-            && (s_pre > 0 || w_epi > 0 || w_pre > 0 || s_epi > 0)
-            && s_loop == w_loop
-            && (s_pre + s_epi) != (w_pre + w_epi)
-        {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "UNPAIRED_SEMAPHORE_OPERATION".to_string(),
-                message: format!(
-                    "Pipeline boundary imbalance on '{}': prologue+epilogue signals ({}) != waits ({})",
-                    chan,
-                    s_pre + s_epi,
-                    w_pre + w_epi
-                ),
-                witness: BTreeMap::new(),
-            });
-            continue;
-        }
-
-        let mut ordered_uncond: Vec<(usize, i64)> = Vec::new();
-        for s_item in &sigs {
-            if s_item.guard == BoolExpr::Lit(true) {
-                ordered_uncond.push((s_item.op_id, 1));
-            }
-        }
-        for w_item in &wts {
-            if w_item.guard == BoolExpr::Lit(true) {
-                ordered_uncond.push((w_item.op_id, -1));
-            }
-        }
-        ordered_uncond.sort_by_key(|(oid, delta)| (*oid, -*delta));
-        let mut running_cnt = 0i64;
-        let mut peak_static_cnt = 0i64;
-        for (_, delta) in &ordered_uncond {
-            running_cnt += *delta;
-            if running_cnt < 0 {
-                running_cnt = 0;
-            }
-            if running_cnt > peak_static_cnt {
-                peak_static_cnt = running_cnt;
-            }
-        }
-        if peak_static_cnt > max_cap {
-            findings.push(Finding {
-                category: "sync".to_string(),
-                rule_id: "SEMAPHORE_CAPACITY_OVERFLOW".to_string(),
-                message: format!(
-                    "Channel '{}' reaches {} concurrent in-flight signals exceeding capacity {}",
-                    chan, peak_static_cnt, max_cap
-                ),
-                witness: BTreeMap::new(),
-            });
-        }
-
         let same_phase_seq = sigs.len() == wts.len()
             && sigs
                 .iter()
@@ -885,7 +1238,7 @@ pub fn verify_synchronization(
         for (s_op, w_op) in pairs {
             if arch.execution_model.requires_same_phase_guard_symmetry() && s_op.phase == w_op.phase
             {
-                if z3.record_transcript || s_op.guard != w_op.guard {
+                if s_op.guard != w_op.guard {
                     let mut guard_diverged = false;
                     let res_g: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
@@ -935,31 +1288,50 @@ pub fn verify_synchronization(
                 }
             }
 
-            let loop_carried_back_lag = if matches!(s_op.phase, PhaseTag::LoopBody(_))
-                && s_op.phase == w_op.phase
-                && s_op.op_id > w_op.op_id
-                && (s_pre > 0 || sigs.len() > 1 || wts.len() > 1)
+            if w_op.step_lag != 0 || s_op.slot_index != w_op.slot_index {
+                continue;
+            }
+            if same_phase_seq
+                && s_op.step_lag == 0
+                && s_op.active_loops == w_op.active_loops
+                && s_op.op_id < w_op.op_id
+                && sigs.iter().zip(&wts).all(|(a, b)| {
+                    a.active_loops == b.active_loops
+                        && a.guard == b.guard
+                        && a.slot_index == b.slot_index
+                })
             {
-                (s_pre as i64).max(1)
-            } else {
-                0
-            };
-            let cross_phase_peel_lag = if s_op.phase == PhaseTag::Prologue
-                && matches!(w_op.phase, PhaseTag::LoopBody(_))
+                matched_event_edges.push((s_op.op_id, w_op.op_id));
+            } else if s_op.step_lag <= 1
+                && s_pre == 1
+                && sigs.len() == 2
+                && wts.len() == 2
+                && sigs[1].active_loops == wts[0].active_loops
+                && !sigs[1].active_loops.is_empty()
+                && wts[1].phase == PhaseTag::Epilogue
+                && sigs[1].op_id == s_op.op_id
+                && wts[0].op_id == w_op.op_id
+                && sigs
+                    .iter()
+                    .chain(&wts)
+                    .all(|o| o.slot_index == s_op.slot_index)
+                && sigs[0].op_id < w_op.op_id
+                && w_op.op_id < s_op.op_id
+                && s_op.op_id < wts[1].op_id
+                && !conditional.contains(&s_op.op_id)
+                && !conditional.contains(&w_op.op_id)
             {
-                (s_pre as i64).max(1)
-            } else {
-                0
-            };
-            let lag = s_op
-                .step_lag
-                .max(w_op.step_lag)
-                .max(cross_phase_peel_lag)
-                .max(loop_carried_back_lag);
-            matched_unit_edges.push((s_op.src_unit.clone(), w_op.dst_unit.clone(), lag));
-            if s_op.step_lag == 0 && w_op.step_lag == 0 && loop_carried_back_lag == 0 {
-                if s_op.op_id < w_op.op_id || (s_pre == 0 && sigs.len() == 1 && wts.len() == 1) {
-                    matched_event_edges.push((s_op.op_id, w_op.op_id));
+                let covers = |z3: &mut Z3Process| -> Result<SatOutcome, String> {
+                    let mut ctx = SmtContext::new(contract)?;
+                    ctx.bind_exec_domain(arch, kernel, &s_op.active_loops)?;
+                    let missing =
+                        BoolExpr::not(BoolExpr::and(sigs[0].guard.clone(), wts[1].guard.clone()));
+                    z3.probe(|z| ctx.check_single(z, &s_op.guard, &missing, &[]))
+                };
+                if (!conditional.contains(&sigs[0].op_id) && !conditional.contains(&wts[1].op_id))
+                    || matches!(covers(z3), Ok(SatOutcome::Unsat))
+                {
+                    carried_edges.push((s_op.op_id, w_op.op_id));
                 }
             }
         }
@@ -972,7 +1344,12 @@ pub fn verify_synchronization(
             .or_default()
             .push(mop.op_id);
     }
-    for sop in &kernel.sync_ops {
+    for sop in &reachable_sync_ops {
+        if conditional.contains(&sop.op_id)
+            && !matches!(sop.kind, SyncKind::Signal | SyncKind::Wait)
+        {
+            continue;
+        }
         match sop.kind {
             SyncKind::Signal => {
                 events_by_unit
@@ -995,367 +1372,210 @@ pub fn verify_synchronization(
                     .entry(sop.dst_unit.clone())
                     .or_default()
                     .push(sop.op_id);
-                matched_unit_edges.push((sop.src_unit.clone(), sop.dst_unit.clone(), 0));
             }
-            SyncKind::Dcci | SyncKind::ProxyFence => {}
+            SyncKind::AsyncWait
+            | SyncKind::AsyncCommit
+            | SyncKind::AsyncWaitAll
+            | SyncKind::Dcci
+            | SyncKind::ProxyFence
+            | SyncKind::UnresolvedPeerSignal
+            | SyncKind::UnresolvedPeerWait => {}
         }
     }
-
-    let mut ev_adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    let mut all_ev_ids: BTreeSet<usize> = BTreeSet::new();
-    for list in events_by_unit.values() {
-        let mut ordered: Vec<usize> = list.clone();
-        ordered.sort_unstable();
-        ordered.dedup();
-        for &eid in &ordered {
-            all_ev_ids.insert(eid);
-        }
-        for idx in 0..ordered.len().saturating_sub(1) {
-            ev_adj
-                .entry(ordered[idx])
-                .or_default()
-                .insert(ordered[idx + 1]);
-        }
-    }
-    for &(s_eid, w_eid) in &matched_event_edges {
-        all_ev_ids.insert(s_eid);
-        all_ev_ids.insert(w_eid);
-        ev_adj.entry(s_eid).or_default().insert(w_eid);
-    }
-
-    let mut ev_graph = DiGraphMap::<usize, ()>::new();
-    for &eid in &all_ev_ids {
-        ev_graph.add_node(eid);
-    }
-    for (&src, dsts) in &ev_adj {
-        for &dst in dsts {
-            ev_graph.add_edge(src, dst, ());
-        }
-    }
-    for scc in tarjan_scc(&ev_graph) {
-        let is_cycle = scc.len() > 1 || (scc.len() == 1 && ev_graph.contains_edge(scc[0], scc[0]));
-        if is_cycle {
-            if let Some(&eid) = scc.iter().min() {
-                findings.push(Finding {
-                    category: "sync".to_string(),
-                    rule_id: "SYNC_DEADLOCK_CYCLE".to_string(),
-                    message: format!("Event-level happens-before cycle detected at op_id={}", eid),
-                    witness: BTreeMap::new(),
-                });
-                break;
-            }
-        }
-    }
-
-    let mut ev_reach: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for &start_id in &all_ev_ids {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<usize> = match ev_adj.get(&start_id) {
-            Some(s) => s.iter().copied().collect(),
-            None => Vec::new(),
-        };
-        while let Some(cur) = stack.pop() {
-            if seen.insert(cur) {
-                if let Some(nexts) = ev_adj.get(&cur) {
-                    for &nx in nexts {
-                        if !seen.contains(&nx) {
-                            stack.push(nx);
-                        }
-                    }
-                }
-            }
-        }
-        ev_reach.insert(start_id, seen);
-    }
-
-    let stage_mod = match kernel.loops.first() {
-        Some(lp) => lp.stage_modulus.max(1),
-        None => 1,
-    };
-    let mut active_units: Vec<String> = arch.units.clone();
-    for u in &kernel.units_used {
-        if !active_units.contains(u) {
-            active_units.push(u.clone());
-        }
-    }
-    for (su, du, _) in &matched_unit_edges {
-        if !active_units.contains(su) {
-            active_units.push(su.clone());
-        }
-        if !active_units.contains(du) {
-            active_units.push(du.clone());
-        }
-    }
-    let mut unit_idx: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, u) in active_units.iter().enumerate() {
-        unit_idx.insert(u.clone(), idx);
-    }
-    let n_units = active_units.len();
-    let mut min_lag: Vec<Vec<Option<i64>>> = vec![vec![None; n_units]; n_units];
-    for i in 0..n_units {
-        min_lag[i][i] = Some(0);
-    }
-    for (su, du, lag) in &matched_unit_edges {
-        if *lag >= 0 {
-            if let (Some(&si), Some(&di)) = (unit_idx.get(su), unit_idx.get(du)) {
-                min_lag[si][di] = Some(match min_lag[si][di] {
-                    Some(cur) => cur.min(*lag),
-                    None => *lag,
-                });
-            }
-        }
-    }
-    for k in 0..n_units {
-        for i in 0..n_units {
-            if let Some(dik) = min_lag[i][k] {
-                for j in 0..n_units {
-                    if let Some(dkj) = min_lag[k][j] {
-                        let cand = dik.saturating_add(dkj);
-                        min_lag[i][j] = Some(match min_lag[i][j] {
-                            Some(cur) => cur.min(cand),
-                            None => cand,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let active_tp_units = arch
-        .thread_parallel_units
+    let issue_waits: BTreeSet<_> = reachable_sync_ops
         .iter()
-        .filter(|u| kernel.units_used.contains(*u))
-        .count();
-    let mut reported_cap_channels: BTreeSet<String> = BTreeSet::new();
-    for f in &findings {
-        if f.rule_id == "SEMAPHORE_CAPACITY_OVERFLOW" {
-            for k in signals_by_chan.keys() {
-                if f.message.contains(&format!("'{}'", k)) {
-                    reported_cap_channels.insert(k.clone());
-                }
-            }
-        }
+        .filter(|s| {
+            !conditional.contains(&s.op_id) && issue_stall(arch, s.kind, &s.src_unit, &s.dst_unit)
+        })
+        .map(|s| s.op_id)
+        .collect();
+    if z3.record_transcript {
+        z3.record(&format!("event_order issue_waits={issue_waits:?} units={events_by_unit:?} simultaneous={matched_event_edges:?} next_iteration={carried_edges:?} conditional={conditional:?}"));
     }
-    for (chan, raw_sigs) in &signals_by_chan {
-        if reported_cap_channels.contains(chan) {
-            continue;
+    let locally_ordered = |a: &LoweredMemOp, b: &LoweredMemOp| {
+        if a.op_id >= b.op_id {
+            return false;
         }
-        let Some(raw_wts) = waits_by_chan.get(chan) else {
-            continue;
-        };
-        if raw_sigs.is_empty() || raw_wts.is_empty() {
-            continue;
-        }
-        let sem_cls = &raw_sigs[0].sem_class;
-        let max_cap = match arch.semaphores.get(sem_cls) {
-            Some(sp) => sp.max_capacity,
-            None => 1,
-        };
-        let s_pre_uncond = raw_sigs
-            .iter()
-            .filter(|s| s.phase == PhaseTag::Prologue && s.guard == BoolExpr::Lit(true))
-            .count() as i64;
-        let w_pre_all = raw_wts
-            .iter()
-            .filter(|w| w.phase == PhaseTag::Prologue)
-            .count() as i64;
-        let pre_inflight = (s_pre_uncond - w_pre_all).max(0);
-
-        for (lp_idx, lp) in kernel.loops.iter().enumerate() {
-            if reported_cap_channels.contains(chan) {
-                break;
+        let mut reached = BTreeSet::from([a.op_id]);
+        let mut stack = vec![a.op_id];
+        while let Some(id) = stack.pop() {
+            if issue_waits.contains(&id) && id < b.op_id {
+                return true;
             }
-            let cand_loop_sigs: Vec<&LoweredSyncOp> = raw_sigs
-                .iter()
-                .copied()
-                .filter(|s| s.active_loops.contains(&lp_idx))
-                .collect();
-            if cand_loop_sigs.is_empty() {
-                continue;
-            }
-            let mut u_sigs: Vec<&LoweredSyncOp> = Vec::new();
-            for s in cand_loop_sigs {
-                if s.guard == BoolExpr::Lit(true) {
-                    u_sigs.push(s);
+            for (unit, ids) in &events_by_unit {
+                if !ids.contains(&id) {
                     continue;
                 }
-                let saved_tr = z3.record_transcript;
-                z3.record_transcript = false;
-                let every_trip_on_cta0 = (|| -> Result<bool, String> {
-                    let mut c0 = SmtContext::new(contract)?;
-                    c0.bind_exec_domain(arch, kernel, &s.active_loops)?;
-                    c0.add_constraint(BoolExpr::cmp(
-                        CmpOp::Eq,
-                        SymExpr::Var("block_idx".to_string()),
-                        SymExpr::Const(0),
-                    ));
-                    c0.add_constraint(BoolExpr::cmp(
-                        CmpOp::Eq,
-                        SymExpr::Var("tid".to_string()),
-                        SymExpr::Const(0),
-                    ));
-                    c0.add_constraint(BoolExpr::cmp(
-                        CmpOp::Eq,
-                        SymExpr::Var("sub_block_idx".to_string()),
-                        SymExpr::Const(0),
-                    ));
-                    if contract.has_nd_grid() {
-                        for ax in ["ctaid_x", "ctaid_y", "ctaid_z"] {
-                            c0.add_constraint(BoolExpr::cmp(
-                                CmpOp::Eq,
-                                SymExpr::Var(ax.to_string()),
-                                SymExpr::Const(0),
-                            ));
-                        }
+                if unit == &b.unit {
+                    return true;
+                }
+                for &next in ids {
+                    if id < next
+                        && next < b.op_id
+                        && !conditional.contains(&next)
+                        && !reached.contains(&next)
+                        && reachable_sync_ops.iter().any(|s| {
+                            s.op_id == next
+                                && (a.active_loops.starts_with(&s.active_loops)
+                                    || b.active_loops.starts_with(&s.active_loops))
+                        })
+                    {
+                        reached.insert(next);
+                        stack.push(next);
                     }
-                    let can_exec = c0.check_single(z3, &BoolExpr::Lit(true), &s.guard, &[])?;
-                    if !matches!(can_exec, SatOutcome::Sat(_)) {
-                        return Ok(false);
-                    }
-                    let can_skip = c0.check_single(
-                        z3,
-                        &BoolExpr::Lit(true),
-                        &BoolExpr::not(s.guard.clone()),
-                        &[],
-                    )?;
-                    Ok(matches!(can_skip, SatOutcome::Unsat))
-                })();
-                z3.record_transcript = saved_tr;
-                if matches!(every_trip_on_cta0, Ok(true)) {
-                    u_sigs.push(s);
                 }
             }
-            if u_sigs.is_empty() {
-                continue;
-            }
-            let l_wts: Vec<&LoweredSyncOp> = raw_wts
-                .iter()
-                .copied()
-                .filter(|w| w.active_loops.contains(&lp_idx))
-                .collect();
-            let rate = u_sigs.len() as i64;
-            let w_rate = l_wts.len() as i64;
-
-            let net_unbounded_per_trip = if rate > w_rate {
-                Some(rate - w_rate)
-            } else if max_cap > 1 {
-                let mut worst_rev_lag: Option<i64> = Some(0);
-                let mut any_missing_backpressure = false;
-                for s_op in &u_sigs {
-                    let has_prior_wait_on_us = kernel.sync_ops.iter().any(|x| {
-                        x.kind == SyncKind::Wait
-                            && x.dst_unit == s_op.src_unit
-                            && x.active_loops.contains(&lp_idx)
-                            && x.op_id < s_op.op_id
-                    });
-                    let mut best_for_sig: Option<i64> = None;
-                    for w_op in &l_wts {
-                        let same_iter_hb = match ev_reach.get(&w_op.op_id) {
-                            Some(r) => r.contains(&s_op.op_id),
-                            None => false,
-                        };
-                        let cand_lag: Option<i64> = if same_iter_hb {
-                            Some(0)
-                        } else if w_op.dst_unit == s_op.src_unit {
-                            Some(if w_op.op_id < s_op.op_id { 0 } else { 1 })
-                        } else if arch.is_thread_parallel_unit(&w_op.dst_unit)
-                            && arch.is_async_dma_unit(&s_op.src_unit)
-                            && active_tp_units <= 1
-                        {
-                            Some(if w_op.op_id < s_op.op_id { 0 } else { 1 })
-                        } else {
-                            match (unit_idx.get(&w_op.dst_unit), unit_idx.get(&s_op.src_unit)) {
-                                (Some(&wi), Some(&si)) => match min_lag[wi][si] {
-                                    Some(d) => {
-                                        if has_prior_wait_on_us {
-                                            Some(d.max(1))
-                                        } else {
-                                            Some(d.saturating_add(1))
-                                        }
-                                    }
-                                    None => None,
-                                },
-                                _ => None,
-                            }
-                        };
-                        if let Some(cl) = cand_lag {
-                            best_for_sig = Some(match best_for_sig {
-                                Some(cur) => cur.min(cl),
-                                None => cl,
-                            });
-                        }
-                    }
-                    match best_for_sig {
-                        Some(bl) => {
-                            if let Some(cur_w) = worst_rev_lag {
-                                worst_rev_lag = Some(cur_w.max(bl));
-                            }
-                        }
-                        None => {
-                            any_missing_backpressure = true;
-                            worst_rev_lag = None;
-                        }
-                    }
-                }
-                if any_missing_backpressure {
-                    Some(rate)
-                } else if let Some(max_l) = worst_rev_lag {
-                    let steady_peak = pre_inflight.saturating_add(rate.saturating_mul(max_l));
-                    if steady_peak > max_cap {
-                        Some(rate)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(step_growth) = net_unbounded_per_trip {
-                let res_cap: Result<(), String> = (|| {
-                    let mut ctx = SmtContext::new(contract)?;
-                    ctx.bind_exec_domain(arch, kernel, &[lp_idx])?;
-                    let total_inflight = SymExpr::add(
-                        SymExpr::Const(pre_inflight),
-                        SymExpr::mul(SymExpr::Const(step_growth), lp.trip_count.clone()),
-                    );
-                    let viol = BoolExpr::cmp(CmpOp::Gt, total_inflight, SymExpr::Const(max_cap));
-                    let wvars = vec![
-                        "block_idx".to_string(),
-                        "sub_block_idx".to_string(),
-                        lp.iv_name.clone(),
-                    ];
-                    let wref: Vec<&str> = wvars.iter().map(|s| s.as_str()).collect();
-                    match ctx.check_single(z3, &BoolExpr::Lit(true), &viol, &wref)? {
-                        SatOutcome::Unsat => {}
-                        SatOutcome::Unknown(r) => {
-                            unknowns.push(format!(
-                                "Inconclusive cross-iteration semaphore capacity check on {}: {}",
-                                chan, r
-                            ));
-                        }
-                        SatOutcome::Sat(witness) => {
-                            reported_cap_channels.insert(chan.clone());
-                            findings.push(Finding {
-                                category: "sync".to_string(),
-                                rule_id: "SEMAPHORE_CAPACITY_OVERFLOW".to_string(),
-                                message: format!(
-                                    "Channel '{}' accumulates unthrottled cross-iteration signals exceeding capacity {}",
-                                    chan, max_cap
-                                ),
-                                witness,
-                            });
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = res_cap {
-                    unknowns.push(e);
+            for &(src, next) in &matched_event_edges {
+                if src == id
+                    && !conditional.contains(&next)
+                    && next < b.op_id
+                    && reachable_sync_ops.iter().any(|s| {
+                        s.op_id == next
+                            && (a.active_loops.starts_with(&s.active_loops)
+                                || b.active_loops.starts_with(&s.active_loops))
+                    })
+                    && reached.insert(next)
+                {
+                    stack.push(next)
                 }
             }
         }
+        false
+    };
+    let event_units: BTreeSet<_> = kernel
+        .sync_ops
+        .iter()
+        .filter(|s| matches!(s.kind, SyncKind::Signal | SyncKind::Wait))
+        .flat_map(|s| [s.src_unit.as_str(), s.dst_unit.as_str()])
+        .collect();
+    let group_units: BTreeSet<_> = kernel
+        .sync_ops
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SyncKind::AsyncCommit | SyncKind::AsyncWait | SyncKind::AsyncWaitAll
+            )
+        })
+        .map(|s| s.src_unit.as_str())
+        .collect();
+    let is_copy = |m: &LoweredMemOp| {
+        m.space != "gm"
+            && (group_units.contains(m.unit.as_str())
+                || (!arch.thread_parallel_units.is_empty()
+                    && arch.is_async_dma_unit(&m.unit)
+                    && !event_units.contains(m.unit.as_str())))
+    };
+    let ordered_next_path = |a: &LoweredMemOp,
+                             b: &LoweredMemOp|
+     -> Option<Vec<((u8, usize), (u8, usize))>> {
+        if a.active_loops != b.active_loops || a.active_loops.is_empty() {
+            return None;
+        }
+        let scope = &a.active_loops;
+        if let Some(&(u, v)) = matched_event_edges.iter().find(|&&(u, v)| {
+            v < b.op_id
+                && reachable_sync_ops.iter().any(|s| {
+                    s.op_id == u
+                        && s.src_unit == a.unit
+                        && &s.active_loops == scope
+                        && s.guard == b.guard
+                })
+                && reachable_sync_ops.iter().any(|s| {
+                    s.op_id == v
+                        && s.dst_unit == b.unit
+                        && &s.active_loops == scope
+                        && s.guard == b.guard
+                })
+        }) {
+            return Some(vec![
+                ((0, a.op_id), (1, u)),
+                ((1, u), (1, v)),
+                ((1, v), (1, b.op_id)),
+            ]);
+        }
+        let src_node = (0u8, a.op_id);
+        let dst_node = (1u8, b.op_id);
+        let mut seen = BTreeSet::from([src_node]);
+        let mut parent: BTreeMap<(u8, usize), (u8, usize)> = BTreeMap::new();
+        let mut stack = vec![src_node];
+        while let Some((iteration, id)) = stack.pop() {
+            let cur_node = (iteration, id);
+            if cur_node == dst_node
+                || (issue_waits.contains(&id) && (iteration == 0 || id < b.op_id))
+            {
+                let mut steps = Vec::new();
+                if cur_node != dst_node {
+                    steps.push((cur_node, dst_node));
+                }
+                let mut walk = cur_node;
+                while let Some(&prev) = parent.get(&walk) {
+                    steps.push((prev, walk));
+                    walk = prev;
+                }
+                steps.reverse();
+                if !steps.is_empty() {
+                    return Some(steps);
+                }
+            }
+            let mut visit = |i: u8, other: usize| {
+                if seen.insert((i, other)) {
+                    parent.insert((i, other), cur_node);
+                    stack.push((i, other));
+                }
+            };
+            let local = |other| {
+                kernel.sync_ops.iter().any(|s| {
+                    s.op_id == other && &s.active_loops == scope && !conditional.contains(&other)
+                })
+            };
+            for (unit, ids) in &events_by_unit {
+                if !ids.contains(&id) {
+                    continue;
+                }
+                if unit == &b.unit && (iteration == 0 || id < b.op_id) {
+                    visit(1, b.op_id)
+                }
+                for &other in ids {
+                    if local(other) {
+                        if id < other {
+                            visit(iteration, other)
+                        }
+                        if iteration == 0 {
+                            visit(1, other)
+                        }
+                    }
+                }
+            }
+            for &(u, v) in &matched_event_edges {
+                if u == id && local(v) {
+                    visit(iteration, v)
+                }
+            }
+            if iteration == 0 {
+                for &(u, v) in &carried_edges {
+                    if u == id && local(v) {
+                        visit(1, v)
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    if !kernel.has_unresolved_peer_sync
+        && (!signals_by_chan.is_empty() || !waits_by_chan.is_empty())
+    {
+        check_unrolled_dag_semaphore_capacity(
+            kernel,
+            contract,
+            arch,
+            &reachable_sync_ops,
+            &conditional,
+            &mut findings,
+            &mut unknowns,
+            z3,
+        );
     }
 
     let mut coherence_lookup: BTreeMap<(String, String, String), String> = BTreeMap::new();
@@ -1368,33 +1588,41 @@ pub fn verify_synchronization(
         coherence_lookup.insert((cr.space.clone(), a, b), cr.required_primitive.clone());
     }
 
-    let mut barrier_ids_by_unit: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for sop in &kernel.sync_ops {
-        if sop.kind == SyncKind::Barrier && sop.src_unit == sop.dst_unit {
-            barrier_ids_by_unit
-                .entry(sop.src_unit.clone())
-                .or_default()
-                .push(sop.op_id);
-        }
-    }
+    let barriers: Vec<_> = reachable_sync_ops
+        .iter()
+        .copied()
+        .filter(|sop| {
+            sop.kind == SyncKind::Barrier
+                && sop.src_unit == sop.dst_unit
+                && arch
+                    .semaphores
+                    .get(&sop.sem_class)
+                    .is_some_and(|sp| sp.protocol == SemaphoreProtocol::BarrierSync)
+        })
+        .collect();
 
     let has_loop_proxy_or_bar = kernel.sync_ops.iter().any(|s| {
-        (s.kind == SyncKind::ProxyFence
-            || (s.kind == SyncKind::Barrier && s.sem_class == "named_barrier"))
+        !conditional.contains(&s.op_id)
+            && (s.kind == SyncKind::ProxyFence
+                || (s.kind == SyncKind::Barrier
+                    && arch
+                        .semaphores
+                        .get(&s.sem_class)
+                        .is_some_and(|sp| sp.protocol == SemaphoreProtocol::BarrierSync)))
             && !s.active_loops.is_empty()
     });
 
-    let mut sorted_sync_ids: Vec<usize> = kernel.sync_ops.iter().map(|s| s.op_id).collect();
-    sorted_sync_ids.sort_unstable();
-    sorted_sync_ids.dedup();
-    let sync_fams = coalesce_mem_ops_by_epoch(&kernel.mem_ops, &sorted_sync_ids);
+    let mut sync_positions: Vec<usize> = kernel.sync_ops.iter().map(|s| s.seq_order).collect();
+    sync_positions.sort_unstable();
+    sync_positions.dedup();
+    let sync_fams = coalesce_mem_ops_by_epoch(&kernel.mem_ops, &sync_positions);
 
     type RaceKey = (String, String, String, String, String);
-    let mut intra_groups: BTreeMap<(RaceKey, Vec<usize>), Vec<(usize, usize)>> = BTreeMap::new();
+    type DynamicGroup = (RaceKey, AccessOrder, Vec<usize>, Vec<usize>);
+    let mut dynamic_groups: BTreeMap<DynamicGroup, Vec<(usize, usize)>> = BTreeMap::new();
     let mut vis_groups: BTreeMap<(RaceKey, Vec<usize>), Vec<(usize, usize)>> = BTreeMap::new();
     let mut coh_groups: BTreeMap<(RaceKey, String, Vec<usize>), Vec<(usize, usize)>> =
         BTreeMap::new();
-    let mut wrap_groups: BTreeMap<(RaceKey, Vec<usize>), Vec<(usize, usize)>> = BTreeMap::new();
 
     for i in 0..sync_fams.len() {
         for j in i..sync_fams.len() {
@@ -1417,18 +1645,24 @@ pub fn verify_synchronization(
                 && e1.unit == e2.unit
                 && arch.is_thread_parallel_unit(&e1.unit)
             {
-                let has_bar = match barrier_ids_by_unit.get(&e1.unit) {
-                    Some(bids) => bids.iter().any(|&bid| e1.op_id < bid && bid < e2.op_id),
-                    None => false,
-                };
                 let mbar_ordered = i != j
+                    && locally_ordered(e1, e2)
                     && e1.active_loops.is_empty()
                     && e2.active_loops.is_empty()
                     && matched_event_edges.iter().any(|&(s_eid, w_eid)| {
                         (e1.op_id < s_eid && s_eid < w_eid && w_eid < e2.op_id)
-                            || (e2.op_id < s_eid && s_eid < w_eid && w_eid < e1.op_id)
+                            && reachable_sync_ops.iter().any(|s| {
+                                s.op_id == s_eid
+                                    && s.src_unit == e1.unit
+                                    && s.active_loops.is_empty()
+                            })
+                            && reachable_sync_ops.iter().any(|s| {
+                                s.op_id == w_eid
+                                    && s.dst_unit == e2.unit
+                                    && s.active_loops.is_empty()
+                            })
                     });
-                if !has_bar && !mbar_ordered {
+                if !mbar_ordered {
                     let intra_key = (
                         "INTRA_CTA_SHARED_RACE".to_string(),
                         e1.unit.clone(),
@@ -1436,38 +1670,107 @@ pub fn verify_synchronization(
                         e1.space.clone(),
                         e1.buffer.clone(),
                     );
-                    intra_groups
-                        .entry((intra_key, union_loops.clone()))
+                    dynamic_groups
+                        .entry((
+                            intra_key,
+                            AccessOrder::DistinctThreads,
+                            e1.active_loops.clone(),
+                            e2.active_loops.clone(),
+                        ))
                         .or_default()
                         .push((i, j));
                 }
             }
 
-            if i == j {
+            let async_pair = is_copy(e1) || is_copy(e2);
+            if i == j && !async_pair {
                 continue;
             }
-
-            let e1_reaches_e2 = match ev_reach.get(&e1.op_id) {
-                Some(s) => s.contains(&e2.op_id),
-                None => false,
-            };
-            let e2_reaches_e1 = match ev_reach.get(&e2.op_id) {
-                Some(s) => s.contains(&e1.op_id),
-                None => false,
-            };
-
-            if e1.unit != e2.unit && !e1_reaches_e2 && !e2_reaches_e1 {
-                let vis_key = (
-                    "CROSS_UNIT_VISIBILITY_RACE".to_string(),
-                    e1.unit.clone(),
-                    e2.unit.clone(),
-                    e1.space.clone(),
-                    e1.buffer.clone(),
-                );
-                vis_groups
-                    .entry((vis_key, union_loops.clone()))
+            if async_pair && i != j && e1.unit != e2.unit {
+                let (a, b) = if e1.seq_order < e2.seq_order {
+                    (i, j)
+                } else {
+                    (j, i)
+                };
+                let first = sync_fams[a].rep;
+                let last = sync_fams[b].rep;
+                dynamic_groups
+                    .entry((
+                        (
+                            "CROSS_UNIT_VISIBILITY_RACE".into(),
+                            first.unit.clone(),
+                            last.unit.clone(),
+                            first.space.clone(),
+                            first.buffer.clone(),
+                        ),
+                        AccessOrder::SameIteration,
+                        first.active_loops.clone(),
+                        last.active_loops.clone(),
+                    ))
                     .or_default()
-                    .push((i, j));
+                    .push((a, b));
+            }
+
+            if !async_pair
+                && e1.unit != e2.unit
+                && !locally_ordered(e1, e2)
+                && !locally_ordered(e2, e1)
+            {
+                let mut reachable = BTreeSet::from([e1.unit.as_str()]);
+                let mut pending = BTreeMap::new();
+                for op in reachable_sync_ops
+                    .iter()
+                    .filter(|op| e1.op_id < op.op_id && op.op_id < e2.op_id)
+                {
+                    let enabled = !conditional.contains(&op.op_id)
+                        || op.guard == e1.guard
+                        || op.guard == e2.guard;
+                    if !enabled || !op.active_loops.iter().all(|l| union_loops.contains(l)) {
+                        continue;
+                    }
+                    if op.kind == SyncKind::Signal && reachable.contains(op.src_unit.as_str()) {
+                        pending.insert((&op.channel, &op.slot_index), op);
+                    }
+                    if op.kind == SyncKind::Wait {
+                        if let Some(sig) = pending.remove(&(&op.channel, &op.slot_index)) {
+                            if sig.active_loops == op.active_loops
+                                && sig.guard == op.guard
+                                && sig.step_lag == 0
+                                && op.step_lag == 0
+                                && arch
+                                    .semaphores
+                                    .get(&op.sem_class)
+                                    .is_some_and(|s| s.arrival_multiplier == 1)
+                                && signals_by_chan[&op.channel].len()
+                                    == waits_by_chan[&op.channel].len()
+                                && signals_by_chan[&op.channel]
+                                    .iter()
+                                    .zip(&waits_by_chan[&op.channel])
+                                    .all(|(s, w)| {
+                                        s.guard == w.guard
+                                            && s.active_loops == w.active_loops
+                                            && s.op_id < w.op_id
+                                            && s.slot_index == w.slot_index
+                                    })
+                            {
+                                reachable.insert(op.dst_unit.as_str());
+                            }
+                        }
+                    }
+                }
+                if !reachable.contains(e2.unit.as_str()) {
+                    let vis_key = (
+                        "CROSS_UNIT_VISIBILITY_RACE".to_string(),
+                        e1.unit.clone(),
+                        e2.unit.clone(),
+                        e1.space.clone(),
+                        e1.buffer.clone(),
+                    );
+                    vis_groups
+                        .entry((vis_key, union_loops.clone()))
+                        .or_default()
+                        .push((i, j));
+                }
             }
 
             if e1.unit != e2.unit {
@@ -1525,23 +1828,45 @@ pub fn verify_synchronization(
                 }
             }
 
-            if !kernel.loops.is_empty()
+            if e1.unit != e2.unit
                 && !e1.active_loops.is_empty()
-                && !e2.active_loops.is_empty()
+                && e1.active_loops.first() == e2.active_loops.first()
                 && e1.space != "gm"
             {
                 for &(ei, li) in &[(i, j), (j, i)] {
                     let earlier = sync_fams[ei].rep;
                     let later = sync_fams[li].rep;
-                    let wrap_ordered =
-                        match (unit_idx.get(&earlier.unit), unit_idx.get(&later.unit)) {
-                            (Some(&ui), Some(&uj)) => match min_lag[ui][uj] {
-                                Some(d_min) => d_min <= stage_mod,
-                                None => false,
-                            },
-                            _ => false,
-                        };
-                    if !wrap_ordered {
+                    let mut ordered_ok = false;
+                    if !async_pair {
+                        if let Some(hb_steps) = ordered_next_path(earlier, later) {
+                            let mut hb_smt = String::new();
+                            let mut declared_nodes = BTreeSet::new();
+                            for &((i0, o0), (i1, o1)) in &hb_steps {
+                                for (it, op) in [(i0, o0), (i1, o1)] {
+                                    if declared_nodes.insert((it, op)) {
+                                        hb_smt.push_str(&format!(
+                                            "(declare-const __hb_{it}_{op} Int)\n"
+                                        ));
+                                    }
+                                }
+                                hb_smt.push_str(&format!(
+                                    "(assert (< __hb_{i0}_{o0} __hb_{i1}_{o1}))\n"
+                                ));
+                            }
+                            hb_smt.push_str(&format!(
+                                "(assert (>= __hb_0_{} __hb_1_{}))\n",
+                                earlier.op_id, later.op_id
+                            ));
+                            if crate::smt::verify_raw_smt2_unsat(z3, &hb_smt, 200, false) {
+                                z3.record(&format!(
+                                    "ordered_access write_or_read={} next={} loops={:?}",
+                                    earlier.op_id, later.op_id, earlier.active_loops
+                                ));
+                                ordered_ok = true;
+                            }
+                        }
+                    }
+                    if !ordered_ok {
                         let wrap_key = (
                             "PIPELINE_WRAP_RACE".to_string(),
                             earlier.unit.clone(),
@@ -1549,8 +1874,13 @@ pub fn verify_synchronization(
                             e1.space.clone(),
                             e1.buffer.clone(),
                         );
-                        wrap_groups
-                            .entry((wrap_key, union_loops.clone()))
+                        dynamic_groups
+                            .entry((
+                                wrap_key,
+                                AccessOrder::LaterIteration,
+                                earlier.active_loops.clone(),
+                                later.active_loops.clone(),
+                            ))
                             .or_default()
                             .push((ei, li));
                     }
@@ -1562,107 +1892,161 @@ pub fn verify_synchronization(
     let mut seen_race_keys: BTreeSet<RaceKey> = BTreeSet::new();
     let mut checked_sync_sigs: BTreeSet<String> = BTreeSet::new();
     let max_tid = (contract.threads_per_block - 1).max(0);
-    let warp_w = arch.warp_threads.max(1);
 
-    for ((intra_key, union_loops), pairs) in intra_groups {
-        if seen_race_keys.contains(&intra_key) {
+    for ((key, order, loops_a, loops_b), pairs) in dynamic_groups {
+        if seen_race_keys.contains(&key) {
             continue;
         }
-        let res_intra: Result<(), String> = (|| {
+        let result: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
-            ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-            ctx.declare_bounded_var("tid_a", 0, max_tid);
-            ctx.declare_bounded_var("tid_b", 0, max_tid);
-            ctx.add_constraint(BoolExpr::cmp(
-                CmpOp::Ne,
-                SymExpr::Var("tid_a".to_string()),
-                SymExpr::Var("tid_b".to_string()),
-            ));
-            let wvars = vec![
-                "block_idx".to_string(),
-                "tid_a".to_string(),
-                "tid_b".to_string(),
-                "step".to_string(),
-            ];
+            ctx.bind_exec_domain(arch, kernel, &[])?;
+            let mut wvars: Vec<_> = execution_coordinates(contract)
+                .into_iter()
+                .filter(|&v| v != "tid")
+                .map(str::to_owned)
+                .collect();
+            let a = AccessInstance::bind(&mut ctx, kernel, &loops_a, "a", max_tid, &mut wvars);
+            let b = AccessInstance::bind(&mut ctx, kernel, &loops_b, "b", max_tid, &mut wvars);
+            ctx.add_constraint(match order {
+                AccessOrder::DistinctThreads => {
+                    BoolExpr::cmp(CmpOp::Ne, a.tid.clone(), b.tid.clone())
+                }
+                AccessOrder::LaterIteration => a.earlier_iteration(&b),
+                AccessOrder::SameIteration => BoolExpr::not(BoolExpr::or(
+                    a.earlier_iteration(&b),
+                    b.earlier_iteration(&a),
+                )),
+            });
             let mut batch = Vec::new();
             for (i, j) in pairs {
                 let f1 = &sync_fams[i];
                 let f2 = &sync_fams[j];
                 let e1 = f1.rep;
                 let e2 = f2.rep;
-                let intra_sig = format!(
-                    "intra:{}:{:?}:{}:{:?}:{:?}:{}:{:?}",
-                    i == j,
-                    e1.kind,
-                    f1.sig_repr(),
-                    e1.guard,
-                    e2.kind,
-                    f2.sig_repr(),
-                    e2.guard
-                );
-                if !checked_sync_sigs.insert(intra_sig) {
-                    continue;
-                }
-                let (raw_lo1, raw_hi1, uk_a) = f1.instantiate(&mut ctx, "ia");
-                let (raw_lo2, raw_hi2, uk_b) = f2.instantiate(&mut ctx, "ib");
-                let lot1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("tid_a".to_string()));
-                let hit1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("tid_a".to_string()));
-                let lot2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("tid_b".to_string()));
-                let hit2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("tid_b".to_string()));
-                if !z3.record_transcript
-                    && ctx.footprints_provably_disjoint(&lot1, &hit1, &lot2, &hit2)
+                if kernel.has_unresolved_peer_sync
+                    && (e1.pre_peer_wait_guard == BoolExpr::Lit(false)
+                        || e2.pre_peer_wait_guard == BoolExpr::Lit(false))
                 {
                     continue;
                 }
-                let gt1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
-                let gt2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                let (unordered, complete) = match order {
+                    AccessOrder::DistinctThreads => same_barrier_epoch(
+                        kernel,
+                        contract,
+                        &barriers,
+                        &conditional,
+                        (&a, e1),
+                        (&b, e2),
+                    ),
+                    _ if is_copy(e1) || is_copy(e2) => {
+                        copy_unordered(kernel, contract, (&a, e1), (&b, e2), order, is_copy(e1))
+                    }
+                    AccessOrder::LaterIteration => {
+                        let partial = reachable_sync_ops.iter().any(|s| {
+                            !s.active_loops.is_empty()
+                                && s.active_loops.first() == e1.active_loops.first()
+                                && (s.kind == SyncKind::Signal && s.src_unit == e1.unit
+                                    || s.kind == SyncKind::Barrier
+                                        && s.src_unit == e1.unit
+                                        && s.src_unit != s.dst_unit)
+                        });
+                        (BoolExpr::Lit(true), !partial)
+                    }
+                    AccessOrder::SameIteration => (BoolExpr::Lit(true), true),
+                };
+                if unordered == BoolExpr::Lit(false) {
+                    continue;
+                }
+                let (raw_lo1, raw_hi1, k1) = f1.instantiate(&mut ctx, "ia");
+                let (raw_lo2, raw_hi2, k2) = f2.instantiate(&mut ctx, "ib");
+                let lot1 = a.sym(&raw_lo1);
+                let hit1 = a.sym(&raw_hi1);
+                let lot2 = b.sym(&raw_lo2);
+                let hit2 = b.sym(&raw_hi2);
+                if ctx.footprints_provably_disjoint(&lot1, &hit1, &lot2, &hit2) {
+                    continue;
+                }
+                let mut witness_vars = wvars.clone();
+                witness_vars.extend(k1);
+                witness_vars.extend(k2);
+                let guard = BoolExpr::and(
+                    unordered,
+                    BoolExpr::and(a.guard(&e1.guard), b.guard(&e2.guard)),
+                );
                 let mut viol = BoolExpr::and(
-                    BoolExpr::cmp(CmpOp::Lt, lot1, hit2),
-                    BoolExpr::cmp(CmpOp::Lt, lot2, hit1),
+                    BoolExpr::cmp(CmpOp::Lt, lot1.clone(), hit2.clone()),
+                    BoolExpr::cmp(CmpOp::Lt, lot2.clone(), hit1.clone()),
                 );
-                if i == j
-                    && e1.kind == MemKind::Write
-                    && e2.kind == MemKind::Write
+                if contract.race_policy == Some(RacePolicy::AllowIdenticalAlignedWrites)
+                    && i == j
+                    && f1.count == 1
                     && !f1.has_duplicate_static_op
+                    && f1.span_bytes > 0
+                    && e1.kind == MemKind::Write
+                    && e1.physical_lo == e1.logical_lo
+                    && e1.physical_hi == e1.logical_hi
+                    && matches!(
+                        e1.value_expr,
+                        Some(
+                            kverify_ir::expr::ValueExpr::F32(_)
+                                | kverify_ir::expr::ValueExpr::Bits { .. }
+                        )
+                    )
                 {
-                    let diff_warp = BoolExpr::cmp(
+                    let unaligned = BoolExpr::cmp(
                         CmpOp::Ne,
-                        SymExpr::FloorDiv(Box::new(SymExpr::Var("tid_a".to_string())), warp_w),
-                        SymExpr::FloorDiv(Box::new(SymExpr::Var("tid_b".to_string())), warp_w),
+                        SymExpr::Mod(Box::new(lot1.clone()), f1.span_bytes),
+                        SymExpr::Const(0),
                     );
-                    let extra = match (uk_a, uk_b) {
-                        (Some(ka), Some(kb)) => BoolExpr::or(
-                            BoolExpr::cmp(CmpOp::Ne, SymExpr::Var(ka), SymExpr::Var(kb)),
-                            diff_warp,
-                        ),
-                        _ => diff_warp,
-                    };
-                    viol = BoolExpr::and(viol, extra);
+                    let different = BoolExpr::or(
+                        BoolExpr::cmp(CmpOp::Ne, lot1, lot2),
+                        BoolExpr::cmp(CmpOp::Ne, hit1, hit2),
+                    );
+                    viol = BoolExpr::and(viol, BoolExpr::or(unaligned, different));
                 }
                 batch.push(BatchObligation {
-                    guard: BoolExpr::and(gt1, gt2),
+                    guard,
                     violation: viol,
-                    witness_vars: wvars.clone(),
+                    witness_vars,
                     probe_exprs: Vec::new(),
-                    meta: (e1, e2),
+                    meta: (e1, e2, complete),
                 });
             }
             match ctx.check_batch(z3, batch)? {
                 BatchOutcome::AllUnsat => {}
                 BatchOutcome::Unknown(r) => {
-                    seen_race_keys.insert(intra_key);
-                    unknowns.push(format!("Inconclusive intra-CTA shared race: {}", r));
+                    unknowns.push(format!("Inconclusive {} check: {r}", key.0))
                 }
                 BatchOutcome::Hit {
-                    meta: (e1, e2),
+                    meta: (_, _, false),
+                    ..
+                } => unknowns.push(format!(
+                    "Unresolved barrier participation or loop schedule on {}",
+                    key.4
+                )),
+                BatchOutcome::Hit {
+                    meta: (e1, e2, true),
                     witness,
                     ..
                 } => {
-                    seen_race_keys.insert(intra_key);
-                    findings.push(Finding {
-                        category: "sync".to_string(),
-                        rule_id: "INTRA_CTA_SHARED_RACE".to_string(),
-                        message: format!(
+                    if order == AccessOrder::LaterIteration
+                        && (is_copy(e1) || is_copy(e2))
+                        && kernel.sync_ops.iter().any(|s| {
+                            s.active_loops == e1.active_loops
+                                && matches!(s.kind, SyncKind::AsyncWait | SyncKind::AsyncWaitAll)
+                        })
+                    {
+                        let iv = &kernel.loops[e1.active_loops[0]].iv_name;
+                        let adjacent = witness
+                            .get(&format!("iv_a_{iv}"))
+                            .and_then(|v| v.checked_add(1))
+                            .is_some_and(|next| witness.get(&format!("iv_b_{iv}")) == Some(&next));
+                        if !adjacent {
+                            return Err(format!("Unresolved intervening copy groups on {}", key.4));
+                        }
+                    }
+                    let message = match order {
+                        AccessOrder::DistinctThreads => format!(
                             "Unbarred cross-thread {}/{} inside {} on {}:{}",
                             e1.kind.as_str(),
                             e2.kind.as_str(),
@@ -1670,13 +2054,27 @@ pub fn verify_synchronization(
                             e1.space,
                             e1.buffer
                         ),
+                        AccessOrder::SameIteration => format!(
+                            "Missing copy completion between {} and {} on {}",
+                            e1.op_id, e2.op_id, e1.buffer
+                        ),
+                        AccessOrder::LaterIteration => format!(
+                            "Unordered cross-iteration buffer reuse from {} to {} on {}:{}",
+                            e1.unit, e2.unit, e1.space, e1.buffer
+                        ),
+                    };
+                    findings.push(Finding {
+                        category: "sync".to_string(),
+                        rule_id: key.0.clone(),
+                        message,
                         witness,
                     });
+                    seen_race_keys.insert(key);
                 }
             }
             Ok(())
         })();
-        if let Err(e) = res_intra {
+        if let Err(e) = result {
             unknowns.push(e);
         }
     }
@@ -1688,8 +2086,8 @@ pub fn verify_synchronization(
         let res_vis: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-            ctx.declare_bounded_var("tid_a", 0, max_tid);
-            ctx.declare_bounded_var("tid_b", 0, max_tid);
+            ctx.declare_bounded_var("__kv_tid_a", 0, max_tid);
+            ctx.declare_bounded_var("__kv_tid_b", 0, max_tid);
             let wvars = vec![
                 "block_idx".to_string(),
                 "step".to_string(),
@@ -1715,16 +2113,21 @@ pub fn verify_synchronization(
                 }
                 let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "va");
                 let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "vb");
-                let lo1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("tid_a".to_string()));
-                let hi1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("tid_a".to_string()));
-                let lo2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("tid_b".to_string()));
-                let hi2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("tid_b".to_string()));
-                if !z3.record_transcript && ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2)
+                let lo1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let hi1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let lo2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
+                let hi2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
+                if kernel.has_unresolved_peer_sync
+                    && (e1.pre_peer_wait_guard == BoolExpr::Lit(false)
+                        || e2.pre_peer_wait_guard == BoolExpr::Lit(false))
                 {
                     continue;
                 }
-                let g1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
-                let g2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                if ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2) {
+                    continue;
+                }
+                let g1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let g2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
                 let overlap = BoolExpr::and(
                     BoolExpr::cmp(CmpOp::Lt, lo1, hi2),
                     BoolExpr::cmp(CmpOp::Lt, lo2, hi1),
@@ -1779,8 +2182,8 @@ pub fn verify_synchronization(
         let res_coh: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-            ctx.declare_bounded_var("tid_a", 0, max_tid);
-            ctx.declare_bounded_var("tid_b", 0, max_tid);
+            ctx.declare_bounded_var("__kv_tid_a", 0, max_tid);
+            ctx.declare_bounded_var("__kv_tid_b", 0, max_tid);
             let wvars = vec!["block_idx".to_string(), "step".to_string()];
             let mut batch = Vec::new();
             for (i, j) in pairs {
@@ -1803,10 +2206,10 @@ pub fn verify_synchronization(
                 }
                 let (raw_lo1, raw_hi1, _) = f1.instantiate(&mut ctx, "ca");
                 let (raw_lo2, raw_hi2, _) = f2.instantiate(&mut ctx, "cb");
-                let mut lo1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("tid_a".to_string()));
-                let mut hi1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("tid_a".to_string()));
-                let mut lo2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("tid_b".to_string()));
-                let mut hi2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("tid_b".to_string()));
+                let mut lo1 = subst_sym(&raw_lo1, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let mut hi1 = subst_sym(&raw_hi1, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let mut lo2 = subst_sym(&raw_lo2, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
+                let mut hi2 = subst_sym(&raw_hi2, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
                 if req_prim == "dcci" && arch.dcache_line_bytes > 1 {
                     let line = arch.dcache_line_bytes;
                     if !arch.is_async_dma_unit(&e1.unit) {
@@ -1824,12 +2227,17 @@ pub fn verify_synchronization(
                         hi2 = SymExpr::AlignUp(Box::new(hi2), line);
                     }
                 }
-                if !z3.record_transcript && ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2)
+                if kernel.has_unresolved_peer_sync
+                    && (e1.pre_peer_wait_guard == BoolExpr::Lit(false)
+                        || e2.pre_peer_wait_guard == BoolExpr::Lit(false))
                 {
                     continue;
                 }
-                let g1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("tid_a".to_string()));
-                let g2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("tid_b".to_string()));
+                if ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2) {
+                    continue;
+                }
+                let g1 = subst_bool(&e1.guard, "tid", &SymExpr::Var("__kv_tid_a".to_string()));
+                let g2 = subst_bool(&e2.guard, "tid", &SymExpr::Var("__kv_tid_b".to_string()));
                 let overlap = BoolExpr::and(
                     BoolExpr::cmp(CmpOp::Lt, lo1, hi2),
                     BoolExpr::cmp(CmpOp::Lt, lo2, hi1),
@@ -1871,110 +2279,1455 @@ pub fn verify_synchronization(
         }
     }
 
-    if let Some(outer_lp) = kernel.loops.first() {
-        let iv_name = &outer_lp.iv_name;
-        for ((wrap_key, union_loops), pairs) in wrap_groups {
-            if seen_race_keys.contains(&wrap_key) {
-                continue;
+    (findings, unknowns)
+}
+
+fn eval_sym_with_point(
+    expr: &SymExpr,
+    contract: &KernelContract,
+    point: &BTreeMap<String, i64>,
+) -> Option<i64> {
+    let mut cur = expr.clone();
+    for (s_name, sb) in &contract.scalar_bindings {
+        if let Ok(se) = parse_contract_expr(&sb.expr) {
+            cur = subst_sym(&cur, s_name, &se);
+        }
+    }
+    for (k, v) in point {
+        cur = subst_sym(&cur, k, &SymExpr::Const(*v));
+    }
+    cur.eval_const_i64()
+}
+
+fn eval_bool_with_point(
+    bexpr: &BoolExpr,
+    contract: &KernelContract,
+    point: &BTreeMap<String, i64>,
+) -> Option<bool> {
+    let mut cur = bexpr.clone();
+    for (s_name, sb) in &contract.scalar_bindings {
+        if let Ok(se) = parse_contract_expr(&sb.expr) {
+            cur = subst_bool(&cur, s_name, &se);
+        }
+    }
+    for (k, v) in point {
+        cur = subst_bool(&cur, k, &SymExpr::Const(*v));
+    }
+    eval_const_bool(&cur)
+}
+
+struct GuardedEvent<'a, E> {
+    seq_order: usize,
+    active_loops: &'a [usize],
+    guard: &'a BoolExpr,
+    slot_index: Option<&'a SymExpr>,
+    event: E,
+}
+
+enum ScheduleError {
+    LoopTripsExceeded {
+        loop_id: usize,
+        trips: i64,
+        message: String,
+    },
+    BudgetExceeded {
+        message: String,
+    },
+    Hard(String),
+}
+
+fn instantiate_schedule<E: Copy>(
+    sops: &[GuardedEvent<'_, E>],
+    depth: usize,
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    pt: &BTreeMap<String, i64>,
+    ctx: &SmtContext,
+    events: &mut Vec<(E, Option<i64>)>,
+    conditions: &mut BTreeSet<BoolExpr>,
+) -> Result<(), ScheduleError> {
+    let mut idx = 0;
+    while idx < sops.len() {
+        let op = &sops[idx];
+        let bind = |mut guard: BoolExpr| -> Result<BoolExpr, ScheduleError> {
+            for &id in &op.active_loops[..depth] {
+                let name = &kernel.loops[id].iv_name;
+                let value = *pt.get(name).ok_or_else(|| {
+                    ScheduleError::Hard(format!("Missing loop coordinate {name}"))
+                })?;
+                guard = subst_bool(&guard, name, &SymExpr::Const(value));
             }
-            let res_wrap: Result<(), String> = (|| {
-                let mut ctx = SmtContext::new(contract)?;
-                ctx.bind_exec_domain(arch, kernel, &union_loops)?;
-                ctx.add_constraint(BoolExpr::cmp(
-                    CmpOp::Lt,
-                    SymExpr::add(SymExpr::Var(iv_name.clone()), SymExpr::Const(stage_mod)),
-                    outer_lp.trip_count.clone(),
-                ));
-                ctx.declare_bounded_var("tid_a", 0, max_tid);
-                ctx.declare_bounded_var("tid_b", 0, max_tid);
-                let step_plus_s =
-                    SymExpr::add(SymExpr::Var(iv_name.clone()), SymExpr::Const(stage_mod));
-                let wvars = vec![iv_name.clone()];
-                let mut batch = Vec::new();
-                for (ei, li) in pairs {
-                    let efam = &sync_fams[ei];
-                    let lfam = &sync_fams[li];
-                    let earlier = efam.rep;
-                    let later = lfam.rep;
-                    let wrap_sig = format!(
-                        "wrap:{}:{}:{}:{:?}:{}:{:?}:{}",
-                        earlier.unit,
-                        later.unit,
-                        efam.sig_repr(),
-                        earlier.guard,
-                        lfam.sig_repr(),
-                        later.guard,
-                        stage_mod
-                    );
-                    if !checked_sync_sigs.insert(wrap_sig) {
-                        continue;
-                    }
-                    let (raw_elo, raw_ehi, _) = efam.instantiate(&mut ctx, "wa");
-                    let (raw_llo, raw_lhi, _) = lfam.instantiate(&mut ctx, "wb");
-                    let eg = subst_bool(&earlier.guard, "tid", &SymExpr::Var("tid_a".to_string()));
-                    let elo = subst_sym(&raw_elo, "tid", &SymExpr::Var("tid_a".to_string()));
-                    let ehi = subst_sym(&raw_ehi, "tid", &SymExpr::Var("tid_a".to_string()));
-                    let lg = subst_bool(
-                        &subst_bool(&later.guard, iv_name, &step_plus_s),
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    );
-                    let llo = subst_sym(
-                        &subst_sym(&raw_llo, iv_name, &step_plus_s),
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    );
-                    let lhi = subst_sym(
-                        &subst_sym(&raw_lhi, iv_name, &step_plus_s),
-                        "tid",
-                        &SymExpr::Var("tid_b".to_string()),
-                    );
-                    if !z3.record_transcript
-                        && ctx.footprints_provably_disjoint(&elo, &ehi, &llo, &lhi)
-                    {
-                        continue;
-                    }
-                    let overlap = BoolExpr::and(
-                        BoolExpr::cmp(CmpOp::Lt, elo, lhi),
-                        BoolExpr::cmp(CmpOp::Lt, llo, ehi),
-                    );
-                    batch.push(BatchObligation {
-                        guard: BoolExpr::and(eg, lg),
-                        violation: overlap,
-                        witness_vars: wvars.clone(),
-                        probe_exprs: Vec::new(),
-                        meta: (earlier, later),
+            Ok(guard)
+        };
+        if let Some(&lid) = op.active_loops.get(depth) {
+            let lp = &kernel.loops[lid];
+            let trips = eval_sym_with_point(&lp.trip_count, contract, pt)
+                .ok_or_else(|| {
+                    ScheduleError::Hard(format!("Cannot evaluate {} trip count", lp.iv_name))
+                })?
+                .max(0);
+            if trips > 256 {
+                return Err(ScheduleError::LoopTripsExceeded {
+                    loop_id: lid,
+                    trips,
+                    message: format!(
+                        "No periodicity proof for {} with {trips} iterations",
+                        lp.iv_name
+                    ),
+                });
+            }
+            conditions.insert(bind(BoolExpr::cmp(
+                if trips == 0 { CmpOp::Le } else { CmpOp::Eq },
+                lp.trip_count.clone(),
+                SymExpr::Const(trips),
+            ))?);
+            let mut end = idx + 1;
+            while end < sops.len() && sops[end].active_loops.get(depth) == Some(&lid) {
+                end += 1;
+            }
+            for i in 0..trips {
+                let mut child = pt.clone();
+                child.insert(lp.iv_name.clone(), i);
+                instantiate_schedule(
+                    &sops[idx..end],
+                    depth + 1,
+                    kernel,
+                    contract,
+                    &child,
+                    ctx,
+                    events,
+                    conditions,
+                )?;
+            }
+            idx = end;
+        } else {
+            let g = bind(op.guard.clone())?;
+            let enabled = if let Some(b) = ctx.eval_static_bool(&g) {
+                b
+            } else {
+                let b = eval_bool_with_point(&g, contract, pt).ok_or_else(|| {
+                    ScheduleError::Hard(format!("Unresolved guard at position {}", op.seq_order))
+                })?;
+                conditions.insert(if b { g } else { BoolExpr::not(g) });
+                b
+            };
+            if enabled {
+                if events.len() >= 4096 {
+                    return Err(ScheduleError::BudgetExceeded {
+                        message: "Unrolled synchronization graph exceeds solver budget".into(),
                     });
                 }
-                match ctx.check_batch(z3, batch)? {
-                    BatchOutcome::AllUnsat => {}
-                    BatchOutcome::Unknown(r) => {
-                        unknowns.push(format!("Inconclusive pipeline wrap race check: {}", r));
-                    }
-                    BatchOutcome::Hit {
-                        meta: (earlier, later),
-                        witness,
-                        ..
-                    } => {
-                        seen_race_keys.insert(wrap_key);
-                        findings.push(Finding {
-                            category: "sync".to_string(),
-                            rule_id: "PIPELINE_WRAP_RACE".to_string(),
-                            message: format!(
-                                "Unordered cross-period buffer reuse {}@t -> {}@t+{} on {}:{}",
-                                earlier.unit, later.unit, stage_mod, earlier.space, earlier.buffer
-                            ),
-                            witness,
-                        });
+                let slot = if let Some(slot) = op.slot_index {
+                    let value = eval_sym_with_point(slot, contract, pt).ok_or_else(|| {
+                        ScheduleError::Hard("Unresolved synchronization slot".into())
+                    })?;
+                    conditions.insert(bind(BoolExpr::cmp(
+                        CmpOp::Eq,
+                        slot.clone(),
+                        SymExpr::Const(value),
+                    ))?);
+                    Some(value)
+                } else {
+                    None
+                };
+                events.push((op.event, slot));
+            }
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
+fn execution_coordinates(contract: &KernelContract) -> Vec<&str> {
+    let mut vars = vec!["block_idx", "sub_block_idx", "tid"];
+    if contract.has_nd_grid() {
+        vars.extend(["ctaid_x", "ctaid_y", "ctaid_z"]);
+    }
+    vars
+}
+
+fn max_active_loop_at_point<E>(
+    events: &[GuardedEvent<'_, E>],
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    pt: &BTreeMap<String, i64>,
+) -> Option<(usize, i64)> {
+    let mut best: Option<(usize, i64)> = None;
+    let mut seen = BTreeSet::new();
+    for ev in events {
+        for &lid in ev.active_loops {
+            if !seen.insert(lid) {
+                continue;
+            }
+            if let Some(trips) = eval_sym_with_point(&kernel.loops[lid].trip_count, contract, pt) {
+                if trips > 1 {
+                    match best {
+                        Some((_, cur)) if cur >= trips => {}
+                        _ => best = Some((lid, trips)),
                     }
                 }
-                Ok(())
-            })();
-            if let Err(e) = res_wrap {
-                unknowns.push(e);
+            }
+        }
+    }
+    best
+}
+
+struct ScheduleExplorer {
+    seeds: VecDeque<BoolExpr>,
+    deferred_unknown: Option<String>,
+    narrow_steps: usize,
+}
+
+impl ScheduleExplorer {
+    fn new<E>(
+        kernel: &AnalyzedKernel,
+        contract: &KernelContract,
+        events: &[GuardedEvent<'_, E>],
+    ) -> Self {
+        let mut seeds = VecDeque::new();
+        let mut min_dims = Vec::new();
+        for d in &contract.dim_order {
+            if let Some(db) = contract.dims.get(d) {
+                min_dims.push(BoolExpr::cmp(
+                    CmpOp::Eq,
+                    SymExpr::Var(d.clone()),
+                    SymExpr::Const(db.min_val),
+                ));
+            }
+        }
+        let coords = execution_coordinates(contract);
+        let zero_coords = coords.iter().fold(BoolExpr::Lit(true), |acc, &c| {
+            BoolExpr::and(
+                acc,
+                BoolExpr::cmp(CmpOp::Eq, SymExpr::Var(c.to_string()), SymExpr::Const(0)),
+            )
+        });
+        if !min_dims.is_empty() && min_dims.len() == contract.dim_order.len() {
+            let min_conj = min_dims
+                .into_iter()
+                .fold(BoolExpr::Lit(true), BoolExpr::and);
+            seeds.push_back(BoolExpr::and(min_conj.clone(), zero_coords));
+            seeds.push_back(min_conj);
+        } else {
+            seeds.push_back(zero_coords);
+        }
+        let mut top_loops = BTreeSet::new();
+        for ev in events {
+            if let Some(&lid) = ev.active_loops.first() {
+                top_loops.insert(lid);
+            }
+        }
+        for lid in top_loops {
+            let tc = &kernel.loops[lid].trip_count;
+            if !matches!(tc, SymExpr::Const(_)) {
+                seeds.push_back(BoolExpr::cmp(CmpOp::Eq, tc.clone(), SymExpr::Const(1)));
+                seeds.push_back(BoolExpr::cmp(CmpOp::Eq, tc.clone(), SymExpr::Const(2)));
+            }
+        }
+        Self {
+            seeds,
+            deferred_unknown: None,
+            narrow_steps: 0,
+        }
+    }
+}
+
+type Schedule<E> = (BTreeMap<String, i64>, Vec<(E, Option<i64>)>, BoolExpr);
+
+fn next_schedule<E: Copy>(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    z3: &mut Z3Process,
+    ctx: &mut SmtContext<'_>,
+    events: &[GuardedEvent<'_, E>],
+    covered: &mut BTreeSet<BoolExpr>,
+    explorer: &mut ScheduleExplorer,
+) -> Result<Option<Schedule<E>>, String> {
+    if covered.contains(&BoolExpr::Lit(true)) {
+        explorer.seeds.clear();
+    }
+    let coords = execution_coordinates(contract);
+    loop {
+        let mut picked = None;
+        while let Some(seed) = explorer.seeds.pop_front() {
+            match z3.probe_seed(|z3| ctx.check_single(z3, &seed, &BoolExpr::Lit(true), &coords))? {
+                SatOutcome::Sat(point) => {
+                    picked = Some(point);
+                    break;
+                }
+                SatOutcome::Unsat | SatOutcome::Unknown(_) => {}
+            }
+        }
+        let pt = match picked {
+            Some(point) => point,
+            None => match z3.probe(|z3| {
+                ctx.check_single(z3, &BoolExpr::Lit(true), &BoolExpr::Lit(true), &coords)
+            })? {
+                SatOutcome::Unsat => {
+                    return match explorer.deferred_unknown.take() {
+                        Some(msg) => Err(msg),
+                        None => Ok(None),
+                    };
+                }
+                SatOutcome::Sat(point) => point,
+                SatOutcome::Unknown(e) => {
+                    return Err(format!("Synchronization coverage inconclusive: {e}"));
+                }
+            },
+        };
+        let mut enabled = Vec::new();
+        let mut conditions = BTreeSet::new();
+        match instantiate_schedule(
+            events,
+            0,
+            kernel,
+            contract,
+            &pt,
+            ctx,
+            &mut enabled,
+            &mut conditions,
+        ) {
+            Ok(()) => {}
+            Err(ScheduleError::Hard(msg)) => return Err(msg),
+            Err(ScheduleError::LoopTripsExceeded {
+                loop_id,
+                trips,
+                message,
+            }) => {
+                if explorer.deferred_unknown.is_none() {
+                    explorer.deferred_unknown = Some(message.clone());
+                }
+                if explorer.narrow_steps < 6 && trips > 1 {
+                    explorer.narrow_steps += 1;
+                    let bound = trips.min(257) - 1;
+                    ctx.add_constraint(BoolExpr::cmp(
+                        CmpOp::Le,
+                        kernel.loops[loop_id].trip_count.clone(),
+                        SymExpr::Const(bound),
+                    ));
+                    continue;
+                }
+                return Err(match explorer.deferred_unknown.take() {
+                    Some(msg) => msg,
+                    None => message,
+                });
+            }
+            Err(ScheduleError::BudgetExceeded { message }) => {
+                if explorer.deferred_unknown.is_none() {
+                    explorer.deferred_unknown = Some(message.clone());
+                }
+                if explorer.narrow_steps < 6 {
+                    if let Some((lid, trips)) =
+                        max_active_loop_at_point(events, kernel, contract, &pt)
+                    {
+                        explorer.narrow_steps += 1;
+                        let bound = if trips > 64 { 64 } else { trips - 1 };
+                        ctx.add_constraint(BoolExpr::cmp(
+                            CmpOp::Le,
+                            kernel.loops[lid].trip_count.clone(),
+                            SymExpr::Const(bound),
+                        ));
+                        continue;
+                    }
+                }
+                return Err(match explorer.deferred_unknown.take() {
+                    Some(msg) => msg,
+                    None => message,
+                });
+            }
+        }
+        if conditions.len() > u128::BITS as usize {
+            let message = String::from("Unproved conditional schedule beyond enumeration budget");
+            if explorer.deferred_unknown.is_none() {
+                explorer.deferred_unknown = Some(message.clone());
+            }
+            if explorer.narrow_steps < 6 {
+                if let Some((lid, trips)) = max_active_loop_at_point(events, kernel, contract, &pt)
+                {
+                    explorer.narrow_steps += 1;
+                    let bound = if trips > 64 { 64 } else { trips - 1 };
+                    ctx.add_constraint(BoolExpr::cmp(
+                        CmpOp::Le,
+                        kernel.loops[lid].trip_count.clone(),
+                        SymExpr::Const(bound),
+                    ));
+                    continue;
+                }
+            }
+            return Err(match explorer.deferred_unknown.take() {
+                Some(msg) => msg,
+                None => message,
+            });
+        }
+        let trace = conditions
+            .into_iter()
+            .fold(BoolExpr::Lit(true), BoolExpr::and);
+        if !covered.insert(trace.clone()) || covered.len() > 256 {
+            return Err("Unproved synchronization trace coverage".into());
+        }
+        return Ok(Some((pt, enabled, trace)));
+    }
+}
+
+fn trace_witness(
+    ctx: &SmtContext<'_>,
+    z3: &mut Z3Process,
+    trace: &BoolExpr,
+) -> Result<BTreeMap<String, i64>, String> {
+    match ctx.check_single(
+        z3,
+        trace,
+        &BoolExpr::Lit(true),
+        &execution_coordinates(ctx.contract),
+    )? {
+        SatOutcome::Sat(witness) => Ok(witness),
+        SatOutcome::Unsat => Err("Inconsistent synchronization path constraints".into()),
+        SatOutcome::Unknown(e) => Err(e),
+    }
+}
+
+fn check_barrier_lifetimes(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    z3: &mut Z3Process,
+) -> Result<Option<Finding>, String> {
+    use LifecycleKind::{
+        BarrierArrive, BarrierInit, BarrierInvalidate, ClusterArrive, ClusterSharedAccess,
+        ClusterWait, PoolDealloc,
+    };
+
+    let invalidated: BTreeSet<_> = kernel
+        .lifecycle_ops
+        .iter()
+        .filter(|op| op.kind == BarrierInvalidate)
+        .map(|op| &op.target)
+        .collect();
+    let has_cluster_ops = kernel
+        .lifecycle_ops
+        .iter()
+        .any(|op| matches!(op.kind, ClusterArrive | ClusterWait | ClusterSharedAccess));
+    let cluster_ctas = match contract.cluster_ctas() {
+        Some(cc) => cc,
+        None if has_cluster_ops => {
+            return Err(
+                "Cluster barrier or shared access requires explicit launch_grid.cluster_ctas in contract"
+                    .to_string(),
+            );
+        }
+        None => 1,
+    };
+    let shared = cluster_ctas > 1
+        && kernel
+            .lifecycle_ops
+            .iter()
+            .any(|op| op.kind == ClusterSharedAccess);
+    let mut ops: Vec<_> = kernel
+        .lifecycle_ops
+        .iter()
+        .filter(|op| match op.kind {
+            ClusterArrive | ClusterWait | BarrierInvalidate => true,
+            ClusterSharedAccess => shared,
+            PoolDealloc => shared && op.mode_id == 2,
+            BarrierInit => invalidated.contains(&op.target),
+            _ => false,
+        })
+        .map(|op| GuardedEvent {
+            seq_order: op.seq_order,
+            active_loops: &op.active_loops,
+            guard: &op.guard,
+            slot_index: op.slot_index.as_ref(),
+            event: (op.kind, &op.target),
+        })
+        .collect();
+    ops.extend(
+        kernel
+            .sync_ops
+            .iter()
+            .filter(|op| op.kind == SyncKind::Signal && invalidated.contains(&op.channel))
+            .map(|op| GuardedEvent {
+                seq_order: op.seq_order,
+                active_loops: &op.active_loops,
+                guard: &op.guard,
+                slot_index: op.slot_index.as_ref(),
+                event: (BarrierArrive, &op.channel),
+            }),
+    );
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    ops.sort_by_key(|op| op.seq_order);
+    let mut ctx = SmtContext::new(contract)?;
+    ctx.bind_exec_domain(arch, kernel, &[])?;
+    let mut covered = BTreeSet::new();
+    let mut explorer = ScheduleExplorer::new(kernel, contract, &ops);
+    while let Some((_, events, trace)) = next_schedule(
+        kernel,
+        contract,
+        z3,
+        &mut ctx,
+        &ops,
+        &mut covered,
+        &mut explorer,
+    )? {
+        let mut pending = false;
+        let mut needs_wait = false;
+        let mut invalid = BTreeSet::new();
+        let mut error = None;
+        for ((kind, target), slot) in events {
+            match kind {
+                ClusterArrive if pending => {
+                    error = Some("Repeated cluster barrier arrival without intervening wait")
+                }
+                ClusterWait if !pending => {
+                    error = Some("Cluster barrier wait without pending arrival")
+                }
+                ClusterArrive => pending = true,
+                ClusterWait => {
+                    pending = false;
+                    needs_wait = false;
+                }
+                ClusterSharedAccess => needs_wait = true,
+                PoolDealloc => needs_wait = false,
+                BarrierInit => {
+                    invalid.remove(&(target, slot));
+                }
+                BarrierInvalidate => {
+                    invalid.insert((target, slot));
+                }
+                BarrierArrive if invalid.contains(&(target, slot)) => {
+                    return Ok(Some(Finding {
+                        category: "sync".into(),
+                        rule_id: "BARRIER_PHASE_IMBALANCE".into(),
+                        message: format!(
+                            "Barrier '{target}' receives asynchronous arrival after invalidation"
+                        ),
+                        witness: trace_witness(&ctx, z3, &trace)?,
+                    }));
+                }
+                _ => (),
+            }
+            if error.is_some() {
+                break;
+            }
+        }
+        let mismatch = error.or_else(|| {
+            if pending {
+                Some("Cluster barrier arrival without subsequent wait")
+            } else if needs_wait {
+                Some("Distributed cluster shared memory accessed without cluster synchronization before CTA exit")
+            } else {
+                None
+            }
+        });
+        if let Some(message) = mismatch {
+            return Ok(Some(Finding {
+                category: "sync".into(),
+                rule_id: "CLUSTER_BARRIER_MISNEST".into(),
+                message: message.into(),
+                witness: trace_witness(&ctx, z3, &trace)?,
+            }));
+        }
+        z3.record("structural_eq barrier_balance");
+        ctx.add_constraint(BoolExpr::not(trace));
+    }
+    Ok(None)
+}
+
+fn issue_stall(arch: &HardwareSpec, kind: SyncKind, src: &str, dst: &str) -> bool {
+    arch.issue_unit.as_ref().is_some_and(|u| match kind {
+        SyncKind::Wait => dst == u,
+        SyncKind::Barrier => src == u || dst == u,
+        _ => false,
+    })
+}
+
+#[derive(Clone, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct ChannelOrder<'a> {
+    consumed: BTreeSet<&'a str>,
+    ordered: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    pending: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    issued: BTreeSet<&'a str>,
+}
+
+impl<'a> ChannelOrder<'a> {
+    fn execute(&mut self, op: &'a LoweredSyncOp, arch: &HardwareSpec) -> bool {
+        let ch = op.channel.as_str();
+        let signal = op.kind == SyncKind::Signal;
+        let unit = if signal {
+            op.src_unit.as_str()
+        } else {
+            op.dst_unit.as_str()
+        };
+        let past = self.ordered.entry(unit).or_default();
+        past.extend(self.issued.iter().copied());
+        if signal {
+            if self.consumed.contains(ch) && !past.contains(ch) {
+                return false;
+            }
+            return self.pending.insert(ch, past.clone()).is_none();
+        }
+        let Some(sent) = self.pending.remove(ch) else {
+            return false;
+        };
+        past.extend(sent);
+        self.consumed.insert(ch);
+        for history in self.ordered.values_mut().chain(self.pending.values_mut()) {
+            history.remove(ch);
+        }
+        self.issued.remove(ch);
+        let current = self.ordered.entry(unit).or_default();
+        current.insert(ch);
+        if issue_stall(arch, op.kind, &op.src_unit, &op.dst_unit) {
+            self.issued.clone_from(current);
+        }
+        true
+    }
+}
+
+#[derive(Clone)]
+struct SymbolicChannelOrder {
+    consumed: Vec<String>,
+    is_pending: Vec<String>,
+    pending_ord: Vec<Vec<String>>,
+    ordered: Vec<Vec<String>>,
+    issued: Vec<String>,
+}
+
+fn emit_channel_order_step_smt2(
+    st: &SymbolicChannelOrder,
+    op: &LoweredSyncOp,
+    enable: &str,
+    ch_map: &BTreeMap<&str, usize>,
+    unit_map: &BTreeMap<&str, usize>,
+    arch: &HardwareSpec,
+    step_id: usize,
+    out: &mut String,
+) -> (SymbolicChannelOrder, String) {
+    let nc = ch_map.len();
+    let nu = unit_map.len();
+    let ch = ch_map[op.channel.as_str()];
+    let signal = op.kind == SyncKind::Signal;
+    let unit = if signal {
+        unit_map[op.src_unit.as_str()]
+    } else {
+        unit_map[op.dst_unit.as_str()]
+    };
+    let mut past = Vec::with_capacity(nc);
+    for d in 0..nc {
+        let pname = format!("__co_p_{step_id}_{d}");
+        out.push_str(&format!(
+            "(define-fun {pname} () Bool (or {} {}))\n",
+            st.ordered[unit][d], st.issued[d]
+        ));
+        past.push(pname);
+    }
+
+    let err_name = format!("__co_err_{step_id}");
+    if signal {
+        out.push_str(&format!(
+            "(define-fun {err_name} () Bool (and {enable} (or {} (and {} (not {})))))\n",
+            st.is_pending[ch], st.consumed[ch], past[ch]
+        ));
+        let mut next = st.clone();
+        for d in 0..nc {
+            let oname = format!("__co_ord_{step_id}_{unit}_{d}");
+            out.push_str(&format!(
+                "(define-fun {oname} () Bool (ite {enable} {} {}))\n",
+                past[d], st.ordered[unit][d]
+            ));
+            next.ordered[unit][d] = oname;
+
+            let poname = format!("__co_po_{step_id}_{ch}_{d}");
+            out.push_str(&format!(
+                "(define-fun {poname} () Bool (ite {enable} {} {}))\n",
+                past[d], st.pending_ord[ch][d]
+            ));
+            next.pending_ord[ch][d] = poname;
+        }
+        let ipname = format!("__co_ip_{step_id}_{ch}");
+        out.push_str(&format!(
+            "(define-fun {ipname} () Bool (ite {enable} true {}))\n",
+            st.is_pending[ch]
+        ));
+        next.is_pending[ch] = ipname;
+        (next, err_name)
+    } else {
+        out.push_str(&format!(
+            "(define-fun {err_name} () Bool (and {enable} (not {})))\n",
+            st.is_pending[ch]
+        ));
+        let mut joined = Vec::with_capacity(nc);
+        for d in 0..nc {
+            let jname = format!("__co_jn_{step_id}_{d}");
+            out.push_str(&format!(
+                "(define-fun {jname} () Bool (or {} {}))\n",
+                past[d], st.pending_ord[ch][d]
+            ));
+            joined.push(jname);
+        }
+        let mut next = st.clone();
+        let cname = format!("__co_con_{step_id}_{ch}");
+        out.push_str(&format!(
+            "(define-fun {cname} () Bool (ite {enable} true {}))\n",
+            st.consumed[ch]
+        ));
+        next.consumed[ch] = cname;
+
+        let ipname = format!("__co_ip_{step_id}_{ch}");
+        out.push_str(&format!(
+            "(define-fun {ipname} () Bool (ite {enable} false {}))\n",
+            st.is_pending[ch]
+        ));
+        next.is_pending[ch] = ipname;
+
+        for u in 0..nu {
+            for d in 0..nc {
+                let raw_val = if u == unit {
+                    if d == ch {
+                        "true"
+                    } else {
+                        joined[d].as_str()
+                    }
+                } else if d == ch {
+                    "false"
+                } else {
+                    st.ordered[u][d].as_str()
+                };
+                let oname = format!("__co_ord_{step_id}_{u}_{d}");
+                out.push_str(&format!(
+                    "(define-fun {oname} () Bool (ite {enable} {raw_val} {}))\n",
+                    st.ordered[u][d]
+                ));
+                next.ordered[u][d] = oname;
+            }
+        }
+        for c in 0..nc {
+            for d in 0..nc {
+                let raw_po = if c == ch || d == ch {
+                    "false"
+                } else {
+                    st.pending_ord[c][d].as_str()
+                };
+                let poname = format!("__co_po_{step_id}_{c}_{d}");
+                out.push_str(&format!(
+                    "(define-fun {poname} () Bool (ite {enable} {raw_po} {}))\n",
+                    st.pending_ord[c][d]
+                ));
+                next.pending_ord[c][d] = poname;
+            }
+        }
+        let stalls_issue = issue_stall(arch, op.kind, &op.src_unit, &op.dst_unit);
+        for d in 0..nc {
+            let raw_iss = if stalls_issue {
+                if d == ch {
+                    "true"
+                } else {
+                    joined[d].as_str()
+                }
+            } else if d == ch {
+                "false"
+            } else {
+                st.issued[d].as_str()
+            };
+            let isname = format!("__co_iss_{step_id}_{d}");
+            out.push_str(&format!(
+                "(define-fun {isname} () Bool (ite {enable} {raw_iss} {}))\n",
+                st.issued[d]
+            ));
+            next.issued[d] = isname;
+        }
+        (next, err_name)
+    }
+}
+
+fn emit_channel_order_inv_smt2<'a>(
+    seen: &BTreeSet<ChannelOrder<'a>>,
+    channels: &[&'a str],
+    units: &[&'a str],
+    st: &SymbolicChannelOrder,
+    tag: &str,
+    out: &mut String,
+) -> String {
+    let mut cubes = Vec::with_capacity(seen.len());
+    for (s_idx, concrete) in seen.iter().enumerate() {
+        let mut lits = Vec::new();
+        for (ci, &ch) in channels.iter().enumerate() {
+            let c_val = concrete.consumed.contains(ch);
+            lits.push(if c_val {
+                st.consumed[ci].clone()
+            } else {
+                format!("(not {})", st.consumed[ci])
+            });
+            let pend_set = concrete.pending.get(ch);
+            lits.push(if pend_set.is_some() {
+                st.is_pending[ci].clone()
+            } else {
+                format!("(not {})", st.is_pending[ci])
+            });
+            for (di, &dch) in channels.iter().enumerate() {
+                let po_val = pend_set.is_some_and(|ps| ps.contains(dch));
+                lits.push(if po_val {
+                    st.pending_ord[ci][di].clone()
+                } else {
+                    format!("(not {})", st.pending_ord[ci][di])
+                });
+            }
+            let iss_val = concrete.issued.contains(ch);
+            lits.push(if iss_val {
+                st.issued[ci].clone()
+            } else {
+                format!("(not {})", st.issued[ci])
+            });
+        }
+        for (ui, &un) in units.iter().enumerate() {
+            let ord_set = concrete.ordered.get(un);
+            for (di, &dch) in channels.iter().enumerate() {
+                let o_val = ord_set.is_some_and(|os| os.contains(dch));
+                lits.push(if o_val {
+                    st.ordered[ui][di].clone()
+                } else {
+                    format!("(not {})", st.ordered[ui][di])
+                });
+            }
+        }
+        let cube_name = format!("__co_cube_{tag}_{s_idx}");
+        let body = if lits.is_empty() {
+            "true".to_string()
+        } else {
+            format!("(and {})", lits.join(" "))
+        };
+        out.push_str(&format!("(define-fun {cube_name} () Bool {body})\n"));
+        cubes.push(cube_name);
+    }
+    let inv_name = format!("__co_inv_{tag}");
+    let inv_body = if cubes.is_empty() {
+        "false".to_string()
+    } else if cubes.len() == 1 {
+        cubes[0].clone()
+    } else {
+        format!("(or {})", cubes.join(" "))
+    };
+    out.push_str(&format!("(define-fun {inv_name} () Bool {inv_body})\n"));
+    inv_name
+}
+
+fn proves_repeated_schedule(
+    ops: &[&LoweredSyncOp],
+    conditional: &BTreeSet<usize>,
+    arch: &HardwareSpec,
+    z3: &mut Z3Process,
+) -> bool {
+    let Some(start) = ops.iter().position(|o| !o.active_loops.is_empty()) else {
+        return false;
+    };
+    let end = ops[start..]
+        .iter()
+        .position(|o| o.active_loops.is_empty())
+        .map_or(ops.len(), |n| start + n);
+    let body = &ops[start..end];
+    if body
+        .iter()
+        .any(|o| o.active_loops != ops[start].active_loops)
+        || ops[..start]
+            .iter()
+            .chain(&ops[end..])
+            .any(|o| !o.active_loops.is_empty() || conditional.contains(&o.op_id))
+        || ops.iter().any(|o| {
+            o.slot_index.as_ref().is_some_and(|v| {
+                v.eval_const_i64().is_none()
+                    || ops
+                        .iter()
+                        .any(|p| p.channel == o.channel && p.slot_index != o.slot_index)
+            }) || !matches!(o.kind, SyncKind::Signal | SyncKind::Wait)
+                || !arch.semaphores.get(&o.sem_class).is_some_and(|sp| {
+                    sp.arrival_multiplier == 1
+                        && sp.effective_arrival_capacity() >= 1
+                        && sp.protocol == SemaphoreProtocol::Counting
+                })
+        })
+    {
+        return false;
+    }
+    let mut predicates = Vec::new();
+    let mut masks = Vec::new();
+    for op in body {
+        if conditional.contains(&op.op_id) {
+            let idx = match predicates.iter().position(|p| *p == &op.guard) {
+                Some(i) => i,
+                None => {
+                    predicates.push(&op.guard);
+                    predicates.len() - 1
+                }
+            };
+            if idx >= 6 {
+                return false;
+            }
+            masks.push(1usize << idx);
+        } else {
+            masks.push(0);
+        }
+    }
+    let mut entry = ChannelOrder::default();
+    if !ops[..start].iter().all(|op| entry.execute(op, arch)) {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![entry];
+    while let Some(state) = todo.pop() {
+        if !seen.insert(state.clone()) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return false;
+        }
+        let mut exit = state.clone();
+        if !ops[end..].iter().all(|op| exit.execute(op, arch)) || !exit.pending.is_empty() {
+            return false;
+        }
+        for choice in 0..(1usize << predicates.len()) {
+            let mut next = state.clone();
+            for (op, &mask) in body.iter().zip(&masks) {
+                if (mask == 0 || choice & mask != 0) && !next.execute(op, arch) {
+                    return false;
+                }
+            }
+            if !seen.contains(&next) {
+                todo.push(next);
             }
         }
     }
 
-    (findings, unknowns)
+    let mut ch_set: BTreeSet<&str> = BTreeSet::new();
+    let mut unit_set: BTreeSet<&str> = BTreeSet::new();
+    for op in ops {
+        ch_set.insert(op.channel.as_str());
+        unit_set.insert(op.src_unit.as_str());
+        unit_set.insert(op.dst_unit.as_str());
+    }
+    let channels: Vec<&str> = ch_set.into_iter().collect();
+    let units: Vec<&str> = unit_set.into_iter().collect();
+    if channels.is_empty() || units.is_empty() {
+        return false;
+    }
+    let ch_map: BTreeMap<&str, usize> = channels.iter().enumerate().map(|(i, &c)| (c, i)).collect();
+    let unit_map: BTreeMap<&str, usize> = units.iter().enumerate().map(|(i, &u)| (u, i)).collect();
+    let nc = channels.len();
+    let nu = units.len();
+
+    let mut smt = String::new();
+    let zero_state = SymbolicChannelOrder {
+        consumed: vec!["false".to_string(); nc],
+        is_pending: vec!["false".to_string(); nc],
+        pending_ord: vec![vec!["false".to_string(); nc]; nc],
+        ordered: vec![vec!["false".to_string(); nc]; nu],
+        issued: vec!["false".to_string(); nc],
+    };
+    let mut step_id = 0usize;
+    let mut pro_st = zero_state;
+    let mut pro_errs = Vec::new();
+    for op in &ops[..start] {
+        step_id += 1;
+        let (ns, err) = emit_channel_order_step_smt2(
+            &pro_st, op, "true", &ch_map, &unit_map, arch, step_id, &mut smt,
+        );
+        pro_st = ns;
+        pro_errs.push(err);
+    }
+    let inv_entry =
+        emit_channel_order_inv_smt2(&seen, &channels, &units, &pro_st, "entry", &mut smt);
+    let mut init_disj = pro_errs;
+    init_disj.push(format!("(not {inv_entry})"));
+    smt.push_str(&format!(
+        "(define-fun __co_init_bad () Bool (or {}))\n",
+        init_disj.join(" ")
+    ));
+
+    let mut sym_consumed = Vec::with_capacity(nc);
+    let mut sym_is_pending = Vec::with_capacity(nc);
+    let mut sym_pending_ord = vec![Vec::with_capacity(nc); nc];
+    let mut sym_ordered = vec![Vec::with_capacity(nc); nu];
+    let mut sym_issued = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let cn = format!("__co_sym_con_{c}");
+        let ipn = format!("__co_sym_ip_{c}");
+        let isn = format!("__co_sym_iss_{c}");
+        smt.push_str(&format!(
+            "(declare-const {cn} Bool)\n(declare-const {ipn} Bool)\n(declare-const {isn} Bool)\n"
+        ));
+        sym_consumed.push(cn);
+        sym_is_pending.push(ipn);
+        sym_issued.push(isn);
+        for d in 0..nc {
+            let pon = format!("__co_sym_po_{c}_{d}");
+            smt.push_str(&format!("(declare-const {pon} Bool)\n"));
+            sym_pending_ord[c].push(pon);
+        }
+    }
+    for u in 0..nu {
+        for d in 0..nc {
+            let on = format!("__co_sym_ord_{u}_{d}");
+            smt.push_str(&format!("(declare-const {on} Bool)\n"));
+            sym_ordered[u].push(on);
+        }
+    }
+    for p_idx in 0..predicates.len() {
+        smt.push_str(&format!("(declare-const __co_pred_{p_idx} Bool)\n"));
+    }
+    let sym_st = SymbolicChannelOrder {
+        consumed: sym_consumed,
+        is_pending: sym_is_pending,
+        pending_ord: sym_pending_ord,
+        ordered: sym_ordered,
+        issued: sym_issued,
+    };
+    let inv_sym = emit_channel_order_inv_smt2(&seen, &channels, &units, &sym_st, "sym", &mut smt);
+
+    let mut body_st = sym_st.clone();
+    let mut body_errs = Vec::new();
+    for (op, &mask) in body.iter().zip(&masks) {
+        step_id += 1;
+        let en = if mask == 0 {
+            "true".to_string()
+        } else {
+            format!("__co_pred_{}", mask.trailing_zeros())
+        };
+        let (ns, err) = emit_channel_order_step_smt2(
+            &body_st, op, &en, &ch_map, &unit_map, arch, step_id, &mut smt,
+        );
+        body_st = ns;
+        body_errs.push(err);
+    }
+    let inv_next =
+        emit_channel_order_inv_smt2(&seen, &channels, &units, &body_st, "next", &mut smt);
+    let mut consec_disj = body_errs;
+    consec_disj.push(format!("(not {inv_next})"));
+    smt.push_str(&format!(
+        "(define-fun __co_consec_bad () Bool (and {inv_sym} (or {})))\n",
+        consec_disj.join(" ")
+    ));
+
+    let mut epi_st = sym_st;
+    let mut epi_errs = Vec::new();
+    for op in &ops[end..] {
+        step_id += 1;
+        let (ns, err) = emit_channel_order_step_smt2(
+            &epi_st, op, "true", &ch_map, &unit_map, arch, step_id, &mut smt,
+        );
+        epi_st = ns;
+        epi_errs.push(err);
+    }
+    let mut exit_disj = epi_errs;
+    for ip in &epi_st.is_pending {
+        exit_disj.push(ip.clone());
+    }
+    let exit_or = if exit_disj.is_empty() {
+        "false".to_string()
+    } else {
+        format!("(or {})", exit_disj.join(" "))
+    };
+    smt.push_str(&format!(
+        "(define-fun __co_exit_bad () Bool (and {inv_sym} {exit_or}))\n"
+    ));
+    smt.push_str("(assert (or __co_init_bad __co_consec_bad __co_exit_bad))\n");
+    crate::smt::verify_raw_smt2_unsat(z3, &smt, 600, false)
+}
+
+fn check_unrolled_dag_semaphore_capacity(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    reachable_sops: &[&LoweredSyncOp],
+    conditional: &BTreeSet<usize>,
+    findings: &mut Vec<Finding>,
+    unknowns: &mut Vec<String>,
+    z3: &mut Z3Process,
+) {
+    let mut ordered_sops: Vec<&LoweredSyncOp> = reachable_sops.to_vec();
+    ordered_sops.sort_by_key(|s| s.seq_order);
+
+    ordered_sops.retain(|s| {
+        matches!(s.kind, SyncKind::Signal | SyncKind::Wait)
+            || (s.kind == SyncKind::Barrier
+                && (s.src_unit != s.dst_unit
+                    || issue_stall(arch, s.kind, &s.src_unit, &s.dst_unit)))
+    });
+    while ordered_sops
+        .last()
+        .is_some_and(|op| op.kind == SyncKind::Barrier && op.active_loops.is_empty())
+    {
+        ordered_sops.pop();
+    }
+    if proves_repeated_schedule(&ordered_sops, conditional, arch, z3) {
+        z3.record("inductive channel_order");
+        return;
+    }
+    if ordered_sops.iter().any(|o| o.active_loops.len() > 1) {
+        let mut domain = match SmtContext::new(contract) {
+            Ok(c) => c,
+            Err(e) => {
+                unknowns.push(e);
+                return;
+            }
+        };
+        let mut seen = BTreeSet::new();
+        for event in &ordered_sops {
+            if !seen.insert(&event.active_loops) {
+                continue;
+            }
+            if let Err(e) = domain.bind_exec_domain(arch, kernel, &event.active_loops) {
+                unknowns.push(e);
+                return;
+            }
+            if event.active_loops.iter().any(|&id| {
+                domain
+                    .infer_bounds(&kernel.loops[id].trip_count)
+                    .is_some_and(|(_, upper)| upper > 256)
+            }) {
+                unknowns.push(
+                    "No induction proof for nested synchronization loop above unrolling limit"
+                        .into(),
+                );
+                return;
+            }
+        }
+    }
+    let mut ctx = match SmtContext::new(contract) {
+        Ok(c) => c,
+        Err(e) => {
+            unknowns.push(e);
+            return;
+        }
+    };
+    if let Err(e) = ctx.bind_exec_domain(arch, kernel, &[]) {
+        unknowns.push(e);
+        return;
+    }
+    let schedule: Vec<_> = ordered_sops
+        .into_iter()
+        .map(|op| GuardedEvent {
+            seq_order: op.seq_order,
+            active_loops: &op.active_loops,
+            guard: if conditional.contains(&op.op_id) {
+                &op.guard
+            } else {
+                &BoolExpr::Lit(true)
+            },
+            slot_index: op.slot_index.as_ref(),
+            event: op,
+        })
+        .collect();
+    let mut covered = BTreeSet::new();
+    let mut explorer = ScheduleExplorer::new(kernel, contract, &schedule);
+    loop {
+        let (pt, events, trace) = match next_schedule(
+            kernel,
+            contract,
+            z3,
+            &mut ctx,
+            &schedule,
+            &mut covered,
+            &mut explorer,
+        ) {
+            Ok(Some(schedule)) => schedule,
+            Ok(None) => break,
+            Err(e) => {
+                unknowns.push(e);
+                break;
+            }
+        };
+        let n_ev = events.len();
+        let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut last_on_unit: BTreeMap<String, usize> = BTreeMap::new();
+        let mut last_issue_stall: Option<usize> = None;
+        let mut sigs_per_chan: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut wts_per_chan: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut cls_per_chan: BTreeMap<String, String> = BTreeMap::new();
+
+        for (eid, (ev, slot)) in events.iter().enumerate() {
+            if let Some(st) = last_issue_stall {
+                edges.insert((st, eid));
+            }
+            let stalls_issue = issue_stall(arch, ev.kind, &ev.src_unit, &ev.dst_unit);
+            if stalls_issue {
+                last_issue_stall = Some(eid);
+            }
+
+            match ev.kind {
+                SyncKind::Signal | SyncKind::Wait => {
+                    let (unit, channels) = if ev.kind == SyncKind::Signal {
+                        (&ev.src_unit, &mut sigs_per_chan)
+                    } else {
+                        (&ev.dst_unit, &mut wts_per_chan)
+                    };
+                    if let Some(prev) = last_on_unit.insert(unit.clone(), eid) {
+                        edges.insert((prev, eid));
+                    }
+                    let channel = match slot {
+                        Some(value) => format!("{}[{value}]", ev.channel),
+                        None => ev.channel.clone(),
+                    };
+                    channels.entry(channel.clone()).or_default().push(eid);
+                    cls_per_chan.insert(channel, ev.sem_class.clone());
+                }
+                SyncKind::Barrier => {
+                    if let Some(&prev) = last_on_unit.get(&ev.src_unit) {
+                        edges.insert((prev, eid));
+                    }
+                    if let Some(&prev) = last_on_unit.get(&ev.dst_unit) {
+                        edges.insert((prev, eid));
+                    }
+                    last_on_unit.insert(ev.src_unit.clone(), eid);
+                    last_on_unit.insert(ev.dst_unit.clone(), eid);
+                }
+                _ => {}
+            }
+        }
+
+        let mut violations = Vec::new();
+        for (ch, cls) in &cls_per_chan {
+            let Some(spec) = arch.semaphores.get(cls) else {
+                unknowns.push(format!("Unspecified semaphore {cls}"));
+                continue;
+            };
+            let signals = sigs_per_chan.get(ch).map_or(&[][..], Vec::as_slice);
+            let waits = wts_per_chan.get(ch).map_or(&[][..], Vec::as_slice);
+            let Ok(mult) = usize::try_from(spec.arrival_multiplier) else {
+                unknowns.push(format!("Invalid arrival_multiplier on semaphore {cls}"));
+                return;
+            };
+            let Some(expected_signals) = waits.len().checked_mul(mult) else {
+                unknowns.push(format!("Signal multiplicity product overflow on {ch}"));
+                return;
+            };
+            if signals.len() != expected_signals {
+                if spec.protocol == SemaphoreProtocol::MbarrierPhaseTx {
+                    unknowns.push(format!("Unresolved transaction phase multiplicity on {ch}"));
+                    return;
+                } else {
+                    violations.push((
+                        "UNPAIRED_SEMAPHORE_OPERATION",
+                        format!(
+                            "Channel {ch} has {} signals for {} waits with multiplicity {mult}",
+                            signals.len(),
+                            waits.len()
+                        ),
+                    ));
+                }
+            }
+            for (group, &wait) in signals.chunks_exact(mult).zip(waits) {
+                for &signal in group {
+                    edges.insert((signal, wait));
+                }
+            }
+        }
+        let graph = DiGraphMap::<usize, ()>::from_edges(edges.iter().copied());
+        let cyclic = petgraph::algo::is_cyclic_directed(&graph);
+        if cyclic {
+            violations.push((
+                "SYNC_DEADLOCK_CYCLE",
+                "Enabled synchronization instances form a cycle".into(),
+            ));
+        }
+        if !violations.is_empty() {
+            match trace_witness(&ctx, z3, &trace) {
+                Ok(witness) => {
+                    findings.extend(violations.into_iter().map(|(rule_id, message)| Finding {
+                        category: "sync".into(),
+                        rule_id: rule_id.into(),
+                        message,
+                        witness: witness.clone(),
+                    }))
+                }
+                Err(e) => unknowns.push(e),
+            }
+        }
+        if cyclic {
+            ctx.add_constraint(BoolExpr::not(trace));
+            continue;
+        }
+
+        let mut chan_mults: BTreeMap<String, i64> = BTreeMap::new();
+        for (och, ocls) in &cls_per_chan {
+            let Some(ospec) = arch.semaphores.get(ocls) else {
+                unknowns.push(format!("Unspecified semaphore {ocls} on channel {och}"));
+                return;
+            };
+            chan_mults.insert(och.clone(), ospec.arrival_multiplier);
+        }
+
+        let prior = findings.len();
+        for (ch, s_list) in &sigs_per_chan {
+            let Some(sem_spec) = cls_per_chan.get(ch).and_then(|c| arch.semaphores.get(c)) else {
+                unknowns.push(format!("Unspecified semaphore class on channel {ch}"));
+                return;
+            };
+            let max_cap = sem_spec.effective_arrival_capacity();
+            let arr_mult = sem_spec.arrival_multiplier;
+            if (s_list.len() as i64) <= max_cap {
+                continue;
+            }
+
+            let waits = wts_per_chan.get(ch).map_or(&[][..], Vec::as_slice);
+            if s_list
+                .windows(2)
+                .all(|w| events[w[0]].0.src_unit == events[w[1]].0.src_unit)
+                && waits
+                    .windows(2)
+                    .all(|w| events[w[0]].0.dst_unit == events[w[1]].0.dst_unit)
+                && s_list
+                    .iter()
+                    .enumerate()
+                    .skip(max_cap as usize)
+                    .all(|(i, &sig)| {
+                        waits
+                            .get((i - max_cap as usize) / arr_mult as usize)
+                            .is_some_and(|&w| {
+                                petgraph::algo::has_path_connecting(&graph, w, sig, None)
+                            })
+                    })
+            {
+                continue;
+            }
+            if n_ev > 512 {
+                unknowns.push(format!(
+                    "No bounded capacity proof for {ch} on {n_ev} events"
+                ));
+                return;
+            }
+            let record_tr = z3.record_transcript;
+            let (cert_opt, completed, hit_unk) = {
+                let local_ctx = make_isolated_z3_context_with_budget(350, false);
+                let z3_ctx = &local_ctx;
+                let solver = match Solver::new_for_logic(z3_ctx, "QF_LIA") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                };
+                crate::smt::configure_solver_budget(&solver, z3_ctx, 350, false);
+                let mut assertions: Vec<Bool<'_>> = Vec::new();
+
+                for (name, &value) in &pt {
+                    assertions.push(
+                        Int::new_const(z3_ctx, name.as_str())._eq(&Int::from_i64(z3_ctx, value)),
+                    );
+                }
+                let zero = Int::from_i64(z3_ctx, 0);
+                let one = Int::from_i64(z3_ctx, 1);
+                let mut done_vars: Vec<Int<'_>> = Vec::with_capacity(n_ev);
+                for eid in 0..n_ev {
+                    let dv = Int::new_const(z3_ctx, format!("__done_{}", eid));
+                    assertions.push(dv.ge(&zero));
+                    assertions.push(dv.le(&one));
+                    done_vars.push(dv);
+                }
+                for &(u, v) in &edges {
+                    assertions.push(done_vars[v].le(&done_vars[u]));
+                }
+                for (och, os_list) in &sigs_per_chan {
+                    let ow_list = match wts_per_chan.get(och) {
+                        Some(v) => v.as_slice(),
+                        None => &[],
+                    };
+                    let Some(&o_mult) = chan_mults.get(och) else {
+                        continue;
+                    };
+                    let s_refs: Vec<&Int<'_>> = os_list.iter().map(|&i| &done_vars[i]).collect();
+                    let s_sum = if s_refs.is_empty() {
+                        zero.clone()
+                    } else {
+                        Int::add(z3_ctx, &s_refs)
+                    };
+                    let w_refs: Vec<&Int<'_>> = ow_list.iter().map(|&i| &done_vars[i]).collect();
+                    let w_sum = if w_refs.is_empty() {
+                        zero.clone()
+                    } else {
+                        let raw_w = Int::add(z3_ctx, &w_refs);
+                        if o_mult == 1 {
+                            raw_w
+                        } else {
+                            let m_ast = Int::from_i64(z3_ctx, o_mult);
+                            Int::mul(z3_ctx, &[&m_ast, &raw_w])
+                        }
+                    };
+                    let occ = Int::sub(z3_ctx, &[&s_sum, &w_sum]);
+                    assertions.push(occ.ge(&zero));
+                    if och == ch {
+                        let cap_ast = Int::from_i64(z3_ctx, max_cap);
+                        assertions.push(occ.gt(&cap_ast));
+                    }
+                }
+                for a in &assertions {
+                    solver.assert(a);
+                }
+
+                match solver.check() {
+                    SatResult::Unsat => {
+                        let cert = if record_tr {
+                            Some((
+                                format_assertions_certificate(z3_ctx, &assertions, false),
+                                true,
+                            ))
+                        } else {
+                            None
+                        };
+                        (cert, None, false)
+                    }
+                    SatResult::Sat => {
+                        let model_opt = solver.get_model();
+                        let prefix = model_opt.as_ref().and_then(|model| {
+                            done_vars
+                                .iter()
+                                .map(|dv| model.eval(dv, true)?.as_i64())
+                                .collect::<Option<Vec<_>>>()
+                        });
+                        let missing = prefix.is_none();
+                        let cert = if record_tr {
+                            let raw_cert =
+                                format_assertions_certificate(z3_ctx, &assertions, false);
+                            let pinned = match &model_opt {
+                                Some(m) => specialize_sat(z3_ctx, raw_cert, m),
+                                None => raw_cert,
+                            };
+                            Some((pinned, false))
+                        } else {
+                            None
+                        };
+                        (cert, prefix, missing)
+                    }
+                    SatResult::Unknown => (None, None, true),
+                }
+            };
+            if let Some((c, is_unsat)) = cert_opt {
+                z3.push_cert(c, is_unsat);
+            }
+            if hit_unk {
+                unknowns.push(format!(
+                    "Inconclusive unrolled semaphore prefix capacity check on '{}'",
+                    ch
+                ));
+            }
+            if let Some(prefix) = completed {
+                let mut witness = pt.clone();
+                witness.extend(
+                    prefix
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| (format!("__done_{i}"), v)),
+                );
+                findings.push(Finding {
+                    category: "sync".to_string(),
+                    rule_id: "SEMAPHORE_CAPACITY_OVERFLOW".to_string(),
+                    message: format!(
+                        "Channel '{}' admits feasible prefix exceeding semaphore capacity {}",
+                        ch, max_cap
+                    ),
+                    witness,
+                });
+            }
+        }
+        ctx.add_constraint(BoolExpr::not(trace));
+        if findings.len() > prior {
+            break;
+        }
+    }
 }

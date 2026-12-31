@@ -1,23 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
-use kverify_core::contract::KernelContract;
+use kverify_core::contract::{AbiBindingMode, AbiIntType, KernelContract};
+use kverify_core::report::AbiParamBinding;
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, MemKind, PhiNode, PtrInfo, SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, LaunchRequirements, MemKind, PhiNode, PtrInfo,
+    SyncKind, Terminator,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
 use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
 
-fn addrspace_name(id: i64) -> &'static str {
+fn addrspace_name(id: i64) -> Result<&'static str, String> {
     match id {
-        0 => "stack",
-        1 => "gm",
-        2 => "ub",
-        3 => "l1",
-        4 => "l0a",
-        5 => "l0b",
-        6 => "l0c",
-        _ => "gm",
+        0 => Ok("stack"),
+        1 => Ok("gm"),
+        2 => Ok("ub"),
+        3 => Ok("l1"),
+        4 => Ok("l0a"),
+        5 => Ok("l0b"),
+        6 => Ok("l0c"),
+        _ => Err(format!("Unknown LLVM address space {id}")),
     }
 }
 
@@ -34,38 +36,38 @@ fn pipe_name(id: i64) -> Result<&'static str, String> {
     }
 }
 
-fn extract_addrspace(ty_str: &str, default_id: i64) -> i64 {
-    if let Some(pos) = ty_str.find("addrspace(") {
-        let rest = &ty_str[pos + 10..];
-        if let Some(end) = rest.find(')') {
-            if let Ok(v) = rest[..end].trim().parse::<i64>() {
-                return v;
-            }
-        }
-    }
-    default_id
+fn extract_addrspace(ty: &str, implicit: i64) -> Result<i64, String> {
+    let Some((_, rest)) = ty.split_once("addrspace(") else {
+        return Ok(implicit);
+    };
+    let id = rest
+        .split_once(')')
+        .and_then(|(id, _)| id.trim().parse().ok())
+        .ok_or_else(|| format!("Malformed LLVM address space in '{ty}'"))?;
+    addrspace_name(id)?;
+    Ok(id)
 }
 
-fn llvm_elem_bytes(ty_tok: &str) -> i64 {
-    let mut t = ty_tok.trim().trim_end_matches('*').trim().to_string();
-    while let Some(pos) = t.find("addrspace(") {
-        if let Some(end) = t[pos..].find(')') {
-            t = format!("{}{}", &t[..pos], &t[pos + end + 1..]);
-        } else {
-            break;
-        }
+fn llvm_elem_bytes(ty: &str) -> Result<i64, String> {
+    match ty.trim() {
+        "i1" | "i8" => Ok(1),
+        "half" | "bfloat" | "i16" => Ok(2),
+        "float" | "i32" => Ok(4),
+        "double" | "i64" => Ok(8),
+        _ => Err(format!("Unsupported LLVM element type '{ty}'")),
     }
-    let clean = t.trim();
-    if clean == "i8" {
-        1
-    } else if clean == "half" || clean == "bfloat" || clean == "i16" {
-        2
-    } else if clean == "float" || clean == "i32" {
-        4
-    } else if clean == "double" || clean == "i64" {
-        8
-    } else {
-        2
+}
+
+fn llvm_pointee_bytes(ty: &str) -> Result<i64, String> {
+    let base = ty
+        .trim_end_matches('*')
+        .split("addrspace(")
+        .next()
+        .ok_or_else(|| format!("Missing pointer type in '{ty}'"))?
+        .trim();
+    match base {
+        "ptr" => Ok(1),
+        _ => llvm_elem_bytes(base),
     }
 }
 
@@ -213,6 +215,9 @@ fn parse_llvm_sym_tok(tok: &str, contract: &KernelContract, uses: &mut Vec<Strin
     if let Ok(v) = t.parse::<i64>() {
         return SymExpr::Const(v);
     }
+    if let Ok(v) = t.parse::<u64>() {
+        return SymExpr::Const(v as i64);
+    }
     if t == "true" {
         return SymExpr::Const(1);
     }
@@ -265,47 +270,91 @@ fn resolve_llvm_ptr_arg(
     ptr_env: &BTreeMap<String, PtrInfo>,
     contract: &KernelContract,
     uses: &mut Vec<String>,
-) -> Option<PtrInfo> {
+) -> Result<PtrInfo, String> {
     let v = val_s.trim();
+    let arg_space = extract_addrspace(ty_s, 1)?;
     if let Some(existing) = ptr_env.get(v) {
         if v.starts_with('%') && !uses.contains(&v.to_string()) {
             uses.push(v.to_string());
         }
-        return Some(existing.clone());
+        return Ok(existing.clone());
     }
-    if v == "null" || v == "zeroinitializer" {
-        let as_id = extract_addrspace(ty_s, 1);
-        let space = addrspace_name(as_id).to_string();
-        return Some(PtrInfo {
-            space: space.clone(),
-            buffer: format!("{}_raw", space),
-            byte_offset: SymExpr::Const(0),
-            byte_len: None,
-            elem_bytes: llvm_elem_bytes(ty_s),
+    let unresolved = || format!("Unresolved LLVM pointer argument '{ty_s} {v}'");
+    let (ty, byte_offset) = if v == "null" || v == "zeroinitializer" {
+        (ty_s, SymExpr::Const(0))
+    } else {
+        let inner = v
+            .strip_prefix("inttoptr")
+            .and_then(|s| s.trim().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or_else(unresolved)?;
+        let (left, dest) = inner.split_once(" to ").ok_or_else(unresolved)?;
+        let src = left.split_whitespace().last().ok_or_else(unresolved)?;
+        (dest, parse_llvm_sym_tok(src, contract, uses))
+    };
+    let space = addrspace_name(extract_addrspace(ty, arg_space)?)?.to_string();
+    Ok(PtrInfo {
+        buffer: format!("{}_raw", space),
+        space,
+        byte_offset,
+        byte_len: None,
+        elem_bytes: llvm_pointee_bytes(ty)?,
+    })
+}
+
+pub(crate) fn lower_divmod(
+    insts: &mut Vec<CfgInst>,
+    site: String,
+    uses: &[String],
+    ty: AbiIntType,
+    lhs: SymExpr,
+    rhs: SymExpr,
+    remainder: bool,
+) -> SymExpr {
+    let cast = if ty.signed {
+        SymExpr::sign_ext
+    } else {
+        SymExpr::trunc_bits
+    };
+    let lhs = cast(lhs, ty.bits);
+    let rhs = cast(rhs, ty.bits);
+    if !matches!(rhs, SymExpr::Const(d) if d != 0) {
+        insts.push(CfgInst::CastCheck {
+            site: site.clone(),
+            expr: rhs.clone(),
+            bits: 0,
+            signed: ty.signed,
+            inst_guard: BoolExpr::Lit(true),
+            uses: uses.to_vec(),
         });
     }
-    if v.starts_with("inttoptr") {
-        let open_p = v.find('(')?;
-        let close_p = v.rfind(')')?;
-        if close_p > open_p {
-            let inner = v[open_p + 1..close_p].trim();
-            let to_pos = inner.find(" to ")?;
-            let left_part = inner[..to_pos].trim();
-            let dst_ty = inner[to_pos + 4..].trim();
-            let src_tok = left_part.split_whitespace().last()?;
-            let off_e = parse_llvm_sym_tok(src_tok, contract, uses);
-            let as_id = extract_addrspace(dst_ty, extract_addrspace(ty_s, 2));
-            let space = addrspace_name(as_id).to_string();
-            return Some(PtrInfo {
-                space: space.clone(),
-                buffer: format!("{}_raw", space),
-                byte_offset: off_e,
-                byte_len: None,
-                elem_bytes: llvm_elem_bytes(dst_ty),
-            });
-        }
+    if rhs == SymExpr::Const(0) {
+        return SymExpr::UnknownVal(format!("Zero divisor at {site}"));
     }
-    None
+    if ty.signed {
+        if !matches!(rhs, SymExpr::Const(d) if d != -1) {
+            insts.push(CfgInst::CastCheck {
+                site: site.clone(),
+                expr: SymExpr::sub(SymExpr::Const(0), lhs.clone()),
+                bits: ty.bits,
+                signed: true,
+                inst_guard: BoolExpr::cmp(CmpOp::Eq, rhs.clone(), SymExpr::Const(-1)),
+                uses: uses.to_vec(),
+            });
+            if lhs == SymExpr::Const(ty.min_i128() as i64) && rhs == SymExpr::Const(-1) {
+                return SymExpr::UnknownVal(format!("Signed division overflow at {site}"));
+            }
+        }
+        return SymExpr::trunc_divmod(lhs, rhs, remainder);
+    }
+    match rhs {
+        SymExpr::Const(1) if remainder => SymExpr::Const(0),
+        SymExpr::Const(1) => lhs,
+        SymExpr::Const(d) if remainder => SymExpr::Mod(Box::new(lhs), d),
+        SymExpr::Const(d) => SymExpr::FloorDiv(Box::new(lhs), d),
+        _ if remainder => SymExpr::SymMod(Box::new(lhs), Box::new(rhs)),
+        _ => SymExpr::SymDiv(Box::new(lhs), Box::new(rhs)),
+    }
 }
 
 pub fn parse_llvm_to_cfg(
@@ -335,6 +384,7 @@ pub fn parse_llvm_to_cfg(
 
     let mut unbound_scalar_dims = priority_dims.clone();
     let mut sig_arg_count = 0usize;
+    let mut abi_bindings: Vec<AbiParamBinding> = Vec::new();
 
     for ln in &lines {
         if ln.starts_with("define ") {
@@ -347,7 +397,7 @@ pub fn parse_llvm_to_cfg(
                         sig_arg_count = sig_args.len();
                         let has_explicit_gm_as = sig_args
                             .iter()
-                            .any(|(ty_s, _)| extract_addrspace(ty_s, -1) == 1);
+                            .any(|(ty_s, _)| extract_addrspace(ty_s, -1) == Ok(1));
                         let mut used_tensors = BTreeSet::new();
                         let mut used_dims = BTreeSet::new();
                         let mut used_scalars = BTreeSet::new();
@@ -365,7 +415,10 @@ pub fn parse_llvm_to_cfg(
                         let rem_tensors: Vec<String> = contract
                             .tensor_order
                             .iter()
-                            .filter(|t| !used_tensors.contains(*t))
+                            .filter(|t| {
+                                !used_tensors.contains(*t)
+                                    && contract.tensors[*t].param_index.is_none()
+                            })
                             .cloned()
                             .collect();
                         let rem_dims: Vec<String> = priority_dims
@@ -385,40 +438,94 @@ pub fn parse_llvm_to_cfg(
                         let mut d_idx = 0usize;
                         let mut s_idx = 0usize;
 
-                        for (ty_s, val_s) in &sig_args {
+                        for (arg_idx, (ty_s, val_s)) in sig_args.iter().enumerate() {
                             let clean = val_s.trim_start_matches('%');
                             let is_ptr = ty_s.contains("ptr") || ty_s.contains('*');
-                            let explicit_as = extract_addrspace(ty_s, -1);
+                            let explicit_as = extract_addrspace(ty_s, -1)?;
+                            let explicit_ptr = contract
+                                .tensors
+                                .values()
+                                .any(|tb| tb.param_index == Some(arg_idx));
                             let is_unqualified_extra_ptr = is_ptr
+                                && !explicit_ptr
                                 && explicit_as == -1
                                 && !contract.tensors.contains_key(clean)
                                 && (has_explicit_gm_as || t_idx >= rem_tensors.len());
                             let is_struct_ptr = is_ptr
+                                && !explicit_ptr
                                 && (ty_s.contains("%struct.")
                                     || (clean.contains("tiling")
                                         && !contract.tensors.contains_key(clean))
                                     || is_unqualified_extra_ptr);
                             if is_struct_ptr {
                                 struct_ptr_bases.insert(val_s.clone(), clean.to_string());
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: arg_idx,
+                                    param_symbol: val_s.clone(),
+                                    byte_offset: 0,
+                                    byte_width: 8,
+                                    ir_type: ty_s.clone(),
+                                    binding_kind: "struct_ptr".to_string(),
+                                    contract_target: clean.to_string(),
+                                    access: None,
+                                    binding_source: "struct_base".to_string(),
+                                });
                                 continue;
                             }
                             if is_ptr {
-                                let as_id = extract_addrspace(ty_s, 1);
-                                let space = addrspace_name(as_id).to_string();
+                                let as_id = extract_addrspace(ty_s, 1)?;
+                                let space = addrspace_name(as_id)?.to_string();
                                 if space == "gm" {
-                                    let t_name = if contract.tensors.contains_key(clean) {
-                                        clean.to_string()
+                                    let explicit_t = contract
+                                        .tensor_order
+                                        .iter()
+                                        .find(|tn| {
+                                            contract
+                                                .tensors
+                                                .get(*tn)
+                                                .is_some_and(|tb| tb.param_index == Some(arg_idx))
+                                        })
+                                        .cloned();
+                                    let (t_name, b_src) = if let Some(exp_tn) = explicit_t {
+                                        (exp_tn, "explicit_index")
+                                    } else if contract
+                                        .tensors
+                                        .get(clean)
+                                        .is_some_and(|tb| tb.param_index.is_none())
+                                    {
+                                        (clean.to_string(), "name_match")
                                     } else if t_idx < rem_tensors.len() {
                                         let chosen = rem_tensors[t_idx].clone();
                                         t_idx += 1;
-                                        chosen
+                                        (chosen, "positional_order")
                                     } else {
-                                        clean.to_string()
+                                        (clean.to_string(), "unbound")
                                     };
-                                    let eb = match contract.tensors.get(&t_name) {
-                                        Some(tb) => tb.elem_bytes,
-                                        None => llvm_elem_bytes(ty_s),
+                                    if contract.abi_mode == Some(AbiBindingMode::StrictExplicit)
+                                        && b_src == "positional_order"
+                                    {
+                                        entry_inits.push(CfgInst::UnsupportedEffect {
+                                            reason: format!(
+                                                "Strict explicit ABI mode rejects positional tensor binding for '{}'",
+                                                val_s
+                                            ),
+                                        });
+                                    }
+                                    let (eb, acc_opt) = match contract.tensors.get(&t_name) {
+                                        Some(tb) => (tb.elem_bytes, Some(tb.access.clone())),
+                                        None => (llvm_pointee_bytes(ty_s)?, None),
                                     };
+                                    abi_bindings.push(AbiParamBinding {
+                                        param_index: arg_idx,
+                                        param_symbol: val_s.clone(),
+                                        byte_offset: 0,
+                                        byte_width: 8,
+                                        ir_type: ty_s.clone(),
+                                        binding_kind: "tensor_ptr".to_string(),
+                                        contract_target: t_name.clone(),
+                                        access: acc_opt,
+                                        binding_source: b_src.to_string(),
+                                    });
                                     let pi = PtrInfo {
                                         space,
                                         buffer: t_name,
@@ -433,10 +540,22 @@ pub fn parse_llvm_to_cfg(
                                         uses: Vec::new(),
                                     });
                                 } else {
-                                    let eb = llvm_elem_bytes(ty_s);
+                                    let eb = llvm_pointee_bytes(ty_s)?;
+                                    let buf_nm = format!("{}_arg_{}", space, clean);
+                                    abi_bindings.push(AbiParamBinding {
+                                        param_index: arg_idx,
+                                        param_symbol: val_s.clone(),
+                                        byte_offset: 0,
+                                        byte_width: 8,
+                                        ir_type: ty_s.clone(),
+                                        binding_kind: "sram_ptr".to_string(),
+                                        contract_target: buf_nm.clone(),
+                                        access: None,
+                                        binding_source: "addrspace".to_string(),
+                                    });
                                     let pi = PtrInfo {
                                         space: space.clone(),
-                                        buffer: format!("{}_arg_{}", space, clean),
+                                        buffer: buf_nm,
                                         byte_offset: SymExpr::Const(0),
                                         byte_len: None,
                                         elem_bytes: eb,
@@ -451,12 +570,34 @@ pub fn parse_llvm_to_cfg(
                             } else if contract.dims.contains_key(clean) {
                                 let d_name = clean.to_string();
                                 unbound_scalar_dims.retain(|x| x != &d_name);
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: arg_idx,
+                                    param_symbol: val_s.clone(),
+                                    byte_offset: 0,
+                                    byte_width: llvm_elem_bytes(ty_s)?,
+                                    ir_type: ty_s.clone(),
+                                    binding_kind: "dim_scalar".to_string(),
+                                    contract_target: d_name.clone(),
+                                    access: None,
+                                    binding_source: "name_match".to_string(),
+                                });
                                 entry_inits.push(CfgInst::AssignSym {
                                     dst: val_s.clone(),
                                     expr: SymExpr::Var(d_name),
                                     uses: Vec::new(),
                                 });
                             } else if let Some(sb) = contract.scalar_bindings.get(clean) {
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: arg_idx,
+                                    param_symbol: val_s.clone(),
+                                    byte_offset: 0,
+                                    byte_width: llvm_elem_bytes(ty_s)?,
+                                    ir_type: ty_s.clone(),
+                                    binding_kind: "scalar_binding".to_string(),
+                                    contract_target: clean.to_string(),
+                                    access: None,
+                                    binding_source: "name_match".to_string(),
+                                });
                                 let bound_e = match kverify_ir::expr::parse_contract_expr(&sb.expr)
                                 {
                                     Ok(SymExpr::Const(c)) => SymExpr::Const(c),
@@ -471,6 +612,25 @@ pub fn parse_llvm_to_cfg(
                                 let chosen = rem_dims[d_idx].clone();
                                 d_idx += 1;
                                 unbound_scalar_dims.retain(|x| x != &chosen);
+                                if contract.abi_mode == Some(AbiBindingMode::StrictExplicit) {
+                                    entry_inits.push(CfgInst::UnsupportedEffect {
+                                        reason: format!(
+                                            "Strict explicit ABI mode rejects positional scalar binding for '{}'",
+                                            val_s
+                                        ),
+                                    });
+                                }
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: arg_idx,
+                                    param_symbol: val_s.clone(),
+                                    byte_offset: 0,
+                                    byte_width: llvm_elem_bytes(ty_s)?,
+                                    ir_type: ty_s.clone(),
+                                    binding_kind: "dim_scalar".to_string(),
+                                    contract_target: chosen.clone(),
+                                    access: None,
+                                    binding_source: "positional_order".to_string(),
+                                });
                                 entry_inits.push(CfgInst::AssignSym {
                                     dst: val_s.clone(),
                                     expr: SymExpr::Var(chosen),
@@ -479,6 +639,25 @@ pub fn parse_llvm_to_cfg(
                             } else if s_idx < rem_scalars.len() {
                                 let sc = rem_scalars[s_idx].clone();
                                 s_idx += 1;
+                                if contract.abi_mode == Some(AbiBindingMode::StrictExplicit) {
+                                    entry_inits.push(CfgInst::UnsupportedEffect {
+                                        reason: format!(
+                                            "Strict explicit ABI mode rejects positional scalar binding for '{}'",
+                                            val_s
+                                        ),
+                                    });
+                                }
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: arg_idx,
+                                    param_symbol: val_s.clone(),
+                                    byte_offset: 0,
+                                    byte_width: llvm_elem_bytes(ty_s)?,
+                                    ir_type: ty_s.clone(),
+                                    binding_kind: "scalar_binding".to_string(),
+                                    contract_target: sc.clone(),
+                                    access: None,
+                                    binding_source: "positional_order".to_string(),
+                                });
                                 let bound_e =
                                     match contract.scalar_bindings.get(&sc).and_then(|sb| {
                                         kverify_ir::expr::parse_contract_expr(&sb.expr).ok()
@@ -492,6 +671,17 @@ pub fn parse_llvm_to_cfg(
                                     uses: Vec::new(),
                                 });
                             } else {
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: arg_idx,
+                                    param_symbol: val_s.clone(),
+                                    byte_offset: 0,
+                                    byte_width: llvm_elem_bytes(ty_s)?,
+                                    ir_type: ty_s.clone(),
+                                    binding_kind: "unbound_scalar".to_string(),
+                                    contract_target: String::new(),
+                                    access: None,
+                                    binding_source: "unbound".to_string(),
+                                });
                                 entry_inits.push(CfgInst::AssignSym {
                                     dst: val_s.clone(),
                                     expr: SymExpr::UnknownVal(format!(
@@ -527,6 +717,9 @@ pub fn parse_llvm_to_cfg(
         }
         if !in_body {
             continue;
+        }
+        for (offset, _) in ln.match_indices("addrspace(") {
+            extract_addrspace(&ln[offset..], 0)?;
         }
         if ln == "}" {
             if !cur_stmts.is_empty() || raw_blocks.is_empty() {
@@ -571,9 +764,10 @@ pub fn parse_llvm_to_cfg(
         if let Some(last) = stmts.last() {
             if last.starts_with("br label ") {
                 let tgt_str = last["br label ".len()..].trim().trim_start_matches('%');
-                if let Some(&tid) = label_to_id.get(tgt_str) {
-                    blocks[idx].term = Terminator::Jump(tid);
-                }
+                let tid = *label_to_id
+                    .get(tgt_str)
+                    .ok_or_else(|| format!("Unknown LLVM branch target '{tgt_str}'"))?;
+                blocks[idx].term = Terminator::Jump(tid);
             } else if last.starts_with("br i1 ") {
                 let parts = split_top_commas(&last["br i1 ".len()..]);
                 if parts.len() >= 3 {
@@ -588,14 +782,12 @@ pub fn parse_llvm_to_cfg(
                         .trim_start_matches("label")
                         .trim()
                         .trim_start_matches('%');
-                    let tid = match label_to_id.get(t_str) {
-                        Some(&id) => id,
-                        None => idx,
-                    };
-                    let fid = match label_to_id.get(f_str) {
-                        Some(&id) => id,
-                        None => idx,
-                    };
+                    let tid = *label_to_id
+                        .get(t_str)
+                        .ok_or_else(|| format!("Unknown LLVM branch target '{t_str}'"))?;
+                    let fid = *label_to_id
+                        .get(f_str)
+                        .ok_or_else(|| format!("Unknown LLVM branch target '{f_str}'"))?;
                     let (creg, cexpr) = if cond_tok == "true" {
                         (None, BoolExpr::Lit(true))
                     } else if cond_tok == "false" {
@@ -646,10 +838,9 @@ pub fn parse_llvm_to_cfg(
                         if let Some(comma) = pair_str.find(',') {
                             let val_tok = pair_str[..comma].trim().to_string();
                             let lbl_tok = pair_str[comma + 1..].trim().trim_start_matches('%');
-                            let pred_id = match label_to_id.get(lbl_tok) {
-                                Some(&pid) => pid,
-                                None => 0,
-                            };
+                            let pred_id = *label_to_id.get(lbl_tok).ok_or_else(|| {
+                                format!("Unknown LLVM phi predecessor '{lbl_tok}'")
+                            })?;
                             incoming.push((pred_id, val_tok));
                         }
                         scan = &after_open[close_b + 1..];
@@ -722,6 +913,8 @@ pub fn parse_llvm_to_cfg(
                     || rhs.starts_with("fptrunc ")
                     || rhs.starts_with("sitofp ")
                     || rhs.starts_with("uitofp ")
+                    || rhs.starts_with("fptosi ")
+                    || rhs.starts_with("fptoui ")
                 {
                     let mut uses = Vec::new();
                     for tk in rhs.split(|c: char| c.is_ascii_whitespace() || c == ',') {
@@ -730,45 +923,116 @@ pub fn parse_llvm_to_cfg(
                         }
                     }
                     let mnem_l = rhs.split_whitespace().next().map_or("fp", |v| v);
-                    if matches!(mnem_l, "fadd" | "fsub" | "fmul" | "fdiv") {
-                        let c_parts = split_top_commas(rhs);
-                        if c_parts.len() >= 2 {
-                            let a_tok = c_parts[0].split_whitespace().last().map_or("0.0", |v| v);
-                            let b_tok = c_parts[1].trim();
-                            let av = if a_tok.starts_with('%') {
-                                ValueExpr::Var(a_tok.to_string())
-                            } else {
-                                ValueExpr::Const(a_tok.to_string())
-                            };
-                            let bv = if b_tok.starts_with('%') {
-                                ValueExpr::Var(b_tok.to_string())
-                            } else {
-                                ValueExpr::Const(b_tok.to_string())
-                            };
-                            let op_tag = match mnem_l {
-                                "fadd" => "add",
-                                "fsub" => "sub",
-                                "fmul" => "mul",
-                                _ => "div",
-                            };
+                    if matches!(mnem_l, "fpext" | "fptrunc") {
+                        let parts = rhs.split_whitespace().collect::<Vec<_>>();
+                        let op = match parts.as_slice() {
+                            ["fpext", "half", _, "to", "float"] => "ext_f16",
+                            ["fpext", "bfloat", _, "to", "float"] => "ext_bf16",
+                            ["fptrunc", "float", _, "to", "half"] => "cvt_f16",
+                            ["fptrunc", "float", _, "to", "bfloat"] => "cvt_bf16",
+                            _ => "unknown_conversion",
+                        };
+                        if let Some(v) = parts.get(2).filter(|v| v.starts_with('%')) {
                             bb_insts.push(CfgInst::AssignVal {
                                 dst: lhs,
-                                val: ValueExpr::Binary {
-                                    op: op_tag.to_string(),
-                                    lhs: Box::new(av),
-                                    rhs: Box::new(bv),
-                                    commutative: op_tag == "add" || op_tag == "mul",
-                                },
+                                val: ValueExpr::Var((*v).into()).unary(op),
                                 uses,
                             });
                             continue;
                         }
-                    } else if mnem_l == "fneg" {
-                        let a_tok = rhs.split_whitespace().last().map_or("0.0", |v| v);
+                    }
+                    if !rhs.split_whitespace().any(|t| t == "float") {
+                        bb_insts.push(CfgInst::UnsupportedEffect {
+                            reason: format!("Unsupported precision {rhs}"),
+                        });
+                        continue;
+                    }
+                    if matches!(mnem_l, "fadd" | "fsub" | "fmul" | "fdiv") {
+                        let c_parts = split_top_commas(rhs);
+                        if c_parts.len() != 2 {
+                            return Err(format!("Malformed floating binary instruction '{rhs}'"));
+                        }
+                        let head_toks: Vec<&str> = c_parts[0].split_whitespace().collect();
+                        let Some(ty_pos) = head_toks.iter().rposition(|t| *t == "float") else {
+                            return Err(format!(
+                                "Missing float type token in binary instruction '{rhs}'"
+                            ));
+                        };
+                        if ty_pos + 1 >= head_toks.len() {
+                            return Err(format!(
+                                "Missing left floating operand in instruction '{rhs}'"
+                            ));
+                        }
+                        let a_tok = head_toks[ty_pos + 1].trim();
+                        let b_tok = c_parts[1].trim();
+                        let valid_fp_tok = |tok: &str| {
+                            tok.starts_with('%')
+                                || tok.starts_with("0x")
+                                || tok.starts_with("-0x")
+                                || tok.parse::<f64>().is_ok()
+                        };
+                        if a_tok.is_empty()
+                            || b_tok.is_empty()
+                            || !valid_fp_tok(a_tok)
+                            || !valid_fp_tok(b_tok)
+                        {
+                            return Err(format!(
+                                "Invalid floating binary operand in instruction '{rhs}'"
+                            ));
+                        }
                         let av = if a_tok.starts_with('%') {
                             ValueExpr::Var(a_tok.to_string())
                         } else {
-                            ValueExpr::Const(a_tok.to_string())
+                            ValueExpr::F32(a_tok.to_string())
+                        };
+                        let bv = if b_tok.starts_with('%') {
+                            ValueExpr::Var(b_tok.to_string())
+                        } else {
+                            ValueExpr::F32(b_tok.to_string())
+                        };
+                        let op_tag = match mnem_l {
+                            "fadd" => "add",
+                            "fsub" => "sub",
+                            "fmul" => "mul",
+                            _ => "div",
+                        };
+                        bb_insts.push(CfgInst::AssignVal {
+                            dst: lhs,
+                            val: ValueExpr::Binary {
+                                op: op_tag.to_string(),
+                                lhs: Box::new(av),
+                                rhs: Box::new(bv),
+                                commutative: op_tag == "add" || op_tag == "mul",
+                            },
+                            uses,
+                        });
+                        continue;
+                    } else if mnem_l == "fneg" {
+                        let toks: Vec<&str> = rhs.split_whitespace().collect();
+                        let Some(ty_pos) = toks.iter().rposition(|t| *t == "float") else {
+                            return Err(format!(
+                                "Missing float type token in fneg instruction '{rhs}'"
+                            ));
+                        };
+                        if ty_pos + 1 >= toks.len() {
+                            return Err(format!(
+                                "Missing floating operand in fneg instruction '{rhs}'"
+                            ));
+                        }
+                        let a_tok = toks[ty_pos + 1].trim();
+                        let valid_a = a_tok.starts_with('%')
+                            || a_tok.starts_with("0x")
+                            || a_tok.starts_with("-0x")
+                            || a_tok.parse::<f64>().is_ok();
+                        if a_tok.is_empty() || !valid_a {
+                            return Err(format!(
+                                "Invalid floating operand in fneg instruction '{rhs}'"
+                            ));
+                        }
+                        let av = if a_tok.starts_with('%') {
+                            ValueExpr::Var(a_tok.to_string())
+                        } else {
+                            ValueExpr::F32(a_tok.to_string())
                         };
                         bb_insts.push(CfgInst::AssignVal {
                             dst: lhs,
@@ -781,16 +1045,19 @@ pub fn parse_llvm_to_cfg(
                         continue;
                     } else if mnem_l == "sitofp" || mnem_l == "uitofp" {
                         if let Some(to_pos) = rhs.find(" to ") {
-                            let src_tok =
-                                rhs[..to_pos].split_whitespace().last().map_or("0", |v| v);
-                            let se = if let Ok(iv) = src_tok.parse::<i64>() {
-                                SymExpr::Const(iv)
-                            } else {
-                                SymExpr::Var(src_tok.to_string())
+                            let parts = rhs[..to_pos].split_whitespace().collect::<Vec<_>>();
+                            let [_, ty, src_tok] = parts.as_slice() else {
+                                return Err(format!("Unsupported integer conversion {rhs}"));
                             };
+                            let bits = ty
+                                .strip_prefix('i')
+                                .and_then(|x| x.parse::<u32>().ok())
+                                .filter(|b| matches!(b, 1 | 8 | 16 | 32 | 64))
+                                .ok_or_else(|| format!("Invalid source type {ty}"))?;
+                            let se = parse_llvm_sym_tok(src_tok, contract, &mut uses);
                             bb_insts.push(CfgInst::AssignVal {
                                 dst: lhs,
-                                val: ValueExpr::FromInt(se),
+                                val: ValueExpr::int_to_f32(se, bits, mnem_l == "sitofp"),
                                 uses,
                             });
                             continue;
@@ -816,8 +1083,8 @@ pub fn parse_llvm_to_cfg(
                                 struct_ptr_bases.insert(lhs, base_name);
                                 continue;
                             }
-                            let as_id = extract_addrspace(dst_ty, 2);
-                            let space = addrspace_name(as_id).to_string();
+                            let as_id = extract_addrspace(dst_ty, 2)?;
+                            let space = addrspace_name(as_id)?.to_string();
                             if let Some(sp) = ptr_env.get(src_tok).cloned() {
                                 let np = PtrInfo {
                                     space,
@@ -840,7 +1107,7 @@ pub fn parse_llvm_to_cfg(
                                     buffer: format!("{}_raw", space),
                                     byte_offset: off_e,
                                     byte_len: None,
-                                    elem_bytes: llvm_elem_bytes(dst_ty),
+                                    elem_bytes: llvm_pointee_bytes(dst_ty)?,
                                 };
                                 ptr_env.insert(lhs.clone(), np.clone());
                                 bb_insts.push(CfgInst::AssignPtr {
@@ -861,6 +1128,9 @@ pub fn parse_llvm_to_cfg(
                             .trim_start_matches("getelementptr")
                             .trim()
                             .trim_start_matches("inbounds")
+                            .trim()
+                            .trim_start_matches("nuw")
+                            .trim_start_matches("nusw")
                             .trim();
                         let base_tok = g_parts[1]
                             .split_whitespace()
@@ -874,11 +1144,13 @@ pub fn parse_llvm_to_cfg(
                                 || base_tok.trim_start_matches('%').to_string(),
                                 |v| v,
                             );
-                            let last_idx_tok = g_parts[g_parts.len() - 1]
+                            let raw_idx = g_parts[g_parts.len() - 1]
                                 .split_whitespace()
                                 .last()
-                                .map_or("0", |v| v);
-                            let raw_idx = last_idx_tok.parse::<usize>().map_or(0, |v| v);
+                                .and_then(|idx| idx.parse::<usize>().ok())
+                                .ok_or_else(|| {
+                                    format!("Invalid LLVM structure field index in '{ln}'")
+                                })?;
                             let (field_idx, byte_off) = if first_seg == "i8" {
                                 (raw_idx / 8, Some(raw_idx))
                             } else {
@@ -887,23 +1159,20 @@ pub fn parse_llvm_to_cfg(
                             struct_field_geps.insert(lhs, (base_name, field_idx, byte_off));
                             continue;
                         }
-                        let eb = llvm_elem_bytes(first_seg);
-                        let idx_tok = g_parts[2].split_whitespace().last().map_or("0", |v| v);
+                        let eb = llvm_elem_bytes(first_seg)?;
+                        let idx_tok = g_parts[2]
+                            .split_whitespace()
+                            .last()
+                            .ok_or_else(|| format!("Missing LLVM GEP index in '{ln}'"))?;
                         let mut uses = Vec::new();
                         if base_tok.starts_with('%') {
                             uses.push(base_tok.to_string());
                         }
                         let idx_e = parse_llvm_sym_tok(idx_tok, contract, &mut uses);
-                        let base_p = match ptr_env.get(base_tok) {
-                            Some(bp) => bp.clone(),
-                            None => PtrInfo {
-                                space: "gm".to_string(),
-                                buffer: base_tok.trim_start_matches('%').to_string(),
-                                byte_offset: SymExpr::Const(0),
-                                byte_len: None,
-                                elem_bytes: eb,
-                            },
-                        };
+                        let base_p = ptr_env
+                            .get(base_tok)
+                            .cloned()
+                            .ok_or_else(|| format!("Unresolved LLVM GEP base '{base_tok}'"))?;
                         let np = PtrInfo {
                             space: base_p.space,
                             buffer: base_p.buffer,
@@ -964,9 +1233,16 @@ pub fn parse_llvm_to_cfg(
                                 inst_guard: BoolExpr::Lit(true),
                                 uses: uses.clone(),
                             });
+                            let cast_expr = if is_trunc {
+                                SymExpr::trunc_bits(se, bits)
+                            } else if signed {
+                                SymExpr::sign_ext(se, bits)
+                            } else {
+                                SymExpr::zero_ext(se, bits)
+                            };
                             bb_insts.push(CfgInst::AssignSym {
                                 dst: lhs,
-                                expr: se,
+                                expr: cast_expr,
                                 uses,
                             });
                         }
@@ -1036,34 +1312,52 @@ pub fn parse_llvm_to_cfg(
                             let mut uses = Vec::new();
                             let ea = parse_llvm_sym_tok(a_tok, contract, &mut uses);
                             let eb = parse_llvm_sym_tok(b_tok, contract, &mut uses);
+                            let bits = AbiIntType::parse(left_toks[left_toks.len() - 2], ln)?.bits;
+                            if left_toks.contains(&"exact") || left_toks.contains(&"disjoint") {
+                                bb_insts.push(CfgInst::UnsupportedEffect {
+                                    reason: format!("Unproved LLVM instruction modifier in '{ln}'"),
+                                });
+                            }
                             let expr = match op_k {
-                                "add" | "or" => SymExpr::add(ea, eb),
-                                "sub" => SymExpr::sub(ea, eb),
-                                "mul" => SymExpr::mul(ea, eb),
-                                "and" => SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
-                                "xor" => SymExpr::BitXor(Box::new(ea), Box::new(eb)),
+                                "add" => SymExpr::sign_ext(SymExpr::add(ea, eb), bits),
+                                "sub" => SymExpr::sign_ext(SymExpr::sub(ea, eb), bits),
+                                "mul" => SymExpr::sign_ext(SymExpr::mul(ea, eb), bits),
+                                "or" => SymExpr::sign_ext(
+                                    SymExpr::BitOr(Box::new(ea), Box::new(eb)),
+                                    bits,
+                                ),
+                                "and" => SymExpr::sign_ext(
+                                    SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
+                                    bits,
+                                ),
+                                "xor" => SymExpr::sign_ext(
+                                    SymExpr::BitXor(Box::new(ea), Box::new(eb)),
+                                    bits,
+                                ),
                                 "shl" => match eb {
-                                    SymExpr::Const(sh) if sh >= 0 && sh < 63 => {
-                                        SymExpr::mul(ea, SymExpr::Const(1i64 << sh))
+                                    SymExpr::Const(sh) if (0..i64::from(bits)).contains(&sh) => {
+                                        SymExpr::sign_ext(
+                                            SymExpr::mul(ea, SymExpr::Const(1i64 << sh)),
+                                            bits,
+                                        )
                                     }
                                     _ => SymExpr::UnknownVal(ln.clone()),
                                 },
-                                "lshr" | "ashr" => match eb {
-                                    SymExpr::Const(sh) if sh >= 0 && sh < 63 => {
-                                        SymExpr::FloorDiv(Box::new(ea), 1i64 << sh)
-                                    }
-                                    _ => SymExpr::UnknownVal(ln.clone()),
-                                },
-                                "sdiv" | "udiv" => match eb {
-                                    SymExpr::Const(d) if d > 0 => {
-                                        SymExpr::FloorDiv(Box::new(ea), d)
-                                    }
-                                    _ => SymExpr::UnknownVal(ln.clone()),
-                                },
-                                "srem" | "urem" => match eb {
-                                    SymExpr::Const(d) if d > 0 => SymExpr::Mod(Box::new(ea), d),
-                                    _ => SymExpr::UnknownVal(ln.clone()),
-                                },
+                                "lshr" | "ashr" => {
+                                    SymExpr::shift_right(ea, eb, bits, op_k == "ashr")
+                                }
+                                "sdiv" | "udiv" | "srem" | "urem" => lower_divmod(
+                                    &mut bb_insts,
+                                    format!("llvm:{op_k}:{lhs}"),
+                                    &uses,
+                                    AbiIntType {
+                                        bits,
+                                        signed: op_k.starts_with('s'),
+                                    },
+                                    ea,
+                                    eb,
+                                    op_k.ends_with("rem"),
+                                ),
                                 _ => SymExpr::UnknownVal(ln.clone()),
                             };
                             bb_insts.push(CfgInst::AssignSym {
@@ -1086,14 +1380,17 @@ pub fn parse_llvm_to_cfg(
                             let mut uses = Vec::new();
                             let ea = parse_llvm_sym_tok(a_tok, contract, &mut uses);
                             let eb = parse_llvm_sym_tok(b_tok, contract, &mut uses);
-                            let bexpr = match CmpOp::from_token(pred_k) {
-                                Ok(op) => BoolExpr::Cmp {
-                                    op,
-                                    lhs: Box::new(ea),
-                                    rhs: Box::new(eb),
-                                },
-                                Err(_) => BoolExpr::UnknownPred(ln.clone()),
+                            let bits = AbiIntType::parse(left_toks[left_toks.len() - 2], ln)?.bits;
+                            let cast = if pred_k.starts_with('u') {
+                                SymExpr::trunc_bits
+                            } else {
+                                SymExpr::sign_ext
                             };
+                            let bexpr = BoolExpr::cmp(
+                                CmpOp::from_token(pred_k)?,
+                                cast(ea, bits),
+                                cast(eb, bits),
+                            );
                             bb_insts.push(CfgInst::AssignBool {
                                 dst: lhs,
                                 expr: bexpr,
@@ -1115,8 +1412,8 @@ pub fn parse_llvm_to_cfg(
                             let clean_lhs = lhs.trim_start_matches('%');
                             let mut cands = Vec::new();
                             if let Some(boff) = byte_off {
-                                cands.push(format!("{}+{}", base_name, boff));
-                                let generic_off = format!("tiling+{}", boff);
+                                cands.push(format!("{}_byte_{}", base_name, boff));
+                                let generic_off = format!("tiling_byte_{}", boff);
                                 if !cands.contains(&generic_off) {
                                     cands.push(generic_off);
                                 }
@@ -1165,8 +1462,8 @@ pub fn parse_llvm_to_cfg(
                         if let Some(base_name) = struct_ptr_bases.get(p_reg).cloned() {
                             let clean_lhs = lhs.trim_start_matches('%');
                             let cands = [
-                                format!("{}+0", base_name),
-                                "tiling+0".to_string(),
+                                format!("{}_byte_0", base_name),
+                                "tiling_byte_0".to_string(),
                                 format!("{}.0", base_name),
                                 "tiling.0".to_string(),
                                 clean_lhs.to_string(),
@@ -1205,7 +1502,7 @@ pub fn parse_llvm_to_cfg(
                                 });
                             }
                             Some(pi) => {
-                                let eb = llvm_elem_bytes(el_ty);
+                                let eb = llvm_elem_bytes(el_ty)?;
                                 op_counter += 1;
                                 units_used.insert("PIPE_S".to_string());
                                 bb_insts.push(CfgInst::MemAccess {
@@ -1232,17 +1529,19 @@ pub fn parse_llvm_to_cfg(
                                     uses: vec![p_reg.to_string()],
                                     val_uses: Vec::new(),
                                 });
-                                let has_idx_dom = contract
-                                    .tensors
-                                    .get(&pi.buffer)
-                                    .and_then(|t| t.index_domain.as_ref())
-                                    .is_some();
-                                if has_idx_dom {
+                                if el_ty.starts_with('i')
+                                    && contract
+                                        .tensors
+                                        .get(&pi.buffer)
+                                        .is_some_and(|t| t.access != "write_only")
+                                {
                                     bb_insts.push(CfgInst::AssignSym {
                                         dst: lhs,
                                         expr: SymExpr::UninterpretedLoad {
                                             tensor: pi.buffer,
                                             index: Box::new(pi.byte_offset),
+                                            bits: if el_ty == "i1" { 1 } else { (eb * 8) as u8 },
+                                            signed: el_ty != "i1",
                                         },
                                         uses: vec![p_reg.to_string()],
                                     });
@@ -1252,7 +1551,8 @@ pub fn parse_llvm_to_cfg(
                                         val: ValueExpr::Input {
                                             tensor: pi.buffer,
                                             byte_offset: pi.byte_offset,
-                                        },
+                                        }
+                                        .extend_input(el_ty),
                                         uses: vec![p_reg.to_string()],
                                     });
                                 }
@@ -1285,14 +1585,22 @@ pub fn parse_llvm_to_cfg(
                         if fn_name.starts_with("llvm.fmuladd.")
                             || fn_name.starts_with("llvm.fma.")
                             || fn_name.starts_with("llvm.fabs.")
+                            || fn_name.starts_with("llvm.exp10.")
                             || fn_name.starts_with("llvm.exp2.")
                             || fn_name.starts_with("llvm.exp.")
                             || fn_name.starts_with("llvm.log.")
+                            || fn_name.starts_with("llvm.log10.")
                             || fn_name.starts_with("llvm.log2.")
                             || fn_name.starts_with("llvm.sqrt.")
                             || fn_name.starts_with("llvm.maxnum.")
                             || fn_name.starts_with("llvm.minnum.")
                         {
+                            if !fn_name.ends_with(".f32") {
+                                bb_insts.push(CfgInst::UnsupportedEffect {
+                                    reason: format!("Unsupported intrinsic format {fn_name}"),
+                                });
+                                continue;
+                            }
                             let args = parse_call_args(&raw_args);
                             let vals: Vec<String> = args.into_iter().map(|(_, v)| v).collect();
                             let uses: Vec<String> = vals
@@ -1304,7 +1612,7 @@ pub fn parse_llvm_to_cfg(
                                 if s.starts_with('%') {
                                     ValueExpr::Var(s.to_string())
                                 } else {
-                                    ValueExpr::Const(s.to_string())
+                                    ValueExpr::F32(s.to_string())
                                 }
                             };
                             if (fn_name.starts_with("llvm.fmuladd.")
@@ -1314,15 +1622,15 @@ pub fn parse_llvm_to_cfg(
                                 bb_insts.push(CfgInst::AssignVal {
                                     dst: lhs,
                                     val: ValueExpr::Binary {
-                                        op: "add".to_string(),
+                                        op: "fma".to_string(),
                                         lhs: Box::new(ValueExpr::Binary {
-                                            op: "mul".to_string(),
+                                            op: "fma_pair".to_string(),
                                             lhs: Box::new(mk_v(&vals[0])),
                                             rhs: Box::new(mk_v(&vals[1])),
                                             commutative: true,
                                         }),
                                         rhs: Box::new(mk_v(&vals[2])),
-                                        commutative: true,
+                                        commutative: false,
                                     },
                                     uses,
                                 });
@@ -1348,9 +1656,17 @@ pub fn parse_llvm_to_cfg(
                             } else if !vals.is_empty() {
                                 let u_tag = if fn_name.starts_with("llvm.fabs.") {
                                     "abs"
-                                } else if fn_name.starts_with("llvm.exp") {
+                                } else if fn_name.starts_with("llvm.exp10.") {
+                                    "exp10"
+                                } else if fn_name.starts_with("llvm.exp2.") {
+                                    "exp2"
+                                } else if fn_name.starts_with("llvm.exp.") {
                                     "exp"
-                                } else if fn_name.starts_with("llvm.log") {
+                                } else if fn_name.starts_with("llvm.log10.") {
+                                    "log10"
+                                } else if fn_name.starts_with("llvm.log2.") {
+                                    "log2"
+                                } else if fn_name.starts_with("llvm.log.") {
                                     "ln"
                                 } else {
                                     "sqrt"
@@ -1391,15 +1707,51 @@ pub fn parse_llvm_to_cfg(
                                 });
                             }
                             Some(pi) => {
-                                let eb = llvm_elem_bytes(el_ty);
+                                let eb = llvm_elem_bytes(el_ty)?;
                                 op_counter += 1;
                                 units_used.insert("PIPE_S".to_string());
                                 let mut uses = vec![p_reg.to_string()];
                                 let v_e = if v_reg.starts_with('%') {
                                     uses.push(v_reg.to_string());
-                                    Some(ValueExpr::Var(v_reg.to_string()))
+                                    let v = ValueExpr::Var(v_reg.to_string());
+                                    Some(if el_ty == "float" {
+                                        v
+                                    } else {
+                                        v.unary(&format!("store_{el_ty}"))
+                                    })
+                                } else if let Some(bits) = el_ty.strip_prefix('i') {
+                                    Some(ValueExpr::integer_literal(
+                                        v_reg,
+                                        bits.parse().map_err(|_| "Invalid store width")?,
+                                    )?)
+                                } else if el_ty == "float" {
+                                    Some(ValueExpr::F32(v_reg.to_owned()))
                                 } else {
-                                    Some(ValueExpr::Const(v_reg.to_string()))
+                                    let (prefix, ty) = match el_ty {
+                                        "half" => ("0xH", "F16"),
+                                        "bfloat" => ("0xR", "BF16"),
+                                        "double" => ("0x", "F64"),
+                                        _ => return Err(format!("Invalid type {el_ty}")),
+                                    };
+                                    let value = if let Some(raw) = v_reg.strip_prefix(prefix) {
+                                        u64::from_str_radix(raw, 16)
+                                            .map_err(|_| "Invalid floating literal")?
+                                    } else if ty == "F64" {
+                                        v_reg
+                                            .parse::<f64>()
+                                            .map_err(|_| "Invalid double")?
+                                            .to_bits()
+                                    } else {
+                                        bb_insts.push(CfgInst::UnsupportedEffect {
+                                            reason: format!("Unsupported {el_ty} literal {v_reg}"),
+                                        });
+                                        continue;
+                                    };
+                                    Some(ValueExpr::Bits {
+                                        ty: ty.into(),
+                                        width: (eb * 8) as u32,
+                                        value,
+                                    })
                                 };
                                 bb_insts.push(CfgInst::MemAccess {
                                     op_id: op_counter,
@@ -1453,19 +1805,12 @@ pub fn parse_llvm_to_cfg(
                     && args.len() >= 3
                 {
                     let mut uses = Vec::new();
-                    let dst_opt =
-                        resolve_llvm_ptr_arg(&args[0].0, &args[0].1, &ptr_env, contract, &mut uses);
-                    let src_opt =
-                        resolve_llvm_ptr_arg(&args[1].0, &args[1].1, &ptr_env, contract, &mut uses);
-                    let (dst_p, src_p) = match (dst_opt, src_opt) {
-                        (Some(d), Some(s)) => (d, s),
-                        _ => {
-                            bb_insts.push(CfgInst::UnsupportedEffect {
-                                reason: format!("Unresolved DMA pointer in {}", ln),
-                            });
-                            continue;
-                        }
-                    };
+                    let dst_p = resolve_llvm_ptr_arg(
+                        &args[0].0, &args[0].1, &ptr_env, contract, &mut uses,
+                    )?;
+                    let src_p = resolve_llvm_ptr_arg(
+                        &args[1].0, &args[1].1, &ptr_env, contract, &mut uses,
+                    )?;
                     let byte_len = parse_llvm_sym_tok(&args[2].1, contract, &mut uses);
                     let padded = fn_name.ends_with(".align");
                     let pipe = if fn_name.contains("gm.to.ubuf") {
@@ -1545,18 +1890,12 @@ pub fn parse_llvm_to_cfg(
                         continue;
                     }
                     let mut uses = Vec::new();
-                    let dst_p = match resolve_llvm_ptr_arg(
+                    let dst_p = resolve_llvm_ptr_arg(
                         &args[0].0, &args[0].1, &ptr_env, contract, &mut uses,
-                    ) {
-                        Some(p) => p,
-                        None => continue,
-                    };
-                    let src0_p = match resolve_llvm_ptr_arg(
+                    )?;
+                    let src0_p = resolve_llvm_ptr_arg(
                         &args[1].0, &args[1].1, &ptr_env, contract, &mut uses,
-                    ) {
-                        Some(p) => p,
-                        None => continue,
-                    };
+                    )?;
                     let rep_arg = if has_two { &args[3] } else { &args[2] };
                     let rep_expr = parse_llvm_sym_tok(&rep_arg.1, contract, &mut uses);
                     let byte_len = if rep_arg.0.contains("i8") {
@@ -1612,48 +1951,41 @@ pub fn parse_llvm_to_cfg(
                         byte_offset: src0_p.byte_offset,
                     };
                     if has_two {
-                        if let Some(src1_p) = resolve_llvm_ptr_arg(
+                        let src1_p = resolve_llvm_ptr_arg(
                             &args[2].0, &args[2].1, &ptr_env, contract, &mut uses,
-                        ) {
-                            let src1_align = arch
-                                .sram_alignment(&src1_p.space)
-                                .map_or(arch.dma_min_granularity_bytes, |a| a);
-                            op_counter += 1;
-                            bb_insts.push(CfgInst::MemAccess {
-                                op_id: op_counter,
-                                unit: "PIPE_V".to_string(),
-                                kind: MemKind::Read,
-                                space: src1_p.space,
-                                buffer: src1_p.buffer.clone(),
-                                logical_lo: src1_p.byte_offset.clone(),
-                                logical_hi: SymExpr::add(
-                                    src1_p.byte_offset.clone(),
-                                    byte_len.clone(),
-                                ),
-                                physical_lo: src1_p.byte_offset.clone(),
-                                physical_hi: SymExpr::add(
-                                    src1_p.byte_offset.clone(),
-                                    byte_len.clone(),
-                                ),
-                                alignment_req: src1_align,
-                                inst_guard: BoolExpr::Lit(true),
-                                dcci_covered: dcci_active,
-                                proxy_fenced: false,
-                                value_expr: None,
-                                uses: uses.clone(),
-                                val_uses: Vec::new(),
-                            });
-                            let op_tag = fn_name.split('.').last().map_or("vop", |v| v).to_string();
-                            v_res = ValueExpr::Binary {
-                                op: op_tag,
-                                lhs: Box::new(v_res),
-                                rhs: Box::new(ValueExpr::Input {
-                                    tensor: src1_p.buffer,
-                                    byte_offset: src1_p.byte_offset,
-                                }),
-                                commutative: true,
-                            };
-                        }
+                        )?;
+                        let src1_align = arch
+                            .sram_alignment(&src1_p.space)
+                            .map_or(arch.dma_min_granularity_bytes, |a| a);
+                        op_counter += 1;
+                        bb_insts.push(CfgInst::MemAccess {
+                            op_id: op_counter,
+                            unit: "PIPE_V".to_string(),
+                            kind: MemKind::Read,
+                            space: src1_p.space,
+                            buffer: src1_p.buffer.clone(),
+                            logical_lo: src1_p.byte_offset.clone(),
+                            logical_hi: SymExpr::add(src1_p.byte_offset.clone(), byte_len.clone()),
+                            physical_lo: src1_p.byte_offset.clone(),
+                            physical_hi: SymExpr::add(src1_p.byte_offset.clone(), byte_len.clone()),
+                            alignment_req: src1_align,
+                            inst_guard: BoolExpr::Lit(true),
+                            dcci_covered: dcci_active,
+                            proxy_fenced: false,
+                            value_expr: None,
+                            uses: uses.clone(),
+                            val_uses: Vec::new(),
+                        });
+                        let op_tag = fn_name.split('.').last().map_or("vop", |v| v).to_string();
+                        v_res = ValueExpr::Binary {
+                            op: op_tag,
+                            lhs: Box::new(v_res),
+                            rhs: Box::new(ValueExpr::Input {
+                                tensor: src1_p.buffer,
+                                byte_offset: src1_p.byte_offset,
+                            }),
+                            commutative: true,
+                        };
                     }
                     let out_bytes = if fn_name == "llvm.cce.vcmax" {
                         SymExpr::Const(dst_align)
@@ -1691,18 +2023,12 @@ pub fn parse_llvm_to_cfg(
                     };
                     units_used.insert(unit.clone());
                     let mut uses = Vec::new();
-                    let dst_p = match resolve_llvm_ptr_arg(
+                    let dst_p = resolve_llvm_ptr_arg(
                         &args[0].0, &args[0].1, &ptr_env, contract, &mut uses,
-                    ) {
-                        Some(p) => p,
-                        None => continue,
-                    };
-                    let src_p = match resolve_llvm_ptr_arg(
+                    )?;
+                    let src_p = resolve_llvm_ptr_arg(
                         &args[1].0, &args[1].1, &ptr_env, contract, &mut uses,
-                    ) {
-                        Some(p) => p,
-                        None => continue,
-                    };
+                    )?;
                     let byte_len = parse_llvm_sym_tok(&args[args.len() - 1].1, contract, &mut uses);
                     let src_align = match arch.sram_pools.get(&src_p.space) {
                         Some(pool) => pool.alignment_bytes,
@@ -1901,6 +2227,8 @@ pub fn parse_llvm_to_cfg(
         blocks,
         units_used,
         structured_loops: Vec::new(),
+        abi_bindings,
+        launch_reqs: LaunchRequirements::empty(),
     };
     prog.recompute_cfg_edges();
     Ok(prog)

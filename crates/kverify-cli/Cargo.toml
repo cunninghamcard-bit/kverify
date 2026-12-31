@@ -19,3 +19,6 @@ kverify-ir = { path = "../kverify-ir" }
 kverify-middle = { path = "../kverify-middle" }
 kverify-prover = { path = "../kverify-prover" }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }

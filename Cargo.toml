@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Chen Haonan <cclovedoudou@gmail.com>"]
@@ -19,11 +19,11 @@ description = "Zero-annotation symbolic silicon safety prover and critical-shape
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
-egg = "0.10"
+egg = { version = "0.10", features = ["deterministic"] }
 logos = "0.15"
 petgraph = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 thiserror = "2"
 toml = "1"
 winnow = "1.0"

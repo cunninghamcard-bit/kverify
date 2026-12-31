@@ -1,17 +1,20 @@
+mod division;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
-use kverify_core::contract::KernelContract;
+use kverify_core::contract::{AbiBindingMode, KernelContract, LaunchAxisSpec, LaunchGridSpec};
+use kverify_core::report::AbiParamBinding;
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, LifecycleKind, MemKind, PtrInfo, SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, LaunchRequirements, LifecycleKind, MemKind, PtrInfo,
+    SyncKind, Terminator,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
 use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
 
 use crate::ssa_builder::{build_cytron_ssa, RawBlock, RawStmt, RawTerm};
 
-fn strip_ptx_comments_and_flatten(text: &str) -> Vec<String> {
-    let mut raw_lines = crate::ptx_lexer::lex_and_group_ptx_statements(text);
+fn strip_ptx_comments_and_flatten(text: &str) -> Result<Vec<String>, String> {
+    let mut raw_lines = crate::ptx_lexer::lex_and_group_ptx_statements(text)?;
 
     let mut brace_depth = 0i32;
     let mut scope_counter = 0usize;
@@ -82,39 +85,11 @@ fn strip_ptx_comments_and_flatten(text: &str) -> Vec<String> {
         }
     }
 
-    raw_lines
+    Ok(raw_lines)
 }
 
 fn split_ptx_operands(rest: &str) -> Vec<String> {
-    let body = rest.trim_end_matches(';').trim();
-    if body.is_empty() {
-        return Vec::new();
-    }
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    for ch in body.chars() {
-        if ch == '[' || ch == '{' {
-            depth += 1;
-            cur.push(ch);
-        } else if ch == ']' || ch == '}' {
-            depth -= 1;
-            cur.push(ch);
-        } else if ch == ',' && depth == 0 {
-            let piece = cur.trim().to_string();
-            if !piece.is_empty() {
-                parts.push(piece);
-            }
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    let tail = cur.trim().to_string();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
+    crate::ptx_lexer::split_ptx_operand_list(rest)
 }
 
 fn is_reg_token(tok: &str) -> bool {
@@ -451,16 +426,21 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
     };
 
     let mut raw_entry = Vec::new();
-    for ln in lines.iter().take(chosen_idx) {
-        if ln.contains(".shared ") || ln.contains(".const ") {
-            raw_entry.push(ln.clone());
-        }
-    }
     let mut seen_open = false;
     let mut depth = 0i32;
-    for ln in lines.iter().skip(chosen_idx) {
+    for (idx, ln) in lines.iter().enumerate() {
         let opens = ln.chars().filter(|&c| c == '{').count() as i32;
         let closes = ln.chars().filter(|&c| c == '}').count() as i32;
+        if idx < chosen_idx {
+            if depth == 0 && (ln.contains(".shared ") || ln.contains(".const ")) {
+                raw_entry.push(ln.clone());
+            }
+            depth += opens - closes;
+            continue;
+        }
+        if idx == chosen_idx && depth != 0 {
+            return Err(format!("Invalid PTX scope before {target_kernel}"));
+        }
         if opens > 0 {
             seen_open = true;
         }
@@ -574,14 +554,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
 }
 
 fn extract_canonical_param(raw: &str) -> Option<(String, i64)> {
-    let trimmed = raw.trim();
-    let (sym, off) = match trimmed.find('+') {
-        Some(idx) => {
-            let o = trimmed[idx + 1..].trim().parse::<i64>().ok()?;
-            (trimmed[..idx].trim(), o)
-        }
-        None => (trimmed, 0i64),
-    };
+    let (sym, off) = parse_param_base_and_offset(raw.trim()).ok()?;
     let pos = sym.rfind("_param_")?;
     let digits = &sym[pos + 7..];
     if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
@@ -608,11 +581,69 @@ fn extract_entry_name(lines: &[String], fallback: &str) -> String {
     fallback.to_string()
 }
 
+fn ptx_decl_elem_bytes(mods: &str) -> Result<i64, String> {
+    let mut elem_b: Option<i64> = None;
+    let mut vec_mult: i64 = 1;
+    for tok in mods.split_whitespace() {
+        match tok {
+            ".b8" | ".u8" | ".s8" | ".e4m3" | ".e5m2" => elem_b = Some(1),
+            ".b16" | ".u16" | ".s16" | ".f16" | ".bf16" => elem_b = Some(2),
+            ".b32" | ".u32" | ".s32" | ".f32" | ".f16x2" | ".bf16x2" | ".tf32" => elem_b = Some(4),
+            ".b64" | ".u64" | ".s64" | ".f64" | ".ptr" => elem_b = Some(8),
+            ".b128" => elem_b = Some(16),
+            ".v2" => vec_mult = 2,
+            ".v4" => vec_mult = 4,
+            _ => {}
+        }
+    }
+    let base = elem_b.ok_or_else(|| {
+        format!(
+            "Unrecognized PTX parameter declaration modifiers '{}'",
+            mods
+        )
+    })?;
+    base.checked_mul(vec_mult)
+        .ok_or_else(|| format!("Overflowing PTX parameter declaration width '{}'", mods))
+}
+
+fn ptx_decl_byte_width(mods: &str, raw_tok: &str) -> Result<i64, String> {
+    let eb = ptx_decl_elem_bytes(mods)?;
+    if let Some(bi) = raw_tok.find('[') {
+        let rest = &raw_tok[bi + 1..];
+        let close = rest
+            .find(']')
+            .ok_or_else(|| format!("Unclosed array bracket in PTX parameter '{}'", raw_tok))?;
+        let count_s = rest[..close].trim();
+        let cnt = count_s
+            .parse::<i64>()
+            .ok()
+            .filter(|&c| c >= 1)
+            .ok_or_else(|| {
+                format!(
+                    "Invalid array bound '{}' in PTX parameter '{}'",
+                    count_s, raw_tok
+                )
+            })?;
+        return cnt
+            .checked_mul(eb)
+            .ok_or_else(|| format!("Overflowing PTX parameter array byte width '{}'", raw_tok));
+    }
+    Ok(eb)
+}
+
 fn bind_ptx_params(
     lines: &[String],
     contract: &KernelContract,
-) -> (BTreeMap<String, String>, BTreeSet<String>) {
-    let mut decls: Vec<(String, String)> = Vec::new();
+) -> Result<
+    (
+        BTreeMap<String, String>,
+        BTreeSet<String>,
+        Vec<AbiParamBinding>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let mut decls: Vec<(String, String, i64)> = Vec::new();
     let mut fp_declared_params: BTreeSet<String> = BTreeSet::new();
     let mut in_sig = false;
     for ln in lines {
@@ -635,6 +666,7 @@ fn bind_ptx_params(
                         None => last_tok.trim(),
                     };
                     let mut mods = toks[..toks.len() - 1].join(" ");
+                    let bw = ptx_decl_byte_width(&mods, last_tok)?;
                     if last_tok.ends_with("[128]") && mods.contains(".align 64") {
                         mods.push_str(" .tmap128");
                     }
@@ -646,7 +678,7 @@ fn bind_ptx_params(
                         {
                             fp_declared_params.insert(raw_name.to_string());
                         }
-                        decls.push((mods, raw_name.to_string()));
+                        decls.push((mods, raw_name.to_string(), bw));
                     }
                 }
                 search_slice = &after[end_idx..];
@@ -658,8 +690,10 @@ fn bind_ptx_params(
     }
 
     let mut param_map = BTreeMap::new();
+    let mut param_source = BTreeMap::new();
     let mut used_tensors = BTreeSet::new();
     let mut used_dims = BTreeSet::new();
+    let mut strict_errors = Vec::new();
 
     let mut indirect_max_dims = BTreeSet::new();
     for t in contract.tensors.values() {
@@ -675,11 +709,38 @@ fn bind_ptx_params(
         }
     }
 
-    for (_, raw_p) in &decls {
+    for (p_idx, (_, raw_p, _)) in decls.iter().enumerate() {
+        for cand in &contract.tensor_order {
+            if let Some(tb) = contract.tensors.get(cand) {
+                if tb.param_index == Some(p_idx) && tb.param_offset.map_or(true, |o| o == 0) {
+                    param_map.insert(raw_p.clone(), cand.clone());
+                    param_source.insert(raw_p.clone(), "explicit_index".to_string());
+                    used_tensors.insert(cand.clone());
+                    break;
+                }
+            }
+        }
+        if param_map.contains_key(raw_p) {
+            continue;
+        }
+        let canon_pk = extract_canonical_param(raw_p).map(|(pk, _)| pk);
         for cand in &contract.tensor_order {
             let sfx = format!("_{}", cand);
-            if raw_p == cand || raw_p.ends_with(&sfx) {
+            let canon_zero = canon_pk
+                .as_ref()
+                .is_some_and(|pk| cand == pk || *cand == format!("{}_byte_0", pk));
+            if contract.tensors[cand].param_index.is_none()
+                && (raw_p == cand || raw_p.ends_with(&sfx) || canon_zero)
+            {
                 param_map.insert(raw_p.clone(), cand.clone());
+                param_source.insert(
+                    raw_p.clone(),
+                    if canon_zero {
+                        "canonical_offset".to_string()
+                    } else {
+                        "name_match".to_string()
+                    },
+                );
                 used_tensors.insert(cand.clone());
                 break;
             }
@@ -687,8 +748,19 @@ fn bind_ptx_params(
         if !param_map.contains_key(raw_p) {
             for cand in &contract.scalar_order {
                 let sfx = format!("_{}", cand);
-                if raw_p == cand || raw_p.ends_with(&sfx) {
+                let canon_zero = canon_pk
+                    .as_ref()
+                    .is_some_and(|pk| cand == pk || *cand == format!("{}_byte_0", pk));
+                if raw_p == cand || raw_p.ends_with(&sfx) || canon_zero {
                     param_map.insert(raw_p.clone(), cand.clone());
+                    param_source.insert(
+                        raw_p.clone(),
+                        if canon_zero {
+                            "canonical_offset".to_string()
+                        } else {
+                            "name_match".to_string()
+                        },
+                    );
                     break;
                 }
             }
@@ -698,6 +770,7 @@ fn bind_ptx_params(
                 let sfx = format!("_{}", cand);
                 if raw_p == cand || raw_p.ends_with(&sfx) {
                     param_map.insert(raw_p.clone(), cand.clone());
+                    param_source.insert(raw_p.clone(), "name_match".to_string());
                     used_dims.insert(cand.clone());
                     break;
                 }
@@ -708,7 +781,14 @@ fn bind_ptx_params(
     let rem_tensors: Vec<String> = contract
         .tensor_order
         .iter()
-        .filter(|t| !used_tensors.contains(*t))
+        .filter(|t| {
+            !used_tensors.contains(*t)
+                && !t.contains("_byte_")
+                && contract
+                    .tensors
+                    .get(*t)
+                    .map_or(true, |tb| tb.param_index.is_none())
+        })
         .cloned()
         .collect();
     let rem_dims: Vec<String> = scalar_priority_dims
@@ -718,7 +798,7 @@ fn bind_ptx_params(
 
     let mut t_i = 0usize;
     let mut d_i = 0usize;
-    for (mods, raw_p) in &decls {
+    for (mods, raw_p, _) in &decls {
         if param_map.contains_key(raw_p) {
             continue;
         }
@@ -732,20 +812,79 @@ fn bind_ptx_params(
             || mods.contains(".f64");
         if is_ptr && t_i < rem_tensors.len() {
             param_map.insert(raw_p.clone(), rem_tensors[t_i].clone());
+            param_source.insert(raw_p.clone(), "positional_order".to_string());
+            if contract.abi_mode == Some(AbiBindingMode::StrictExplicit) {
+                strict_errors.push(format!(
+                    "Strict explicit ABI mode rejects positional tensor binding for '{}'",
+                    raw_p
+                ));
+            }
             t_i += 1;
-        } else if !is_fp && d_i < rem_dims.len() {
+        } else if !is_fp && !mods.contains(".b8") && d_i < rem_dims.len() {
             param_map.insert(raw_p.clone(), rem_dims[d_i].clone());
+            param_source.insert(raw_p.clone(), "positional_order".to_string());
+            if contract.abi_mode == Some(AbiBindingMode::StrictExplicit) {
+                strict_errors.push(format!(
+                    "Strict explicit ABI mode rejects positional scalar binding for '{}'",
+                    raw_p
+                ));
+            }
             d_i += 1;
         }
     }
 
-    (param_map, fp_declared_params)
+    let mut abi_bindings = Vec::new();
+    for (p_idx, (mods, raw_p, bw)) in decls.iter().enumerate() {
+        let canon_sym = extract_canonical_param(raw_p).map_or_else(|| raw_p.clone(), |(pk, _)| pk);
+        let (b_kind, target, acc, b_src) = match param_map.get(raw_p) {
+            Some(tgt) => {
+                let src_tag = param_source
+                    .get(raw_p)
+                    .cloned()
+                    .map_or_else(|| "positional_order".to_string(), |v| v);
+                if let Some(tb) = contract.tensors.get(tgt) {
+                    (
+                        "tensor_ptr".to_string(),
+                        tgt.clone(),
+                        Some(tb.access.clone()),
+                        src_tag,
+                    )
+                } else if contract.scalar_bindings.contains_key(tgt) {
+                    ("scalar_binding".to_string(), tgt.clone(), None, src_tag)
+                } else {
+                    ("dim_scalar".to_string(), tgt.clone(), None, src_tag)
+                }
+            }
+            None => (
+                "aggregate_or_unbound".to_string(),
+                String::new(),
+                None,
+                "declared".to_string(),
+            ),
+        };
+        abi_bindings.push(AbiParamBinding {
+            param_index: p_idx,
+            param_symbol: canon_sym,
+            byte_offset: 0,
+            byte_width: *bw,
+            ir_type: mods.clone(),
+            binding_kind: b_kind,
+            contract_target: target,
+            access: acc,
+            binding_source: b_src,
+        });
+    }
+
+    Ok((param_map, fp_declared_params, abi_bindings, strict_errors))
 }
 
 #[derive(Debug, Clone)]
 struct SharedArena {
     arena_name: Option<String>,
     symbols: BTreeMap<String, (String, i64)>,
+    static_smem_bytes: i64,
+    has_extern_dynamic_smem: bool,
+    extern_dynamic_smem_align: i64,
 }
 
 impl SharedArena {
@@ -762,15 +901,17 @@ impl SharedArena {
     }
 }
 
-fn align_up_i64(val: i64, align: i64) -> i64 {
+fn align_up_i64(val: i64, align: i64) -> Result<i64, String> {
     if align <= 1 {
-        return val;
+        return Ok(val);
     }
     let rem = val.rem_euclid(align);
     if rem == 0 {
-        val
+        Ok(val)
     } else {
-        val + (align - rem)
+        val.checked_add(align - rem).ok_or_else(|| {
+            format!("Shared memory alignment overflow at offset {val} align {align}")
+        })
     }
 }
 
@@ -785,16 +926,16 @@ fn is_shared_decl_prefix(prefix: &str) -> bool {
 
 fn shared_decl_elem_bytes(tok: &str) -> Option<i64> {
     match tok {
-        ".b8" | ".u8" | ".s8" => Some(1),
+        ".b8" | ".u8" | ".s8" | ".e4m3" | ".e5m2" => Some(1),
         ".b16" | ".u16" | ".s16" | ".f16" | ".bf16" => Some(2),
-        ".b32" | ".u32" | ".s32" | ".f32" => Some(4),
+        ".b32" | ".u32" | ".s32" | ".f32" | ".f16x2" | ".bf16x2" | ".tf32" => Some(4),
         ".b64" | ".u64" | ".s64" | ".f64" => Some(8),
         ".b128" => Some(16),
         _ => None,
     }
 }
 
-fn discover_shared_buffers(lines: &[String]) -> SharedArena {
+fn discover_shared_buffers(lines: &[String]) -> Result<SharedArena, String> {
     let mut static_decls: Vec<(String, i64, i64)> = Vec::new();
     let mut extern_decls: Vec<(String, i64)> = Vec::new();
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
@@ -804,50 +945,107 @@ fn discover_shared_buffers(lines: &[String]) -> SharedArena {
         let Some(pos) = trimmed.find(".shared ") else {
             continue;
         };
-        if !is_shared_decl_prefix(&trimmed[..pos]) {
+        let prefix = &trimmed[..pos];
+        if !is_shared_decl_prefix(prefix) {
             continue;
         }
+        let is_extern_decl = prefix
+            .split_whitespace()
+            .any(|tok| matches!(tok, ".extern" | ".weak"));
         let after = trimmed[pos + 8..].trim_end_matches(';').trim();
         let toks: Vec<&str> = after.split_whitespace().collect();
         let mut align_opt: Option<i64> = None;
-        let mut elem_b: i64 = 4;
+        let mut elem_b_opt: Option<i64> = None;
+        let mut vec_mult: i64 = 1;
         let mut decl_start_idx = 0usize;
         let mut idx = 0usize;
         while idx < toks.len() {
             let tk = toks[idx];
-            if tk == ".align" && idx + 1 < toks.len() {
-                if let Ok(av) = toks[idx + 1].parse::<i64>() {
-                    align_opt = Some(av.max(1));
+            if tk == ".align" {
+                if idx + 1 >= toks.len() {
+                    return Err(format!(
+                        "Missing alignment value in PTX .shared declaration '{}'",
+                        trimmed
+                    ));
                 }
+                let av = toks[idx + 1]
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&a| a >= 1 && (a as u64).is_power_of_two())
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid .align '{}' in PTX .shared declaration '{}'",
+                            toks[idx + 1],
+                            trimmed
+                        )
+                    })?;
+                align_opt = Some(av);
                 idx += 2;
                 decl_start_idx = idx;
                 continue;
             }
             if let Some(eb) = shared_decl_elem_bytes(tk) {
-                elem_b = eb;
+                elem_b_opt = Some(eb);
+                idx += 1;
+                decl_start_idx = idx;
+                continue;
+            }
+            if tk == ".v2" {
+                vec_mult = 2;
+                idx += 1;
+                decl_start_idx = idx;
+                continue;
+            }
+            if tk == ".v4" {
+                vec_mult = 4;
                 idx += 1;
                 decl_start_idx = idx;
                 continue;
             }
             if tk.starts_with('.') {
-                idx += 1;
-                decl_start_idx = idx;
-                continue;
+                return Err(format!(
+                    "Unrecognized modifier '{}' in PTX .shared declaration '{}'",
+                    tk, trimmed
+                ));
             }
             break;
         }
         if decl_start_idx >= toks.len() {
-            continue;
+            return Err(format!(
+                "Missing symbol name in PTX .shared declaration '{}'",
+                trimmed
+            ));
         }
-        let align = match align_opt {
-            Some(a) => a,
-            None => elem_b.max(1),
-        };
+        let base_elem = elem_b_opt.ok_or_else(|| {
+            format!(
+                "Missing explicit element type in PTX .shared declaration '{}'",
+                trimmed
+            )
+        })?;
+        let elem_b = base_elem.checked_mul(vec_mult).ok_or_else(|| {
+            format!(
+                "Overflowing element width in PTX .shared declaration '{}'",
+                trimmed
+            )
+        })?;
+        let align = align_opt.ok_or_else(|| {
+            format!(
+                "Missing explicit .align specifier in PTX .shared declaration '{}'",
+                trimmed
+            )
+        })?;
         let tail = toks[decl_start_idx..].join(" ");
-        for item in tail.split(',') {
-            let clean_item = item.split('=').next().map_or("", |s| s.trim());
+        let decl_head = match tail.split_once('=') {
+            Some((lhs, _)) => lhs.trim(),
+            None => tail.as_str(),
+        };
+        for item in decl_head.split(',') {
+            let clean_item = item.trim();
             if clean_item.is_empty() {
-                continue;
+                return Err(format!(
+                    "Empty declarator item in PTX .shared declaration '{}'",
+                    trimmed
+                ));
             }
             if let Some(br) = clean_item.find('[') {
                 let name = clean_item[..br].trim();
@@ -857,18 +1055,42 @@ fn discover_shared_buffers(lines: &[String]) -> SharedArena {
                     || name.contains('(')
                     || !seen_names.insert(name.to_string())
                 {
-                    continue;
+                    return Err(format!(
+                        "Invalid or duplicate symbol '{}' in PTX .shared declaration '{}'",
+                        name, trimmed
+                    ));
                 }
-                let count_s = clean_item[br + 1..]
-                    .split(']')
-                    .next()
-                    .map_or("", |s| s.trim());
+                let rest = &clean_item[br + 1..];
+                let close = rest.find(']').ok_or_else(|| {
+                    format!("Unclosed bracket in PTX .shared declaration '{}'", trimmed)
+                })?;
+                let count_s = rest[..close].trim();
                 if count_s.is_empty() {
+                    if !is_extern_decl {
+                        return Err(format!(
+                            "Unsized array '{}' without .extern in PTX .shared declaration '{}'",
+                            name, trimmed
+                        ));
+                    }
                     extern_decls.push((name.to_string(), align));
-                } else if let Ok(cnt) = count_s.parse::<i64>() {
-                    static_decls.push((name.to_string(), align, cnt.max(0).saturating_mul(elem_b)));
                 } else {
-                    extern_decls.push((name.to_string(), align));
+                    let cnt = count_s
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|&c| c >= 1)
+                        .ok_or_else(|| {
+                            format!(
+                                "Invalid array length '{}' in PTX .shared declaration '{}'",
+                                count_s, trimmed
+                            )
+                        })?;
+                    let total_b = cnt.checked_mul(elem_b).ok_or_else(|| {
+                        format!(
+                            "Overflowing byte size in PTX .shared declaration '{}'",
+                            trimmed
+                        )
+                    })?;
+                    static_decls.push((name.to_string(), align, total_b));
                 }
             } else {
                 let name = clean_item.trim();
@@ -878,19 +1100,44 @@ fn discover_shared_buffers(lines: &[String]) -> SharedArena {
                     || name.contains('(')
                     || !seen_names.insert(name.to_string())
                 {
-                    continue;
+                    return Err(format!(
+                        "Invalid or duplicate symbol '{}' in PTX .shared declaration '{}'",
+                        name, trimmed
+                    ));
                 }
                 static_decls.push((name.to_string(), align, elem_b));
             }
         }
     }
 
+    let has_extern = !extern_decls.is_empty();
+    let max_extern_align = extern_decls
+        .iter()
+        .map(|(_, a)| *a)
+        .max()
+        .map_or(1, |a| a.max(1));
+    let mut static_total = 0i64;
+    for (decl_name, align, byte_sz) in &static_decls {
+        if *byte_sz <= 0 {
+            return Err(format!(
+                "Non-positive static .shared byte size {byte_sz} for '{decl_name}'"
+            ));
+        }
+        static_total = align_up_i64(static_total, *align)?;
+        static_total = static_total.checked_add(*byte_sz).ok_or_else(|| {
+            format!("Static .shared layout overflow adding '{decl_name}' ({byte_sz} bytes)")
+        })?;
+    }
+
     let total_count = static_decls.len() + extern_decls.len();
     if total_count == 0 {
-        return SharedArena {
+        return Ok(SharedArena {
             arena_name: None,
             symbols: BTreeMap::new(),
-        };
+            static_smem_bytes: 0,
+            has_extern_dynamic_smem: false,
+            extern_dynamic_smem_align: 1,
+        });
     }
     if total_count == 1 {
         let single_name = if let Some((n, _, _)) = static_decls.first() {
@@ -900,28 +1147,84 @@ fn discover_shared_buffers(lines: &[String]) -> SharedArena {
         };
         let mut symbols = BTreeMap::new();
         symbols.insert(single_name.clone(), (single_name.clone(), 0));
-        return SharedArena {
+        return Ok(SharedArena {
             arena_name: Some(single_name),
             symbols,
-        };
+            static_smem_bytes: static_total,
+            has_extern_dynamic_smem: has_extern,
+            extern_dynamic_smem_align: max_extern_align,
+        });
     }
 
     let canonical = "__smem_arena".to_string();
     let mut symbols = BTreeMap::new();
     let mut cursor = 0i64;
     for (name, align, byte_sz) in static_decls {
-        cursor = align_up_i64(cursor, align);
+        cursor = align_up_i64(cursor, align)?;
+        let next_cursor = cursor.checked_add(byte_sz).ok_or_else(|| {
+            format!("Static .shared arena offset overflow on '{name}' ({byte_sz} bytes)")
+        })?;
         symbols.insert(name, (canonical.clone(), cursor));
-        cursor = cursor.saturating_add(byte_sz.max(1));
+        cursor = next_cursor;
     }
-    for (name, align) in extern_decls {
-        let dyn_off = align_up_i64(cursor, align);
+    cursor = align_up_i64(cursor, max_extern_align)?;
+    for (name, _) in extern_decls {
+        let dyn_off = cursor;
         symbols.insert(name, (canonical.clone(), dyn_off));
     }
-    SharedArena {
+    Ok(SharedArena {
         arena_name: Some(canonical),
         symbols,
+        static_smem_bytes: cursor,
+        has_extern_dynamic_smem: has_extern,
+        extern_dynamic_smem_align: max_extern_align,
+    })
+}
+
+fn parse_ntid_triple(after: &str) -> Option<(i64, i64, i64)> {
+    let clean = after.trim_end_matches(';').trim();
+    let nums: Vec<i64> = clean
+        .split(',')
+        .map(|s| s.trim().parse::<i64>().ok().filter(|&n| n > 0))
+        .collect::<Option<_>>()?;
+    match nums.as_slice() {
+        [x] => Some((*x, 1, 1)),
+        [x, y] => Some((*x, *y, 1)),
+        [x, y, z] => Some((*x, *y, *z)),
+        _ => None,
     }
+}
+
+fn extract_ptx_launch_requirements(
+    lines: &[String],
+    shared: &SharedArena,
+) -> Result<LaunchRequirements, String> {
+    let mut req_ntid = None;
+    let mut max_ntid = None;
+    for ln in lines {
+        let t = ln.trim();
+        if t == "{" {
+            break;
+        }
+        for (key, slot) in [(".reqntid", &mut req_ntid), (".maxntid", &mut max_ntid)] {
+            if let Some((_, rest)) = t.split_once(key) {
+                if slot.is_some() || !rest.starts_with(char::is_whitespace) {
+                    return Err(format!("Invalid {key} directive"));
+                }
+                *slot = Some(
+                    parse_ntid_triple(rest)
+                        .ok_or_else(|| format!("Invalid {key} arguments {rest}"))?,
+                );
+            }
+        }
+    }
+    Ok(LaunchRequirements {
+        req_ntid,
+        max_ntid,
+        has_extern_dynamic_smem: shared.has_extern_dynamic_smem,
+        extern_dynamic_smem_align: shared.extern_dynamic_smem_align,
+        static_smem_bytes: shared.static_smem_bytes,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1164,18 +1467,48 @@ fn classify_defs_uses(
     (defs, uses, is_poll, is_mem)
 }
 
-fn cta_2d_ntid_x(contract: &KernelContract, arch: &HardwareSpec) -> i64 {
-    if let Some(nx) = contract.launch_grid.as_ref().and_then(|g| g.ntid_x) {
-        if nx >= 1 && contract.threads_per_block % nx == 0 {
-            return nx;
+fn flattened_thread_width(lines: &[String]) -> Option<i64> {
+    for seq in lines.windows(6) {
+        let inst: Vec<_> = seq
+            .iter()
+            .filter_map(|l| {
+                l.trim_end_matches(';')
+                    .split_once(char::is_whitespace)
+                    .map(|(mn, rest)| (mn, split_ptx_operands(rest)))
+            })
+            .collect();
+        if let [("mov.u32", a), ("shl.b32", b), ("mov.u32", c), ("add.s32" | "add.u32", d), ("mov.u32", e), ("shl.b32", f)] =
+            inst.as_slice()
+        {
+            if a.len() == 2
+                && b.len() == 3
+                && c.len() == 2
+                && d.len() == 3
+                && e.len() == 2
+                && f.len() == 3
+                && a[1] == "%tid.y"
+                && b[1] == a[0]
+                && c[1] == "%tid.x"
+                && c[0] != b[0]
+                && d[1] == b[0]
+                && d[2] == c[0]
+                && e[1] == "%ntid.y"
+                && f[1] == e[0]
+                && f[2] == b[2]
+            {
+                return 1i64.checked_shl(b[2].parse().ok()?).filter(|x| *x > 0);
+            }
         }
     }
-    let warp = arch.warp_threads.max(1);
-    if warp > 1 && contract.threads_per_block >= warp && contract.threads_per_block % warp == 0 {
-        warp
-    } else {
-        contract.threads_per_block.max(1)
-    }
+    None
+}
+
+fn cta_2d_ntid_x(contract: &KernelContract) -> Option<i64> {
+    contract
+        .launch_grid
+        .as_ref()
+        .and_then(|g| g.ntid_x)
+        .filter(|&nx| nx >= 1)
 }
 
 fn cta_ntid_z(contract: &KernelContract) -> i64 {
@@ -1186,15 +1519,22 @@ fn cta_ntid_z(contract: &KernelContract) -> i64 {
         .map_or(1, |nz| nz.max(1))
 }
 
-fn cta_2d_ntid_y(contract: &KernelContract, arch: &HardwareSpec) -> i64 {
-    if let Some(ny) = contract.launch_grid.as_ref().and_then(|g| g.ntid_y) {
-        if ny >= 1 {
-            return ny;
-        }
+fn cta_2d_ntid_y(contract: &KernelContract) -> Option<i64> {
+    if let Some(ny) = contract
+        .launch_grid
+        .as_ref()
+        .and_then(|g| g.ntid_y)
+        .filter(|&ny| ny >= 1)
+    {
+        return Some(ny);
     }
-    let nx = cta_2d_ntid_x(contract, arch);
+    let nx = cta_2d_ntid_x(contract)?;
     let nz = cta_ntid_z(contract);
-    (contract.threads_per_block / (nx * nz).max(1)).max(1)
+    let denom = nx.checked_mul(nz).filter(|&d| d >= 1)?;
+    if contract.threads_per_block < denom || contract.threads_per_block % denom != 0 {
+        return None;
+    }
+    Some(contract.threads_per_block / denom)
 }
 
 fn parse_atom_sym(
@@ -1229,9 +1569,16 @@ fn parse_atom_sym(
         if nz <= 1 {
             return SymExpr::Const(0);
         }
-        let nx = cta_2d_ntid_x(contract, arch);
-        let ny = cta_2d_ntid_y(contract, arch);
-        return SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), (nx * ny).max(1));
+        let (Some(nx), Some(ny)) = (cta_2d_ntid_x(contract), cta_2d_ntid_y(contract)) else {
+            return SymExpr::UnknownVal(
+                "Register %tid.z requires explicit multidimensional launch_grid thread bounds"
+                    .to_string(),
+            );
+        };
+        let Some(plane) = nx.checked_mul(ny).filter(|&p| p >= 1) else {
+            return SymExpr::UnknownVal("Overflowing thread plane in %tid.z".to_string());
+        };
+        return SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), plane);
     }
     if t == "%nctaid.x" {
         return kverify_ir::expr::parse_contract_expr(contract.grid_x_expr())
@@ -1258,7 +1605,12 @@ fn parse_atom_sym(
         return SymExpr::Const(1);
     }
     if t == "%cluster_ctaid.x" {
-        let cctas = contract.cluster_ctas();
+        let Some(cctas) = contract.cluster_ctas() else {
+            return SymExpr::UnknownVal(
+                "Cluster register %cluster_ctaid.x requires explicit launch_grid.cluster_ctas in contract"
+                    .to_string(),
+            );
+        };
         if cctas <= 1 {
             return SymExpr::Const(0);
         }
@@ -1270,16 +1622,39 @@ fn parse_atom_sym(
         return SymExpr::Mod(Box::new(cta_v), cctas);
     }
     if t == "%cluster_ctaid.y" || t == "%cluster_ctaid.z" {
-        return SymExpr::Const(0);
+        return match contract.cluster_ctas() {
+            Some(_) => SymExpr::Const(0),
+            None => SymExpr::UnknownVal(format!(
+                "Cluster register {} requires explicit launch_grid.cluster_ctas in contract",
+                t
+            )),
+        };
     }
     if t == "%cluster_nctaid.x" {
-        return SymExpr::Const(contract.cluster_ctas().max(1));
+        return match contract.cluster_ctas() {
+            Some(cctas) => SymExpr::Const(cctas),
+            None => SymExpr::UnknownVal(
+                "Cluster register %cluster_nctaid.x requires explicit launch_grid.cluster_ctas in contract"
+                    .to_string(),
+            ),
+        };
     }
     if t == "%cluster_nctaid.y" || t == "%cluster_nctaid.z" {
-        return SymExpr::Const(1);
+        return match contract.cluster_ctas() {
+            Some(_) => SymExpr::Const(1),
+            None => SymExpr::UnknownVal(format!(
+                "Cluster register {} requires explicit launch_grid.cluster_ctas in contract",
+                t
+            )),
+        };
     }
     if t == "%clusterid.x" {
-        let cctas = contract.cluster_ctas().max(1);
+        let Some(cctas) = contract.cluster_ctas() else {
+            return SymExpr::UnknownVal(
+                "Cluster register %clusterid.x requires explicit launch_grid.cluster_ctas in contract"
+                    .to_string(),
+            );
+        };
         let cta_v = if has_nd_grid {
             SymExpr::Var("ctaid_x".to_string())
         } else {
@@ -1291,19 +1666,37 @@ fn parse_atom_sym(
         return SymExpr::FloorDiv(Box::new(cta_v), cctas);
     }
     if t == "%clusterid.y" || t == "%clusterid.z" {
-        return SymExpr::Const(0);
+        return match contract.cluster_ctas() {
+            Some(_) => SymExpr::Const(0),
+            None => SymExpr::UnknownVal(format!(
+                "Cluster register {} requires explicit launch_grid.cluster_ctas in contract",
+                t
+            )),
+        };
     }
     if t == "%nclusterid.x" {
-        let cctas = contract.cluster_ctas().max(1);
-        let gx = kverify_ir::expr::parse_contract_expr(contract.grid_x_expr())
-            .map_or(SymExpr::Const(1), |e| e);
+        let Some(cctas) = contract.cluster_ctas() else {
+            return SymExpr::UnknownVal(
+                "Cluster register %nclusterid.x requires explicit launch_grid.cluster_ctas in contract"
+                    .to_string(),
+            );
+        };
+        let Ok(gx) = kverify_ir::expr::parse_contract_expr(contract.grid_x_expr()) else {
+            return SymExpr::UnknownVal("Unparseable grid_x_expr for %nclusterid.x".to_string());
+        };
         if cctas == 1 {
             return gx;
         }
         return SymExpr::FloorDiv(Box::new(gx), cctas);
     }
     if t == "%nclusterid.y" || t == "%nclusterid.z" {
-        return SymExpr::Const(1);
+        return match contract.cluster_ctas() {
+            Some(_) => SymExpr::Const(1),
+            None => SymExpr::UnknownVal(format!(
+                "Cluster register {} requires explicit launch_grid.cluster_ctas in contract",
+                t
+            )),
+        };
     }
     if t == "%ntid.z" {
         return SymExpr::Const(cta_ntid_z(contract));
@@ -1312,12 +1705,20 @@ fn parse_atom_sym(
         return SymExpr::Var("tid".to_string());
     }
     if t == "%__tid_x_2d" {
-        let nx = cta_2d_ntid_x(contract, arch);
+        let Some(nx) = cta_2d_ntid_x(contract) else {
+            return SymExpr::UnknownVal(
+                "Multidimensional %tid.x requires resolved launch_grid.ntid_x".to_string(),
+            );
+        };
         return SymExpr::Mod(Box::new(SymExpr::Var("tid".to_string())), nx);
     }
     if t == "%tid.y" {
-        let nx = cta_2d_ntid_x(contract, arch);
-        let ny = cta_2d_ntid_y(contract, arch);
+        let (Some(nx), Some(ny)) = (cta_2d_ntid_x(contract), cta_2d_ntid_y(contract)) else {
+            return SymExpr::UnknownVal(
+                "Register %tid.y requires resolved multidimensional launch_grid thread bounds"
+                    .to_string(),
+            );
+        };
         let nz = cta_ntid_z(contract);
         let q = SymExpr::FloorDiv(Box::new(SymExpr::Var("tid".to_string())), nx);
         if nz > 1 {
@@ -1329,10 +1730,21 @@ fn parse_atom_sym(
         return SymExpr::Const(contract.threads_per_block);
     }
     if t == "%__ntid_x_2d" {
-        return SymExpr::Const(cta_2d_ntid_x(contract, arch));
+        let Some(nx) = cta_2d_ntid_x(contract) else {
+            return SymExpr::UnknownVal(
+                "Multidimensional %ntid.x requires resolved launch_grid.ntid_x".to_string(),
+            );
+        };
+        return SymExpr::Const(nx);
     }
     if t == "%ntid.y" {
-        return SymExpr::Const(cta_2d_ntid_y(contract, arch));
+        let Some(ny) = cta_2d_ntid_y(contract) else {
+            return SymExpr::UnknownVal(
+                "Register %ntid.y requires resolved multidimensional launch_grid.ntid_y"
+                    .to_string(),
+            );
+        };
+        return SymExpr::Const(ny);
     }
     if t == "%laneid" {
         return SymExpr::Mod(Box::new(SymExpr::Var("tid".to_string())), warp);
@@ -1598,12 +2010,27 @@ fn resolve_param_scalar_sym(
     cur_off: i64,
     raw_sym_opt: Option<&str>,
     fallback_name: &str,
+    load: Option<(&str, &[i64])>,
     param_map: &BTreeMap<String, String>,
     contract: &KernelContract,
 ) -> (Vec<String>, String, SymExpr) {
     let mut cands: Vec<String> = Vec::new();
     if let Some(pk) = canon_pk {
-        cands.push(format!("{}+{}", pk, cur_off));
+        if let Some(index) = pk
+            .strip_prefix("param_")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            if let Some(name) = contract.tensor_order.iter().find(|t| {
+                let tb = &contract.tensors[*t];
+                tb.param_index == Some(index)
+                    && tb
+                        .param_offset
+                        .map_or_else(|| cur_off == 0, |o| o == cur_off)
+            }) {
+                cands.push(name.clone());
+            }
+        }
+        cands.push(format!("{}_byte_{}", pk, cur_off));
         if cur_off == 0 {
             cands.push(pk.to_string());
         }
@@ -1619,7 +2046,7 @@ fn resolve_param_scalar_sym(
         let with_off = if cur_off == 0 {
             rsym.to_string()
         } else {
-            format!("{}+{}", rsym, cur_off)
+            format!("{}_byte_{}", rsym, cur_off)
         };
         if !cands.contains(&with_off) {
             cands.push(with_off);
@@ -1641,7 +2068,47 @@ fn resolve_param_scalar_sym(
     } else if let Some(d) = cands.iter().find(|k| contract.dims.contains_key(*k)) {
         SymExpr::Var(d.clone())
     } else {
-        SymExpr::UnknownVal(format!("Unbound PTX scalar parameter '{}'", primary))
+        let field = || {
+            let (mnem, extents) = load?;
+            let pk = canon_pk?;
+            let index = pk.strip_prefix("param_")?.parse::<usize>().ok()?;
+            let extent = *extents.get(index)?;
+            let ty = mnem.rsplit('.').next()?;
+            let bytes = match ty {
+                "b8" | "u8" | "s8" => 1,
+                "b16" | "u16" | "s16" => 2,
+                "b32" | "u32" | "s32" => 4,
+                _ => return None,
+            };
+            let tensor = format!("abi({pk})");
+            if extent <= bytes
+                || cur_off < 0
+                || cur_off.checked_add(bytes)? > extent
+                || contract.tensors.contains_key(&tensor)
+            {
+                return None;
+            }
+            let mut word = SymExpr::Const(0);
+            for i in (0..bytes).rev() {
+                word = SymExpr::add(
+                    SymExpr::mul(word, SymExpr::Const(256)),
+                    SymExpr::UninterpretedLoad {
+                        tensor: tensor.clone(),
+                        index: Box::new(SymExpr::Const(cur_off + i)),
+                        bits: 8,
+                        signed: false,
+                    },
+                );
+            }
+            Some(if ty.starts_with('s') {
+                SymExpr::sign_ext(word, (bytes * 8) as u32)
+            } else {
+                word
+            })
+        };
+        field().unwrap_or_else(|| {
+            SymExpr::UnknownVal(format!("Unbound PTX scalar parameter '{}'", primary))
+        })
     };
     (cands, primary, ve)
 }
@@ -1659,74 +2126,147 @@ fn invert_u32_magic_divisor(magic_const: i64, shift_bits: i64) -> Option<i64> {
     if d_cand >= 2 && d_cand <= (i32::MAX as u128) {
         let ceil_m = (two_pow + d_cand - 1) / d_cand;
         let floor_p1 = (two_pow / d_cand) + 1;
-        if ceil_m == m_u || floor_p1 == m_u {
+        if (ceil_m == m_u || floor_p1 == m_u)
+            && u128::from(u32::MAX) * (m_u * d_cand - two_pow) < two_pow
+        {
             return Some(d_cand as i64);
         }
     }
     None
 }
 
-fn parse_param_base_and_offset(inner_p: &str) -> (&str, i64) {
-    if let Some(idx) = inner_p.find('+') {
-        let b = inner_p[..idx].trim();
-        let o = inner_p[idx + 1..].trim().parse::<i64>().map_or(0, |v| v);
-        return (b, o);
+fn parse_param_base_and_offset(inner: &str) -> Result<(&str, i64), String> {
+    let Some(idx) = inner.find(['+', '-']) else {
+        return Ok((inner, 0));
+    };
+    let base = inner[..idx].trim();
+    if base.is_empty() {
+        return Err(format!("Missing parameter base in {inner}"));
     }
-    if let Some(idx) = inner_p.rfind('-') {
-        if idx > 0 {
-            if let Ok(neg_o) = inner_p[idx..].trim().parse::<i64>() {
-                return (inner_p[..idx].trim(), neg_o);
+    let magnitude = inner[idx + 1..].trim();
+    let offset = magnitude
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| {
+            if inner.as_bytes()[idx] == b'+' {
+                Some(n)
+            } else {
+                n.checked_neg()
             }
-        }
-    }
-    (inner_p, 0i64)
+        })
+        .ok_or_else(|| format!("Invalid parameter offset in {inner}"))?;
+    Ok((base, offset))
 }
 
-pub fn parse_ptx_to_cfg(
-    text: &str,
-    contract: &KernelContract,
-    arch: &HardwareSpec,
-) -> Result<CfgProgram, String> {
-    let mut lines =
-        isolate_target_entry(strip_ptx_comments_and_flatten(text), &contract.kernel_name)?;
-    let uses_2d_tid = lines
-        .iter()
-        .any(|l| l.contains("%tid.y") || l.contains("%ntid.y"));
-    if uses_2d_tid {
-        for ln in &mut lines {
-            if ln.contains("%tid.x") {
-                *ln = ln.replace("%tid.x", "%__tid_x_2d");
+fn supported_float_arithmetic(mnem: &str) -> bool {
+    let mut fields = mnem.split('.');
+    let Some(base) = fields.next() else {
+        return false;
+    };
+    if fields.next_back() != Some("f32") {
+        return false;
+    }
+    let mut rounding = false;
+    for flag in fields {
+        match flag {
+            "ftz" => (),
+            "sat" if matches!(base, "add" | "sub" | "mul" | "fma") => (),
+            "rn" | "rz" | "rm" | "rp"
+                if !rounding
+                    && matches!(base, "add" | "sub" | "mul" | "div" | "fma" | "sqrt" | "rcp") =>
+            {
+                rounding = true
             }
-            if ln.contains("%ntid.x") {
-                *ln = ln.replace("%ntid.x", "%__ntid_x_2d");
+            "approx"
+                if !rounding
+                    && matches!(
+                        base,
+                        "div" | "sqrt" | "rcp" | "rsqrt" | "ex2" | "lg2" | "cos" | "sin"
+                    ) =>
+            {
+                rounding = true
             }
+            "full" if !rounding && base == "div" => rounding = true,
+            _ => return false,
         }
     }
-    let kernel_name = extract_entry_name(&lines, &contract.kernel_name);
-    let (param_map, fp_declared_params) = bind_ptx_params(&lines, contract);
-    let shared_buffers = discover_shared_buffers(&lines);
+    true
+}
 
-    #[derive(Debug, Clone)]
-    enum FlatItem {
-        Label(String),
-        Branch {
-            pred: Option<(String, bool)>,
-            target: String,
-        },
-        Return {
-            pred: Option<(String, bool)>,
-        },
-        Inst {
-            pred: Option<(String, bool)>,
-            payload_id: usize,
-        },
+fn integer_type(ty: &str) -> Option<(u32, bool)> {
+    let bits = ty.strip_prefix(['s', 'u'])?.parse::<u32>().ok()?;
+    matches!(bits, 8 | 16 | 32 | 64).then_some((bits, ty.starts_with('s')))
+}
+
+fn integer_cvt(mnem: &str, source: SymExpr) -> SymExpr {
+    let parts = mnem.split('.').collect::<Vec<_>>();
+    let ["cvt", dst, src] = parts.as_slice() else {
+        return SymExpr::UnknownVal(format!("Unsupported conversion {mnem}"));
+    };
+    let (Some((from, signed)), Some((to, target_signed))) = (integer_type(src), integer_type(dst))
+    else {
+        return SymExpr::UnknownVal(format!("Unsupported conversion {mnem}"));
+    };
+    let value = if signed {
+        SymExpr::sign_ext(source, from)
+    } else {
+        SymExpr::zero_ext(source, from)
+    };
+    if to >= from && signed == target_signed {
+        value
+    } else if target_signed {
+        SymExpr::sign_ext(value, to)
+    } else {
+        SymExpr::zero_ext(value, to)
     }
+}
 
+fn float_tag(base: &str, mnem: &str) -> String {
+    let mut op = base.to_owned();
+    let has = |flag| mnem.split('.').any(|part| part == flag);
+    if has("approx") {
+        op.push_str("_approx");
+    } else if has("full") {
+        op.push_str("_full");
+    }
+    if has("ftz") {
+        op.push_str("_ftz");
+    }
+    for (flag, mode) in [
+        ("rz", "_RTZ"),
+        ("rm", "_RTN"),
+        ("rp", "_RTP"),
+        ("sat", "_sat"),
+    ] {
+        if has(flag) {
+            op.push_str(mode);
+        }
+    }
+    op
+}
+
+#[derive(Debug, Clone)]
+enum FlatItem {
+    Label(String),
+    Branch {
+        pred: Option<(String, bool)>,
+        target: String,
+    },
+    Return {
+        pred: Option<(String, bool)>,
+    },
+    Inst {
+        pred: Option<(String, bool)>,
+        payload_id: usize,
+    },
+}
+
+fn parse_instructions(lines: &[String]) -> (Vec<FlatItem>, Vec<PtxParsedInst>) {
     let mut payloads: Vec<PtxParsedInst> = Vec::new();
     let mut flat: Vec<FlatItem> = Vec::new();
     let mut in_body = false;
 
-    for ln in &lines {
+    for ln in lines {
         if ln.contains('{') && !in_body {
             in_body = true;
             if ln == "{" {
@@ -1813,6 +2353,111 @@ pub fn parse_ptx_to_cfg(
         });
     }
 
+    (flat, payloads)
+}
+
+pub fn parse_ptx_to_cfg(
+    text: &str,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+) -> Result<CfgProgram, String> {
+    parse_ptx_with_witness(text, contract, arch).map(|(cfg, _)| cfg)
+}
+
+pub(crate) fn parse_ptx_with_witness(
+    text: &str,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+) -> Result<(CfgProgram, Option<BTreeMap<String, i64>>), String> {
+    let groups = arch
+        .units
+        .iter()
+        .filter(|u| arch.is_thread_parallel_unit(u))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let &[group0, group1] = groups.as_slice() else {
+        return Err("Expected two declared thread groups for PTX".into());
+    };
+    let mut lines =
+        isolate_target_entry(strip_ptx_comments_and_flatten(text)?, &contract.kernel_name)?;
+    let shared_buffers = discover_shared_buffers(&lines)?;
+    let launch_reqs = extract_ptx_launch_requirements(&lines, &shared_buffers)?;
+    let mut layout = contract.clone();
+    let mut ambiguous = false;
+    let z_used = lines
+        .iter()
+        .any(|l| l.contains("%tid.z") || l.contains("%ntid.z"));
+    let multidimensional = z_used
+        || lines
+            .iter()
+            .any(|l| l.contains("%tid.y") || l.contains("%ntid.y"))
+        || launch_reqs.req_ntid.is_some_and(|(_, y, z)| y > 1 || z > 1)
+        || contract.launch_grid.as_ref().is_some_and(|g| {
+            g.ntid_y.is_some_and(|v| v > 1)
+                || g.ntid_z.is_some_and(|v| v > 1)
+                || g.ntid_x.is_some_and(|v| v < contract.threads_per_block)
+        });
+    if multidimensional {
+        let grid = layout.launch_grid.get_or_insert_with(|| LaunchGridSpec {
+            x: LaunchAxisSpec {
+                expr: contract.block_dim_expr.clone(),
+                abi_type: None,
+            },
+            y: None,
+            z: None,
+            ntid_x: None,
+            ntid_y: None,
+            ntid_z: None,
+            cluster_ctas: None,
+        });
+        let n = contract.threads_per_block;
+        let (x, y, z) = if let Some(required) = launch_reqs.req_ntid {
+            required
+        } else {
+            let mut axes = [
+                grid.ntid_x,
+                grid.ntid_y,
+                grid.ntid_z.or(if z_used { None } else { Some(1) }),
+            ];
+            if axes[0].is_none() && axes[1].is_none() && !z_used {
+                axes[0] = flattened_thread_width(&lines);
+            }
+            let product = axes
+                .iter()
+                .flatten()
+                .try_fold(1i64, |a, b| a.checked_mul(*b))
+                .ok_or("Thread layout product overflow")?;
+            ambiguous = n % product != 0
+                || (n != product && axes.iter().filter(|x| x.is_none()).count() != 1);
+            let [x, y, z] = axes.map(|v| v.map_or((n / product).max(1), |v| v));
+            if ambiguous {
+                (n, 1, 1)
+            } else {
+                (x, y, z)
+            }
+        };
+        grid.ntid_x = Some(x);
+        grid.ntid_y = Some(y);
+        grid.ntid_z = Some(z);
+        for ln in &mut lines {
+            if ln.contains("%tid.x") {
+                *ln = ln.replace("%tid.x", "%__tid_x_2d");
+            }
+            if ln.contains("%ntid.x") {
+                *ln = ln.replace("%ntid.x", "%__ntid_x_2d");
+            }
+        }
+    }
+    let kernel_name = extract_entry_name(&lines, &contract.kernel_name);
+    let contract = &layout;
+    let (param_map, fp_declared_params, mut abi_bindings, mut strict_abi_errors) =
+        bind_ptx_params(&lines, contract)?;
+    if ambiguous {
+        strict_abi_errors.push("Unresolved multidimensional PTX thread layout".into());
+    }
+
+    let param_extents: Vec<_> = abi_bindings.iter().map(|ab| ab.byte_width).collect();
+    let (flat, payloads) = parse_instructions(&lines);
     #[derive(Debug, Clone)]
     enum PendingTerm {
         Fallthrough,
@@ -1830,7 +2475,7 @@ pub fn parse_ptx_to_cfg(
     let mut cur_stmts: Vec<RawStmt> = Vec::new();
     let mut auto_idx = 0usize;
 
-    for item in flat {
+    for item in flat.iter().cloned() {
         match item {
             FlatItem::Label(lbl) => {
                 if !cur_stmts.is_empty() || temp_blocks.is_empty() {
@@ -1977,12 +2622,9 @@ pub fn parse_ptx_to_cfg(
 
     let mut ptr_env: BTreeMap<String, PtrInfo> = BTreeMap::new();
     let mut param_ptr_env: BTreeMap<String, (String, i64)> = BTreeMap::new();
-    let mut reg_param_origin: BTreeMap<String, (String, i64)> = BTreeMap::new();
-    let mut param_offset_sym: BTreeMap<(String, i64), (SymExpr, Vec<String>)> = BTreeMap::new();
-    let mut mulhi_env: BTreeMap<String, (SymExpr, String, i64, Vec<String>)> = BTreeMap::new();
+
     let mut mulhi_const_env: BTreeMap<String, (SymExpr, i64, Vec<String>)> = BTreeMap::new();
-    let mut fastdiv_shr_env: BTreeMap<String, (SymExpr, Vec<String>)> = BTreeMap::new();
-    let mut eq_one_pred: BTreeMap<String, (SymExpr, bool, Vec<String>)> = BTreeMap::new();
+
     let mut tmem_smem_slots: BTreeSet<String> = BTreeSet::new();
     let mut local_buffers: BTreeSet<String> = BTreeSet::new();
     for ln in &lines {
@@ -2041,6 +2683,8 @@ pub fn parse_ptx_to_cfg(
     let mut units_used: BTreeSet<String> = BTreeSet::new();
     let mut op_counter = 0usize;
     let mut fp_pred_guards: BTreeMap<String, String> = BTreeMap::new();
+    let mut fp_pred_bools: BTreeMap<String, BoolExpr> = BTreeMap::new();
+    let mut recorded_abi_reads: BTreeSet<(String, i64)> = BTreeSet::new();
 
     for _fp_round in 0..4 {
         let mut changed = false;
@@ -2087,14 +2731,19 @@ pub fn parse_ptx_to_cfg(
                         .trim_start_matches('[')
                         .trim_end_matches(']')
                         .trim();
-                    let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
+                    let (b_tok, off_val) = parse_param_base_and_offset(inner_p)?;
                     let b_ssa = match sst.use_map.get(b_tok) {
                         Some(s) => s.clone(),
                         None => b_tok.to_string(),
                     };
                     let (canon_pk, total_off, raw_sym_opt) =
                         if let Some((pk, poff)) = param_ptr_env.get(&b_ssa) {
-                            (Some(pk.clone()), poff + off_val, None)
+                            (
+                                Some(pk.clone()),
+                                poff.checked_add(off_val)
+                                    .ok_or("PTX parameter offset overflow")?,
+                                None,
+                            )
                         } else if let Some((pk, poff)) = extract_canonical_param(inner_p) {
                             (Some(pk), poff, Some(b_tok.to_string()))
                         } else {
@@ -2105,6 +2754,7 @@ pub fn parse_ptx_to_cfg(
                         total_off,
                         raw_sym_opt.as_deref(),
                         inner_p,
+                        None,
                         &param_map,
                         contract,
                     );
@@ -2219,29 +2869,7 @@ pub fn parse_ptx_to_cfg(
                     break;
                 }
             }
-            let mut common_orig: Option<(String, i64)> = None;
-            let mut all_same = !phi.incoming.is_empty();
-            for (_, inc_r) in &phi.incoming {
-                match reg_param_origin.get(inc_r) {
-                    Some(orig) => match &common_orig {
-                        None => common_orig = Some(orig.clone()),
-                        Some(prev) if prev == orig => {}
-                        _ => {
-                            all_same = false;
-                            break;
-                        }
-                    },
-                    None => {
-                        all_same = false;
-                        break;
-                    }
-                }
-            }
-            if all_same {
-                if let Some(orig) = common_orig {
-                    reg_param_origin.insert(phi.dst.clone(), orig);
-                }
-            }
+
             if phi
                 .incoming
                 .iter()
@@ -2252,6 +2880,13 @@ pub fn parse_ptx_to_cfg(
         }
 
         let mut bb_insts: Vec<CfgInst> = Vec::new();
+        if bb == 0 {
+            for err_msg in &strict_abi_errors {
+                bb_insts.push(CfgInst::UnsupportedEffect {
+                    reason: err_msg.clone(),
+                });
+            }
+        }
         let mut scanned_inst_len = 0usize;
 
         for (stmt_idx, sst) in ssa_blocks[bb].stmts.iter().enumerate() {
@@ -2277,7 +2912,7 @@ pub fn parse_ptx_to_cfg(
             let ops = &p.ops;
 
             let (inst_guard, pred_regs, unit_hint) = match &sst.pred_reg {
-                None => (BoolExpr::Lit(true), Vec::new(), "WARP_GROUP_0".to_string()),
+                None => (BoolExpr::Lit(true), Vec::new(), group0.to_string()),
                 Some((pr, neg)) => {
                     let g = if *neg {
                         BoolExpr::Not(Box::new(BoolExpr::Var(pr.clone())))
@@ -2286,7 +2921,7 @@ pub fn parse_ptx_to_cfg(
                     };
                     let u = match wg_pred_unit.get(pr) {
                         Some(mapped_u) if !*neg => mapped_u.clone(),
-                        _ => "WARP_GROUP_0".to_string(),
+                        _ => group0.to_string(),
                     };
                     (g, vec![pr.clone()], u)
                 }
@@ -2349,14 +2984,19 @@ pub fn parse_ptx_to_cfg(
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .trim();
-                let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
+                let (b_tok, off_val) = parse_param_base_and_offset(inner_p)?;
                 let b_ssa = match sst.use_map.get(b_tok) {
                     Some(s) => s.clone(),
                     None => b_tok.to_string(),
                 };
                 let (canon_pk, total_base_off, raw_sym_opt) =
                     if let Some((pk, poff)) = param_ptr_env.get(&b_ssa) {
-                        (Some(pk.clone()), poff + off_val, None)
+                        (
+                            Some(pk.clone()),
+                            poff.checked_add(off_val)
+                                .ok_or("PTX parameter offset overflow")?,
+                            None,
+                        )
                     } else if let Some((pk, poff)) = extract_canonical_param(inner_p) {
                         (Some(pk), poff, Some(b_tok.to_string()))
                     } else {
@@ -2387,27 +3027,93 @@ pub fn parse_ptx_to_cfg(
 
                 for (lane_i, orig_d) in raw_dsts.iter().enumerate() {
                     let dst = get_def(orig_d);
-                    let cur_off = total_base_off + (lane_i as i64) * elem_step;
+                    let cur_off = total_base_off
+                        .checked_add((lane_i as i64) * elem_step)
+                        .ok_or("PTX parameter lane offset overflow")?;
                     let (cands, primary, ve) = resolve_param_scalar_sym(
                         canon_pk.as_deref(),
                         cur_off,
                         raw_sym_opt.as_deref(),
                         inner_p,
+                        Some((mnem, &param_extents)),
                         &param_map,
                         contract,
                     );
                     if let Some(ref pk) = canon_pk {
-                        reg_param_origin.insert(dst.clone(), (pk.clone(), cur_off));
-                        let mut p_uses = collect_uses(&pred_regs);
-                        if !p_uses.contains(&dst) {
-                            p_uses.push(dst.clone());
+                        if recorded_abi_reads.insert((pk.clone(), cur_off)) {
+                            let p_idx_num = pk
+                                .strip_prefix("param_")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .ok_or_else(|| format!("Invalid parameter index {pk}"))?;
+                            let already_at_zero = cur_off == 0
+                                && abi_bindings.iter().any(|ab| {
+                                    ab.param_symbol == *pk
+                                        && ab.byte_offset == 0
+                                        && !ab.contract_target.is_empty()
+                                });
+                            if already_at_zero {
+                                for ab in abi_bindings
+                                    .iter_mut()
+                                    .filter(|ab| ab.param_symbol == *pk && ab.byte_offset == 0)
+                                {
+                                    ab.byte_width = elem_step;
+                                    ab.ir_type = mnem.to_string();
+                                }
+                            } else {
+                                let (b_kind, tgt, acc, b_src) = if let Some(tk) =
+                                    cands.iter().find(|k| contract.tensors.contains_key(*k))
+                                {
+                                    (
+                                        "tensor_ptr".to_string(),
+                                        tk.clone(),
+                                        Some(contract.tensors[tk].access.clone()),
+                                        "canonical_offset".to_string(),
+                                    )
+                                } else if let Some(sk) = cands
+                                    .iter()
+                                    .find(|k| contract.scalar_bindings.contains_key(*k))
+                                {
+                                    (
+                                        "scalar_binding".to_string(),
+                                        sk.clone(),
+                                        None,
+                                        "canonical_offset".to_string(),
+                                    )
+                                } else if let Some(dk) =
+                                    cands.iter().find(|k| contract.dims.contains_key(*k))
+                                {
+                                    (
+                                        "dim_scalar".to_string(),
+                                        dk.clone(),
+                                        None,
+                                        "canonical_offset".to_string(),
+                                    )
+                                } else {
+                                    (
+                                        "unbound_field".to_string(),
+                                        primary.clone(),
+                                        None,
+                                        "unbound".to_string(),
+                                    )
+                                };
+                                abi_bindings.push(AbiParamBinding {
+                                    param_index: p_idx_num,
+                                    param_symbol: pk.clone(),
+                                    byte_offset: cur_off,
+                                    byte_width: elem_step,
+                                    ir_type: mnem.to_string(),
+                                    binding_kind: b_kind,
+                                    contract_target: tgt,
+                                    access: acc,
+                                    binding_source: b_src,
+                                });
+                            }
                         }
-                        param_offset_sym.insert((pk.clone(), cur_off), (ve.clone(), p_uses));
                     }
                     if is_fp_param {
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
-                            val: ValueExpr::Const(format!("fp_param:{}", primary)),
+                            val: ValueExpr::F32(format!("fp_param:{}", primary)),
                             uses: collect_uses(&pred_regs),
                         });
                     } else if let Some(tkey) =
@@ -2616,9 +3322,6 @@ pub fn parse_ptx_to_cfg(
                         Some(s) => s.clone(),
                         None => src_raw.to_string(),
                     };
-                    if let Some(eq_info) = eq_one_pred.get(&s_ssa).cloned() {
-                        eq_one_pred.insert(dst.clone(), eq_info);
-                    }
                     BoolExpr::Var(s_ssa)
                 };
                 let be = wrap_pred_bool(&ops[0], be_raw);
@@ -2637,14 +3340,7 @@ pub fn parse_ptx_to_cfg(
                     Some(s) => s.clone(),
                     None => src_raw.to_string(),
                 };
-                if sst.pred_reg.is_none() {
-                    if let Some(orig) = reg_param_origin.get(&src_ssa).cloned() {
-                        reg_param_origin.insert(dst.clone(), orig);
-                    }
-                    if let Some(fd) = fastdiv_shr_env.get(&src_ssa).cloned() {
-                        fastdiv_shr_env.insert(dst.clone(), fd);
-                    }
-                }
+
                 if let Some(pp) = param_ptr_env.get(&src_ssa).cloned() {
                     param_ptr_env.insert(dst.clone(), pp);
                 } else if let Some((pk, poff)) = extract_canonical_param(src_raw) {
@@ -2717,6 +3413,36 @@ pub fn parse_ptx_to_cfg(
                         }
                     }
                     let se_raw = parse_atom_sym(src_raw, &sst.use_map, contract, arch);
+                    if sst.pred_reg.is_none()
+                        && matches!(mnem, "mov.b16" | "mov.b32" | "mov.u32" | "mov.s32")
+                    {
+                        if let SymExpr::Const(n) = &se_raw {
+                            let val = if mnem != "mov.b16"
+                                && (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(n)
+                            {
+                                Some(ValueExpr::Bits {
+                                    ty: "B32".into(),
+                                    width: 32,
+                                    value: n.rem_euclid(1i64 << 32) as u64,
+                                })
+                            } else if *n == 0 {
+                                Some(ValueExpr::Bits {
+                                    ty: "B16".into(),
+                                    width: 16,
+                                    value: 0,
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(val) = val {
+                                bb_insts.push(CfgInst::AssignVal {
+                                    dst: dst.clone(),
+                                    val,
+                                    uses: Vec::new(),
+                                })
+                            }
+                        }
+                    }
                     let se = wrap_pred_sym(&ops[0], se_raw);
                     let se_res = match &se {
                         SymExpr::Var(vn) => match sym_preview.get(vn) {
@@ -2760,9 +3486,6 @@ pub fn parse_ptx_to_cfg(
                         None => parse_atom_sym(lane_raw, &sst.use_map, contract, arch),
                     };
                     if lane_e == SymExpr::Const(0) {
-                        if let Some(orig) = reg_param_origin.get(&src_ssa).cloned() {
-                            reg_param_origin.insert(dst.clone(), orig);
-                        }
                         let se = wrap_pred_sym(
                             main_d,
                             parse_atom_sym(src_raw, &sst.use_map, contract, arch),
@@ -2782,11 +3505,11 @@ pub fn parse_ptx_to_cfg(
                 let dst = get_def(&ops[0]);
                 let tv = match sst.use_map.get(ops[1].trim()) {
                     Some(s) => ValueExpr::Var(s.clone()),
-                    None => ValueExpr::Const(ops[1].trim().to_string()),
+                    None => ValueExpr::F32(ops[1].trim().to_string()),
                 };
                 let fv = match sst.use_map.get(ops[2].trim()) {
                     Some(s) => ValueExpr::Var(s.clone()),
-                    None => ValueExpr::Const(ops[2].trim().to_string()),
+                    None => ValueExpr::F32(ops[2].trim().to_string()),
                 };
                 let p_raw = ops[3].trim();
                 let (neg, pname) = match p_raw.strip_prefix('!') {
@@ -2799,13 +3522,18 @@ pub fn parse_ptx_to_cfg(
                 };
                 let cond_tag = match fp_pred_guards.get(&p_ssa) {
                     Some(tag) => tag.clone(),
-                    None => p_ssa,
+                    None => p_ssa.clone(),
+                };
+                let base_cb = match fp_pred_bools.get(&p_ssa) {
+                    Some(cb) => cb.clone(),
+                    None => BoolExpr::Var(p_ssa),
                 };
                 let (then_arm, else_arm) = if neg { (fv, tv) } else { (tv, fv) };
                 bb_insts.push(CfgInst::AssignVal {
                     dst,
                     val: ValueExpr::Select {
                         cond: cond_tag,
+                        cond_bool: Some(Box::new(base_cb)),
                         then_val: Box::new(then_arm),
                         else_val: Box::new(else_arm),
                     },
@@ -2829,30 +3557,6 @@ pub fn parse_ptx_to_cfg(
                     Some(s) => s.clone(),
                     None => pname.to_string(),
                 };
-                if let Some((_div_e, is_eq_one, _div_u)) = eq_one_pred.get(&p_ssa) {
-                    let cond_means_eq1 = if neg { !*is_eq_one } else { *is_eq_one };
-                    let shr_side = if cond_means_eq1 {
-                        f_ssa.as_ref().and_then(|s| fastdiv_shr_env.get(s))
-                    } else {
-                        t_ssa.as_ref().and_then(|s| fastdiv_shr_env.get(s))
-                    };
-                    if let Some((q_expr, q_uses)) = shr_side {
-                        let wrapped = wrap_pred_sym(&ops[0], q_expr.clone());
-                        let mut u = q_uses.clone();
-                        for pr in &pred_regs {
-                            if !u.contains(pr) {
-                                u.push(pr.clone());
-                            }
-                        }
-                        sym_preview.insert(dst.clone(), wrapped.clone());
-                        bb_insts.push(CfgInst::AssignSym {
-                            dst,
-                            expr: wrapped,
-                            uses: u,
-                        });
-                        continue;
-                    }
-                }
                 let cond_e = if neg {
                     BoolExpr::Not(Box::new(BoolExpr::Var(p_ssa)))
                 } else {
@@ -2932,28 +3636,41 @@ pub fn parse_ptx_to_cfg(
                 } else {
                     None
                 };
-                if (mnem.starts_with("add.")
-                    || mnem.starts_with("sub.")
-                    || mnem.starts_with("mul.")
-                    || mnem.starts_with("div.")
-                    || mnem.starts_with("max.")
-                    || mnem.starts_with("min."))
-                    && ops.len() >= 3
-                {
+                let base_tag = mnem
+                    .split_once('.')
+                    .ok_or_else(|| format!("Invalid floating mnemonic {mnem}"))?
+                    .0;
+                let binary = matches!(base_tag, "add" | "sub" | "mul" | "div" | "max" | "min");
+                let unary = matches!(
+                    base_tag,
+                    "neg" | "abs" | "ex2" | "lg2" | "sqrt" | "rsqrt" | "sin" | "cos" | "rcp"
+                );
+                if (binary || unary || base_tag == "fma") && !supported_float_arithmetic(mnem) {
+                    bb_insts.push(CfgInst::UnsupportedEffect {
+                        reason: format!("Unsupported floating instruction {mnem}"),
+                    });
+                    bb_insts.push(CfgInst::OpaqueCompute {
+                        dst: dst_opt,
+                        mnemonic: mnem.to_string(),
+                        uses: collect_uses(&pred_regs),
+                    });
+                    continue;
+                }
+                if binary && ops.len() >= 3 {
                     if let Some(dst) = dst_opt {
                         let a_ssa = match sst.use_map.get(ops[1].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[1].trim().to_string()),
+                            None => ValueExpr::F32(ops[1].trim().to_string()),
                         };
                         let b_ssa = match sst.use_map.get(ops[2].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[2].trim().to_string()),
+                            None => ValueExpr::F32(ops[2].trim().to_string()),
                         };
-                        let op_tag = mnem.split('.').next().map_or("op", |v| v).to_string();
-                        let comm = op_tag == "add"
-                            || op_tag == "mul"
-                            || op_tag == "max"
-                            || op_tag == "min";
+                        let op_tag = float_tag(base_tag, mnem);
+                        let comm = base_tag == "add"
+                            || base_tag == "mul"
+                            || base_tag == "max"
+                            || base_tag == "min";
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
                             val: ValueExpr::Binary {
@@ -2971,28 +3688,29 @@ pub fn parse_ptx_to_cfg(
                     if let Some(dst) = dst_opt {
                         let a_v = match sst.use_map.get(ops[1].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[1].trim().to_string()),
+                            None => ValueExpr::F32(ops[1].trim().to_string()),
                         };
                         let b_v = match sst.use_map.get(ops[2].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[2].trim().to_string()),
+                            None => ValueExpr::F32(ops[2].trim().to_string()),
                         };
                         let c_v = match sst.use_map.get(ops[3].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[3].trim().to_string()),
+                            None => ValueExpr::F32(ops[3].trim().to_string()),
                         };
+
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
                             val: ValueExpr::Binary {
-                                op: "add".to_string(),
+                                op: float_tag("fma", mnem),
                                 lhs: Box::new(ValueExpr::Binary {
-                                    op: "mul".to_string(),
+                                    op: "fma_pair".to_string(),
                                     lhs: Box::new(a_v),
                                     rhs: Box::new(b_v),
                                     commutative: true,
                                 }),
                                 rhs: Box::new(c_v),
-                                commutative: true,
+                                commutative: false,
                             },
                             uses: collect_uses(&[]),
                         });
@@ -3003,7 +3721,7 @@ pub fn parse_ptx_to_cfg(
                     if let Some(dst) = dst_opt {
                         let src_v = match sst.use_map.get(ops[1].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[1].trim().to_string()),
+                            None => ValueExpr::F32(ops[1].trim().to_string()),
                         };
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
@@ -3022,14 +3740,44 @@ pub fn parse_ptx_to_cfg(
                         dst_opt.clone()
                     };
                     if let Some(dst) = shfl_dst {
-                        let src_v = match sst.use_map.get(ops[1].trim()) {
-                            Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[1].trim().to_string()),
+                        let src_ssa_opt = sst.use_map.get(ops[1].trim()).cloned();
+                        let src_is_val = src_ssa_opt
+                            .as_ref()
+                            .is_some_and(|s| val_tainted_regs.contains(s) || s.starts_with("%f"));
+                        if !src_is_val && mnem.starts_with("shfl.sync.down.") {
+                            let sym_v = SymExpr::Var(format!("__shfl_{}", dst));
+                            sym_preview.insert(dst.clone(), sym_v.clone());
+                            bb_insts.push(CfgInst::AssignSym {
+                                dst,
+                                expr: sym_v,
+                                uses: collect_uses(&[]),
+                            });
+                            continue;
+                        }
+                        let src_v = match src_ssa_opt {
+                            Some(s) => ValueExpr::Var(s),
+                            None => ValueExpr::F32(ops[1].trim().to_string()),
+                        };
+                        let shfl_op = if mnem.starts_with("shfl.sync.bfly.") && ops.len() >= 3 {
+                            let m_raw = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                            let m_res = match &m_raw {
+                                SymExpr::Var(vn) => match sym_preview.get(vn) {
+                                    Some(prev) => prev.clone(),
+                                    None => m_raw,
+                                },
+                                _ => m_raw,
+                            };
+                            match m_res.eval_const_i64() {
+                                Some(mv) if (0..32).contains(&mv) => format!("shfl_bfly:{}", mv),
+                                _ => "shfl_reduce".to_string(),
+                            }
+                        } else {
+                            "shfl_reduce".to_string()
                         };
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
                             val: ValueExpr::Unary {
-                                op: "shfl_reduce".to_string(),
+                                op: shfl_op,
                                 arg: Box::new(src_v),
                             },
                             uses: collect_uses(&[]),
@@ -3037,39 +3785,16 @@ pub fn parse_ptx_to_cfg(
                         continue;
                     }
                 }
-                if (mnem.starts_with("neg.")
-                    || mnem.starts_with("abs.")
-                    || mnem.starts_with("ex2.")
-                    || mnem.starts_with("lg2.")
-                    || mnem.starts_with("sqrt.")
-                    || mnem.starts_with("rsqrt.")
-                    || mnem.starts_with("rcp."))
-                    && ops.len() >= 2
-                {
+                if unary && ops.len() >= 2 {
                     if let Some(dst) = dst_opt {
                         let src_v = match sst.use_map.get(ops[1].trim()) {
                             Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[1].trim().to_string()),
-                        };
-                        let u_op = if mnem.starts_with("neg.") {
-                            "neg"
-                        } else if mnem.starts_with("abs.") {
-                            "abs"
-                        } else if mnem.starts_with("ex2.") {
-                            "exp"
-                        } else if mnem.starts_with("lg2.") {
-                            "ln"
-                        } else if mnem.starts_with("sqrt.") {
-                            "sqrt"
-                        } else if mnem.starts_with("rsqrt.") {
-                            "rsqrt"
-                        } else {
-                            "rcp"
+                            None => ValueExpr::F32(ops[1].trim().to_string()),
                         };
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
                             val: ValueExpr::Unary {
-                                op: u_op.to_string(),
+                                op: float_tag(base_tag, mnem),
                                 arg: Box::new(src_v),
                             },
                             uses: collect_uses(&[]),
@@ -3139,7 +3864,15 @@ pub fn parse_ptx_to_cfg(
                         if let SymExpr::Const(delta) =
                             parse_atom_sym(&ops[2], &sst.use_map, contract, arch)
                         {
-                            param_ptr_env.insert(dst.clone(), (pk, base_off + delta));
+                            param_ptr_env.insert(
+                                dst.clone(),
+                                (
+                                    pk,
+                                    base_off
+                                        .checked_add(delta)
+                                        .ok_or("PTX parameter offset overflow")?,
+                                ),
+                            );
                         }
                     }
                 }
@@ -3193,22 +3926,18 @@ pub fn parse_ptx_to_cfg(
                     };
                     let expr = wrap_pred_sym(
                         &ops[0],
-                        if mnem.contains(".s32") {
+                        if mnem.contains(".s32") || mnem.contains(".u32") {
+                            let sgn = mnem.contains(".s32");
                             let site = format!("ptx:{}:{}", mnem, dst);
                             if sst.pred_reg.is_none() {
-                                narrow_env
-                                    .insert(dst.clone(), (sum_raw.clone(), 32, true, site.clone()));
+                                narrow_env.insert(dst.clone(), (sum_raw.clone(), 32, sgn, site));
                             }
-                            SymExpr::NarrowCast {
-                                expr: Box::new(sum_raw),
-                                bits: 32,
-                                signed: true,
-                                site,
-                            }
+                            SymExpr::trunc_bits(sum_raw, 32)
                         } else {
                             sum_raw
                         },
                     );
+
                     sym_preview.insert(dst.clone(), expr.clone());
                     bb_insts.push(CfgInst::AssignSym {
                         dst,
@@ -3243,7 +3972,21 @@ pub fn parse_ptx_to_cfg(
                     continue;
                 }
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
-                let expr = wrap_pred_sym(&ops[0], SymExpr::sub(ea, eb));
+                let diff_raw = SymExpr::sub(ea.clone(), eb);
+                let expr = wrap_pred_sym(
+                    &ops[0],
+                    if mnem.contains(".s32") || mnem.contains(".u32") {
+                        let sgn = mnem.contains(".s32");
+                        let site = format!("ptx:{}:{}", mnem, dst);
+                        if sst.pred_reg.is_none() {
+                            narrow_env.insert(dst.clone(), (diff_raw.clone(), 32, sgn, site));
+                        }
+                        SymExpr::trunc_bits(diff_raw, 32)
+                    } else {
+                        diff_raw
+                    },
+                );
+
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -3314,84 +4057,26 @@ pub fn parse_ptx_to_cfg(
                 }
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                let a_ssa = sst.use_map.get(ops[1].trim()).cloned();
-                let b_ssa = sst.use_map.get(ops[2].trim()).cloned();
-                let (mut expr, mut inst_uses) = if mnem.contains(".u16") {
-                    (
-                        SymExpr::FloorDiv(Box::new(SymExpr::mul(ea, eb)), 65536),
-                        collect_uses(&pred_regs),
-                    )
-                } else {
-                    if let Some(ref b_s) = b_ssa {
-                        if let Some((pk, m_off)) = reg_param_origin.get(b_s) {
-                            if *m_off >= 4 {
-                                let mut xu = pred_regs.clone();
-                                if let Some(ref a_s) = a_ssa {
-                                    if !xu.contains(a_s) {
-                                        xu.push(a_s.clone());
-                                    }
-                                }
-                                mulhi_env.insert(dst.clone(), (ea.clone(), pk.clone(), *m_off, xu));
-                            }
-                        }
-                    }
-                    if !mulhi_env.contains_key(&dst) {
-                        if let Some(ref a_s) = a_ssa {
-                            if let Some((pk, m_off)) = reg_param_origin.get(a_s) {
-                                if *m_off >= 4 {
-                                    let mut xu = pred_regs.clone();
-                                    if let Some(ref b_s) = b_ssa {
-                                        if !xu.contains(b_s) {
-                                            xu.push(b_s.clone());
-                                        }
-                                    }
-                                    mulhi_env
-                                        .insert(dst.clone(), (eb.clone(), pk.clone(), *m_off, xu));
-                                }
-                            }
-                        }
-                    }
-                    let c_pair = match (&ea, &eb) {
-                        (_, SymExpr::Const(mc)) => Some((ea.clone(), *mc, a_ssa.clone())),
-                        (SymExpr::Const(mc), _) => Some((eb.clone(), *mc, b_ssa.clone())),
-                        _ => None,
-                    };
-                    if let Some((x_e, mc, x_s)) = c_pair {
-                        let mut xu = pred_regs.clone();
-                        if let Some(xs) = x_s {
-                            if !xu.contains(&xs) {
-                                xu.push(xs);
-                            }
-                        }
-                        mulhi_const_env.insert(dst.clone(), (x_e.clone(), mc, xu.clone()));
-                        if mnem.contains(".u32") {
-                            if let Some(d0) = invert_u32_magic_divisor(mc, 0) {
-                                (SymExpr::FloorDiv(Box::new(x_e), d0), xu)
-                            } else {
-                                (
-                                    SymExpr::Var(format!("__f2i_mulhi_{}", dst)),
-                                    pred_regs.clone(),
-                                )
-                            }
-                        } else {
-                            (
-                                SymExpr::Var(format!("__f2i_mulhi_{}", dst)),
-                                pred_regs.clone(),
-                            )
-                        }
-                    } else {
-                        (
-                            SymExpr::Var(format!("__f2i_mulhi_{}", dst)),
-                            pred_regs.clone(),
-                        )
-                    }
-                };
-                expr = wrap_pred_sym(&ops[0], expr);
-                for pr in &pred_regs {
-                    if !inst_uses.contains(pr) {
-                        inst_uses.push(pr.clone());
+                let inst_uses = collect_uses(&pred_regs);
+                if mnem == "mul.hi.u32" && sst.pred_reg.is_none() {
+                    if let (SymExpr::Const(mc), x) | (x, SymExpr::Const(mc)) = (&ea, &eb) {
+                        mulhi_const_env.insert(dst.clone(), (x.clone(), *mc, inst_uses.clone()));
                     }
                 }
+                let high = match mnem {
+                    "mul.hi.u16" | "mul.hi.u32" | "mul.hi.s16" | "mul.hi.s32" => {
+                        let bits = if mnem.ends_with("16") { 16 } else { 32 };
+                        let extend = if mnem.contains(".s") {
+                            SymExpr::sign_ext
+                        } else {
+                            SymExpr::trunc_bits
+                        };
+                        let product = SymExpr::mul(extend(ea, bits), extend(eb, bits));
+                        SymExpr::FloorDiv(Box::new(product), 1i64 << bits)
+                    }
+                    _ => SymExpr::UnknownVal(format!("Unsupported high product {mnem}")),
+                };
+                let expr = wrap_pred_sym(&ops[0], high);
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
@@ -3419,6 +4104,7 @@ pub fn parse_ptx_to_cfg(
                 }
                 if mnem.starts_with("mul.wide.") {
                     let w_signed = mnem.contains(".s32");
+                    let is_w32 = mnem.contains(".s32") || mnem.contains(".u32");
                     for raw_op in &[&ops[1], &ops[2]] {
                         if let Some(op_ssa) = sst.use_map.get(raw_op.trim()) {
                             if let Some((n_expr, bits, _, site)) = narrow_env.get(op_ssa) {
@@ -3435,6 +4121,18 @@ pub fn parse_ptx_to_cfg(
                             }
                         }
                     }
+                    if is_w32 {
+                        ea = if w_signed {
+                            SymExpr::sign_ext(ea, 32)
+                        } else {
+                            SymExpr::zero_ext(ea, 32)
+                        };
+                        eb = if w_signed {
+                            SymExpr::sign_ext(eb, 32)
+                        } else {
+                            SymExpr::zero_ext(eb, 32)
+                        };
+                    }
                 }
                 let prod_raw = SymExpr::mul(ea, eb);
                 let expr = if mnem.starts_with("mul.lo.")
@@ -3442,13 +4140,8 @@ pub fn parse_ptx_to_cfg(
                 {
                     let sgn = mnem.contains(".s32");
                     let site = format!("ptx:{}:{}", mnem, dst);
-                    narrow_env.insert(dst.clone(), (prod_raw.clone(), 32, sgn, site.clone()));
-                    SymExpr::NarrowCast {
-                        expr: Box::new(prod_raw),
-                        bits: 32,
-                        signed: sgn,
-                        site,
-                    }
+                    narrow_env.insert(dst.clone(), (prod_raw.clone(), 32, sgn, site));
+                    SymExpr::trunc_bits(prod_raw, 32)
                 } else {
                     prod_raw
                 };
@@ -3463,10 +4156,11 @@ pub fn parse_ptx_to_cfg(
 
             if (mnem.starts_with("mad.lo.") || mnem.starts_with("mad.wide.")) && ops.len() >= 4 {
                 let dst = get_def(&ops[0]);
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
-                let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                let mut ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                let mut eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if mnem.starts_with("mad.wide.") {
                     let w_signed = mnem.contains(".s32");
+                    let is_w32 = mnem.contains(".s32") || mnem.contains(".u32");
                     for raw_op in &[&ops[1], &ops[2]] {
                         if let Some(op_ssa) = sst.use_map.get(raw_op.trim()) {
                             if let Some((n_expr, bits, _, site)) = narrow_env.get(op_ssa) {
@@ -3482,6 +4176,18 @@ pub fn parse_ptx_to_cfg(
                                 }
                             }
                         }
+                    }
+                    if is_w32 {
+                        ea = if w_signed {
+                            SymExpr::sign_ext(ea, 32)
+                        } else {
+                            SymExpr::zero_ext(ea, 32)
+                        };
+                        eb = if w_signed {
+                            SymExpr::sign_ext(eb, 32)
+                        } else {
+                            SymExpr::zero_ext(eb, 32)
+                        };
                     }
                 }
                 let prod = SymExpr::mul(ea, eb);
@@ -3505,19 +4211,35 @@ pub fn parse_ptx_to_cfg(
                     });
                 } else {
                     let ec = parse_atom_sym(&ops[3], &sst.use_map, contract, arch);
-                    let sum_raw = SymExpr::add(prod, ec);
+                    let cancelled = if (mnem == "mad.lo.s32" || mnem == "mad.lo.u32")
+                        && sst.pred_reg.is_none()
+                    {
+                        sst.use_map
+                            .get(ops[3].trim())
+                            .and_then(|name| narrow_env.get(name))
+                            .and_then(|(v, bits, _, _)| {
+                                if let (32, SymExpr::Sub(x, y)) = (*bits, v) {
+                                    if let SymExpr::Var(name) = y.as_ref() {
+                                        if narrow_env.get(name).is_some_and(|(p, width, _, _)| {
+                                            *width == 32 && *p == prod
+                                        }) {
+                                            return Some((**x).clone());
+                                        }
+                                    }
+                                }
+                                None
+                            })
+                    } else {
+                        None
+                    };
+                    let sum_raw = cancelled.unwrap_or_else(|| SymExpr::add(prod, ec));
                     let expr = if mnem.starts_with("mad.lo.")
                         && (mnem.contains(".s32") || mnem.contains(".u32"))
                     {
                         let sgn = mnem.contains(".s32");
                         let site = format!("ptx:{}:{}", mnem, dst);
-                        narrow_env.insert(dst.clone(), (sum_raw.clone(), 32, sgn, site.clone()));
-                        SymExpr::NarrowCast {
-                            expr: Box::new(sum_raw),
-                            bits: 32,
-                            signed: sgn,
-                            site,
-                        }
+                        narrow_env.insert(dst.clone(), (sum_raw.clone(), 32, sgn, site));
+                        SymExpr::trunc_bits(sum_raw, 32)
                     } else {
                         sum_raw
                     };
@@ -3542,8 +4264,7 @@ pub fn parse_ptx_to_cfg(
                     _ => sh_raw.clone(),
                 };
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
-                if let SymExpr::Const(sh) = sh_e.strip_narrow() {
-                    let sh = *sh;
+                if let Some(sh) = sh_e.eval_const_i64() {
                     if (0..63).contains(&sh) {
                         let is_w64 =
                             mnem.contains(".b64") || mnem.contains(".u64") || mnem.contains(".s64");
@@ -3570,13 +4291,8 @@ pub fn parse_ptx_to_cfg(
                         {
                             let sgn = mnem.contains(".s32");
                             let site = format!("ptx:{}:{}", mnem, dst);
-                            narrow_env.insert(dst.clone(), (raw_sh.clone(), 32, sgn, site.clone()));
-                            SymExpr::NarrowCast {
-                                expr: Box::new(raw_sh),
-                                bits: 32,
-                                signed: sgn,
-                                site,
-                            }
+                            narrow_env.insert(dst.clone(), (raw_sh.clone(), 32, sgn, site));
+                            SymExpr::trunc_bits(raw_sh, 32)
                         } else {
                             raw_sh
                         };
@@ -3603,79 +4319,22 @@ pub fn parse_ptx_to_cfg(
             if mnem.starts_with("shr.") && ops.len() >= 3 {
                 let dst = get_def(&ops[0]);
                 let hi_ssa_opt = sst.use_map.get(ops[1].trim()).cloned();
-                let sh_ssa_opt = sst.use_map.get(ops[2].trim()).cloned();
-                if let (Some(ref hi_s), Some(ref sh_s)) = (&hi_ssa_opt, &sh_ssa_opt) {
-                    if let (Some((x_expr, pk, mul_off, x_uses)), Some((pk2, sh_off))) =
-                        (mulhi_env.get(hi_s), reg_param_origin.get(sh_s))
-                    {
-                        if pk == pk2 && *sh_off == *mul_off + 4 {
-                            let div_off = *mul_off - 4;
-                            let (div_sym, mut q_uses) =
-                                match param_offset_sym.get(&(pk.clone(), div_off)) {
-                                    Some((ds, du)) => (ds.clone(), du.clone()),
-                                    None => {
-                                        let (_, _, ve) = resolve_param_scalar_sym(
-                                            Some(pk.as_str()),
-                                            div_off,
-                                            None,
-                                            pk,
-                                            &param_map,
-                                            contract,
-                                        );
-                                        (ve, Vec::new())
-                                    }
-                                };
-                            for xu in x_uses {
-                                if !q_uses.contains(xu) {
-                                    q_uses.push(xu.clone());
-                                }
-                            }
-                            for pr in &pred_regs {
-                                if !q_uses.contains(pr) {
-                                    q_uses.push(pr.clone());
-                                }
-                            }
-                            if div_sym.first_unknown().is_none()
-                                && !matches!(div_sym, SymExpr::Const(d) if d > 0)
-                            {
-                                bb_insts.push(CfgInst::CastCheck {
-                                    site: format!("ptx:fastdivmod:{}", dst),
-                                    expr: div_sym.clone(),
-                                    bits: 0,
-                                    signed: true,
-                                    inst_guard: inst_guard.clone(),
-                                    uses: q_uses.clone(),
-                                });
-                            }
-                            let q_raw = match div_sym {
-                                SymExpr::Const(d) if d > 0 => {
-                                    SymExpr::FloorDiv(Box::new(x_expr.clone()), d)
-                                }
-                                SymExpr::Const(0) => SymExpr::Const(0),
-                                other => SymExpr::SymDiv(Box::new(x_expr.clone()), Box::new(other)),
-                            };
-                            if sst.pred_reg.is_none() {
-                                fastdiv_shr_env
-                                    .insert(dst.clone(), (q_raw.clone(), q_uses.clone()));
-                            }
-                            let expr = wrap_pred_sym(&ops[0], q_raw);
-                            sym_preview.insert(dst.clone(), expr.clone());
-                            bb_insts.push(CfgInst::AssignSym {
-                                dst,
-                                expr,
-                                uses: q_uses,
-                            });
-                            continue;
-                        }
-                    }
-                }
+
+                let shift_value = |raw| match mnem {
+                    "shr.u32" => SymExpr::trunc_bits(raw, 32),
+                    "shr.s32" => SymExpr::sign_ext(raw, 32),
+                    _ => raw,
+                };
                 let sh_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 if let SymExpr::Const(sh) = sh_e {
                     if let Some(ref hi_s) = hi_ssa_opt {
                         if mnem.contains(".u32") {
                             if let Some((x_e, mc, x_u)) = mulhi_const_env.get(hi_s) {
                                 if let Some(dc) = invert_u32_magic_divisor(*mc, sh) {
-                                    let q_raw = SymExpr::FloorDiv(Box::new(x_e.clone()), dc);
+                                    let q_raw = SymExpr::FloorDiv(
+                                        Box::new(SymExpr::trunc_bits(x_e.clone(), 32)),
+                                        dc,
+                                    );
                                     let mut qu = x_u.clone();
                                     for pr in &pred_regs {
                                         if !qu.contains(pr) {
@@ -3695,7 +4354,7 @@ pub fn parse_ptx_to_cfg(
                         }
                     }
                     if sh >= 0 && sh < 63 {
-                        let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                        let ea = shift_value(parse_atom_sym(&ops[1], &sst.use_map, contract, arch));
                         let expr =
                             wrap_pred_sym(&ops[0], SymExpr::FloorDiv(Box::new(ea), 1i64 << sh));
                         sym_preview.insert(dst.clone(), expr.clone());
@@ -3707,8 +4366,8 @@ pub fn parse_ptx_to_cfg(
                         continue;
                     }
                 }
-                let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
-                let sh_raw = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                let ea = shift_value(parse_atom_sym(&ops[1], &sst.use_map, contract, arch));
+                let sh_raw = SymExpr::trunc_bits(sh_e, 32);
                 let dyn_shr =
                     wrap_pred_sym(&ops[0], SymExpr::BitShr(Box::new(ea), Box::new(sh_raw)));
                 sym_preview.insert(dst.clone(), dyn_shr.clone());
@@ -3744,11 +4403,7 @@ pub fn parse_ptx_to_cfg(
                 }
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let den_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                let den_tainted = sst
-                    .use_map
-                    .get(ops[2].trim())
-                    .map_or(false, |ds| val_tainted_regs.contains(ds));
-                if !den_tainted && !matches!(den_e, SymExpr::Const(d) if d > 0) {
+                if !matches!(den_e, SymExpr::Const(d) if d > 0) {
                     let mut den_u = pred_regs.clone();
                     if let Some(ds) = sst.use_map.get(ops[2].trim()) {
                         if !den_u.contains(ds) {
@@ -3759,7 +4414,7 @@ pub fn parse_ptx_to_cfg(
                         site: format!("ptx:{}:{}", mnem, dst),
                         expr: den_e.clone(),
                         bits: 0,
-                        signed: true,
+                        signed: mnem.contains(".s"),
                         inst_guard: inst_guard.clone(),
                         uses: den_u,
                     });
@@ -3767,6 +4422,7 @@ pub fn parse_ptx_to_cfg(
                 let expr = wrap_pred_sym(
                     &ops[0],
                     match den_e {
+                        _ if mnem.contains(".s") => SymExpr::trunc_divmod(ea, den_e, false),
                         SymExpr::Const(den) if den > 0 => SymExpr::FloorDiv(Box::new(ea), den),
                         SymExpr::Const(0) => SymExpr::Const(0),
                         SymExpr::Const(_) => SymExpr::UnknownVal(p.raw_text.clone()),
@@ -3806,11 +4462,7 @@ pub fn parse_ptx_to_cfg(
                 }
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let den_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                let den_tainted = sst
-                    .use_map
-                    .get(ops[2].trim())
-                    .map_or(false, |ds| val_tainted_regs.contains(ds));
-                if !den_tainted && !matches!(den_e, SymExpr::Const(d) if d > 0) {
+                if !matches!(den_e, SymExpr::Const(d) if d > 0) {
                     let mut den_u = pred_regs.clone();
                     if let Some(ds) = sst.use_map.get(ops[2].trim()) {
                         if !den_u.contains(ds) {
@@ -3821,7 +4473,7 @@ pub fn parse_ptx_to_cfg(
                         site: format!("ptx:{}:{}", mnem, dst),
                         expr: den_e.clone(),
                         bits: 0,
-                        signed: true,
+                        signed: mnem.contains(".s"),
                         inst_guard: inst_guard.clone(),
                         uses: den_u,
                     });
@@ -3829,6 +4481,7 @@ pub fn parse_ptx_to_cfg(
                 let expr = wrap_pred_sym(
                     &ops[0],
                     match den_e {
+                        _ if mnem.contains(".s") => SymExpr::trunc_divmod(ea, den_e, true),
                         SymExpr::Const(den) if den > 0 => SymExpr::Mod(Box::new(ea), den),
                         SymExpr::Const(0) => SymExpr::Const(0),
                         SymExpr::Const(_) => SymExpr::UnknownVal(p.raw_text.clone()),
@@ -3880,21 +4533,16 @@ pub fn parse_ptx_to_cfg(
                     Some(s) => s.clone(),
                     None => ops[1].trim().to_string(),
                 };
-                let b_ssa = match sst.use_map.get(ops[2].trim()) {
-                    Some(s) => s.clone(),
-                    None => ops[2].trim().to_string(),
-                };
+
                 let ea = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
                 let eb = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
                 let eb_prev = match &eb {
                     SymExpr::Var(vn) => sym_preview.get(vn).cloned().or_else(|| Some(eb.clone())),
                     _ => Some(eb.clone()),
                 };
-                let is_high_align_mask = match eb_prev.as_ref().map(|e| e.strip_narrow()) {
-                    Some(SymExpr::Const(m)) => {
-                        *m < 0 || (*m >= 0x8000_0000 && (*m & 0xFFFF_0000) != 0)
-                    }
-                    _ => false,
+                let is_high_align_mask = match eb_prev.as_ref().and_then(|e| e.eval_const_i64()) {
+                    Some(m) => m < 0 || (m >= 0x8000_0000 && (m & 0xFFFF_0000) != 0),
+                    None => false,
                 };
                 if is_high_align_mask {
                     if let Some(pa) = ptr_env.get(&a_ssa).cloned() {
@@ -3917,7 +4565,7 @@ pub fn parse_ptx_to_cfg(
                         continue;
                     }
                 }
-                let _ = b_ssa;
+
                 let expr = wrap_pred_sym(&ops[0], SymExpr::BitAnd(Box::new(ea), Box::new(eb)));
                 sym_preview.insert(dst.clone(), expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
@@ -4300,13 +4948,31 @@ pub fn parse_ptx_to_cfg(
             if mnem.starts_with("cvt.") && ops.len() >= 2 {
                 let dst = get_def(&ops[0]);
                 if (mnem.contains(".s32.f32") || mnem.contains(".u32.f32")) && ops.len() == 2 {
-                    let expr = SymExpr::Var(format!("__f2i_{}", dst));
+                    let src_ssa = match sst.use_map.get(ops[1].trim()) {
+                        Some(s) => s.clone(),
+                        None => ops[1].trim().to_string(),
+                    };
+                    let signed = mnem.contains(".s32.f32");
+                    let name = if signed { "__f2i_s32" } else { "__f2i_u32" };
+                    let rounding = mnem
+                        .split('.')
+                        .find(|p| matches!(*p, "rzi" | "rpi" | "rmi" | "rni"))
+                        .ok_or_else(|| {
+                            format!("Missing float-to-integer rounding mode in {mnem}")
+                        })?;
+                    let expr = wrap_pred_sym(
+                        &ops[0],
+                        SymExpr::Var(format!(
+                            "{name}_{rounding}_{}:{src_ssa}:{dst}",
+                            mnem.contains(".ftz")
+                        )),
+                    );
                     sym_preview.insert(dst.clone(), expr.clone());
-                    bb_insts.push(CfgInst::AssignSym {
-                        dst,
-                        expr,
-                        uses: pred_regs.clone(),
-                    });
+                    let mut u = pred_regs.clone();
+                    if !u.contains(&src_ssa) && is_reg_token(ops[1].trim()) {
+                        u.push(src_ssa);
+                    }
+                    bb_insts.push(CfgInst::AssignSym { dst, expr, uses: u });
                     continue;
                 }
                 if mnem.contains(".f16")
@@ -4318,17 +4984,26 @@ pub fn parse_ptx_to_cfg(
                     || mnem.contains(".e5m2")
                 {
                     let m_parts: Vec<&str> = mnem.split('.').collect();
-                    let src_ty = m_parts.last().copied().map_or("", |v| v);
-                    let dst_ty = if m_parts.len() >= 2 {
-                        m_parts[m_parts.len() - 2]
-                    } else {
-                        ""
+                    let [_, modifiers @ .., dst_ty, src_ty] = m_parts.as_slice() else {
+                        return Err(format!("Missing conversion type in {mnem}"));
                     };
+                    let (src_ty, dst_ty) = (*src_ty, *dst_ty);
                     let src_is_int = matches!(
                         src_ty,
                         "s8" | "u8" | "s16" | "u16" | "s32" | "u32" | "s64" | "u64"
                     );
                     if src_is_int {
+                        if dst_ty != "f32" || !modifiers.iter().all(|flag| *flag == "rn") {
+                            bb_insts.push(CfgInst::UnsupportedEffect {
+                                reason: format!("Unsupported integer conversion {mnem}"),
+                            });
+                            bb_insts.push(CfgInst::OpaqueCompute {
+                                dst: Some(dst),
+                                mnemonic: mnem.to_string(),
+                                uses: collect_uses(&[]),
+                            });
+                            continue;
+                        }
                         let se = parse_atom_sym(ops[1].trim(), &sst.use_map, contract, arch);
                         let se_resolved = match &se {
                             SymExpr::Var(vn) => match sym_preview.get(vn) {
@@ -4339,25 +5014,84 @@ pub fn parse_ptx_to_cfg(
                         };
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
-                            val: ValueExpr::FromInt(se_resolved),
+                            val: ValueExpr::int_to_f32(
+                                se_resolved,
+                                integer_type(src_ty).ok_or("Missing integer type")?.0,
+                                src_ty.starts_with('s'),
+                            ),
                             uses: collect_uses(&[]),
                         });
                     } else {
-                        let src_v = match sst.use_map.get(ops[1].trim()) {
-                            Some(s) => ValueExpr::Var(s.clone()),
-                            None => ValueExpr::Const(ops[1].trim().to_string()),
-                        };
-                        let cvt_op = if dst_ty.contains("e4m3") && !mnem.contains("satfinite") {
-                            "trunc_fp8_e4m3"
+                        let packed = matches!(dst_ty, "bf16x2" | "f16x2") && src_ty == "f32";
+                        if packed && ops.len() != 3 {
+                            return Err(format!("Expected two floating inputs to {mnem}"));
+                        }
+                        let cvt_op = if !modifiers.iter().all(|flag| {
+                            matches!(
+                                *flag,
+                                "rn" | "rz" | "rm" | "rp" | "sat" | "ftz" | "satfinite"
+                            ) || (*flag == "rpi" && src_ty == "f32" && dst_ty == "f32")
+                        }) {
+                            bb_insts.push(CfgInst::UnsupportedEffect {
+                                reason: format!("Unsupported conversion {mnem}"),
+                            });
+                            "unknown_conversion"
+                        } else if dst_ty.contains("e4m3") {
+                            if mnem.contains("satfinite") {
+                                "cvt_fp8_e4m3_satfinite"
+                            } else {
+                                "trunc_fp8_e4m3"
+                            }
+                        } else if dst_ty.contains("e5m2") {
+                            if mnem.contains("satfinite") {
+                                "cvt_fp8_e5m2_satfinite"
+                            } else {
+                                "trunc_fp8_e5m2"
+                            }
+                        } else if matches!(dst_ty, "bf16" | "bf16x2") && src_ty == "f32" {
+                            if mnem.contains("satfinite") {
+                                "cvt_bf16_satfinite"
+                            } else {
+                                "cvt_bf16"
+                            }
+                        } else if matches!(dst_ty, "f16" | "f16x2") && src_ty == "f32" {
+                            if mnem.contains("satfinite") {
+                                "cvt_f16_satfinite"
+                            } else {
+                                "cvt_f16"
+                            }
+                        } else if dst_ty == "f32" && src_ty == "bf16" {
+                            "ext_bf16"
+                        } else if dst_ty == "f32" && src_ty == "f16" {
+                            "ext_f16"
+                        } else if dst_ty == "f32" && src_ty == "f32" && mnem.contains(".rpi") {
+                            "ceil"
                         } else {
-                            "copy"
+                            bb_insts.push(CfgInst::UnsupportedEffect {
+                                reason: format!("Unsupported conversion {mnem}"),
+                            });
+                            "unknown_conversion"
+                        };
+                        let convert = |raw: &str| ValueExpr::Unary {
+                            op: float_tag(cvt_op, mnem),
+                            arg: Box::new(match sst.use_map.get(raw.trim()) {
+                                Some(s) => ValueExpr::Var(s.clone()),
+                                None => ValueExpr::F32(raw.trim().to_string()),
+                            }),
+                        };
+                        let val = if packed {
+                            ValueExpr::Binary {
+                                op: "vec_pack".to_string(),
+                                lhs: Box::new(convert(&ops[2])),
+                                rhs: Box::new(convert(&ops[1])),
+                                commutative: false,
+                            }
+                        } else {
+                            convert(&ops[1])
                         };
                         bb_insts.push(CfgInst::AssignVal {
                             dst,
-                            val: ValueExpr::Unary {
-                                op: cvt_op.to_string(),
-                                arg: Box::new(src_v),
-                            },
+                            val,
                             uses: collect_uses(&[]),
                         });
                     }
@@ -4368,7 +5102,18 @@ pub fn parse_ptx_to_cfg(
                     Some(s) => s.clone(),
                     None => src_raw.to_string(),
                 };
-                if let Some(pi) = ptr_env.get(&src_ssa).cloned() {
+                if let Some(mut pi) = ptr_env.get(&src_ssa).cloned() {
+                    if mnem == "cvt.u64.u32" && pi.space == "smem" {
+                        pi.byte_offset = integer_cvt(mnem, pi.byte_offset);
+                    } else if !matches!(
+                        mnem,
+                        "cvt.s64.s64" | "cvt.u64.s64" | "cvt.s64.u64" | "cvt.u64.u64"
+                    ) {
+                        bb_insts.push(CfgInst::UnsupportedEffect {
+                            reason: format!("Unmodeled pointer conversion {mnem}"),
+                        });
+                        continue;
+                    }
                     ptr_env.insert(dst.clone(), pi.clone());
                     bb_insts.push(CfgInst::AssignPtr {
                         dst,
@@ -4377,8 +5122,9 @@ pub fn parse_ptx_to_cfg(
                     });
                     continue;
                 }
+
                 let inner = parse_atom_sym(src_raw, &sst.use_map, contract, arch);
-                if mnem.starts_with("cvt.s64.s32") || mnem.starts_with("cvt.u64.u32") {
+                if matches!(mnem, "cvt.s64.s32" | "cvt.u64.u32") {
                     let sgn = mnem.contains(".s32");
                     let check_e = match narrow_env.get(&src_ssa) {
                         Some((ne, _, _, _)) => ne.clone(),
@@ -4393,9 +5139,11 @@ pub fn parse_ptx_to_cfg(
                         uses: collect_uses(&pred_regs),
                     });
                 }
+                let out_expr = wrap_pred_sym(&ops[0], integer_cvt(mnem, inner));
+                sym_preview.insert(dst.clone(), out_expr.clone());
                 bb_insts.push(CfgInst::AssignSym {
                     dst,
-                    expr: inner,
+                    expr: out_expr,
                     uses: collect_uses(&[]),
                 });
                 continue;
@@ -4421,32 +5169,73 @@ pub fn parse_ptx_to_cfg(
                         });
                     }
                     Ok(cmp_op) => {
-                        let lhs_e = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
-                        let rhs_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
-                        let lhs_is_tid = match &lhs_e {
-                            SymExpr::Var(vn) => {
-                                vn == "tid"
-                                    || sym_preview.get(vn) == Some(&SymExpr::Var("tid".to_string()))
-                            }
-                            _ => false,
+                        let is_fp_cmp = mnem.contains(".f32")
+                            || mnem.contains(".f16")
+                            || mnem.contains(".bf16")
+                            || mnem.contains(".f64");
+                        let lhs_raw = ops[1].trim();
+                        let rhs_raw = ops[2].trim();
+                        let lhs_ssa = match sst.use_map.get(lhs_raw) {
+                            Some(s) => s.clone(),
+                            None => lhs_raw.to_string(),
                         };
-                        if lhs_is_tid {
-                            if let SymExpr::Const(cv) = rhs_e {
-                                if (cmp_op == CmpOp::Ge || cmp_op == CmpOp::Gt) && cv >= 128 {
-                                    wg_pred_unit.insert(dst.clone(), "WARP_GROUP_1".to_string());
-                                } else if (cmp_op == CmpOp::Lt
-                                    || cmp_op == CmpOp::Le
-                                    || cmp_op == CmpOp::Eq)
-                                    && cv <= 128
-                                {
-                                    wg_pred_unit.insert(dst.clone(), "WARP_GROUP_0".to_string());
+                        let mut bexpr = if is_fp_cmp {
+                            let unordered_true =
+                                matches!(parts[1], "equ" | "neu" | "ltu" | "leu" | "gtu" | "geu");
+                            let lv = match sst.use_map.get(lhs_raw) {
+                                Some(s) => ValueExpr::Var(s.clone()),
+                                None => ValueExpr::F32(lhs_raw.to_string()),
+                            };
+                            let rv = match sst.use_map.get(rhs_raw) {
+                                Some(s) => ValueExpr::Var(s.clone()),
+                                None => ValueExpr::F32(rhs_raw.to_string()),
+                            };
+                            BoolExpr::FpCmp {
+                                op: cmp_op,
+                                unordered_true,
+                                lhs: Box::new(lv),
+                                rhs: Box::new(rv),
+                            }
+                        } else {
+                            let mut lhs_e = parse_atom_sym(&ops[1], &sst.use_map, contract, arch);
+                            let mut rhs_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                            let lhs_is_tid = match &lhs_e {
+                                SymExpr::Var(vn) => {
+                                    vn == "tid"
+                                        || sym_preview.get(vn)
+                                            == Some(&SymExpr::Var("tid".to_string()))
+                                }
+                                _ => false,
+                            };
+                            if lhs_is_tid {
+                                if let SymExpr::Const(cv) = rhs_e {
+                                    if (cmp_op == CmpOp::Ge || cmp_op == CmpOp::Gt)
+                                        && cv >= arch.warp_group_threads
+                                    {
+                                        wg_pred_unit.insert(dst.clone(), group1.to_string());
+                                    } else if (cmp_op == CmpOp::Lt
+                                        || cmp_op == CmpOp::Le
+                                        || cmp_op == CmpOp::Eq)
+                                        && (cv < arch.warp_group_threads
+                                            || (cmp_op == CmpOp::Lt
+                                                && cv == arch.warp_group_threads))
+                                    {
+                                        wg_pred_unit.insert(dst.clone(), group0.to_string());
+                                    }
                                 }
                             }
-                        }
-                        let mut bexpr = BoolExpr::Cmp {
-                            op: cmp_op,
-                            lhs: Box::new(lhs_e),
-                            rhs: Box::new(rhs_e),
+                            if mnem.contains(".s32") {
+                                lhs_e = SymExpr::sign_ext(lhs_e, 32);
+                                rhs_e = SymExpr::sign_ext(rhs_e, 32);
+                            } else if mnem.contains(".u32") || mnem.contains(".b32") {
+                                lhs_e = SymExpr::zero_ext(lhs_e, 32);
+                                rhs_e = SymExpr::zero_ext(rhs_e, 32);
+                            }
+                            BoolExpr::Cmp {
+                                op: cmp_op,
+                                lhs: Box::new(lhs_e),
+                                rhs: Box::new(rhs_e),
+                            }
                         };
                         if ops.len() >= 4 && parts.len() >= 4 {
                             let c_ssa = match sst.use_map.get(ops[3].trim()) {
@@ -4459,14 +5248,8 @@ pub fn parse_ptx_to_cfg(
                                 bexpr = BoolExpr::Or(Box::new(bexpr), Box::new(c_ssa));
                             }
                         }
-                        let lhs_raw = ops[1].trim();
-                        let rhs_raw = ops[2].trim();
-                        let lhs_ssa = match sst.use_map.get(lhs_raw) {
-                            Some(s) => s.clone(),
-                            None => lhs_raw.to_string(),
-                        };
-                        if mnem.contains(".f32") || mnem.contains(".f16") || mnem.contains(".bf16")
-                        {
+                        if is_fp_cmp {
+                            fp_pred_bools.insert(dst.clone(), bexpr.clone());
                             if rhs_raw.eq_ignore_ascii_case("0fff800000") || rhs_raw == "-8388608" {
                                 if cmp_op == CmpOp::Eq {
                                     fp_pred_guards
@@ -4492,28 +5275,6 @@ pub fn parse_ptx_to_cfg(
                             && rhs_raw == "2139095040"
                         {
                             fp_pred_guards.insert(dst.clone(), format!("isfinite_pos:{}", lhs_ssa));
-                        }
-                        if (cmp_op == CmpOp::Eq || cmp_op == CmpOp::Ne) && ops.len() < 4 {
-                            let eq_flag = cmp_op == CmpOp::Eq;
-                            if rhs_raw == "1" {
-                                eq_one_pred.insert(
-                                    dst.clone(),
-                                    (
-                                        parse_atom_sym(lhs_raw, &sst.use_map, contract, arch),
-                                        eq_flag,
-                                        collect_uses(&pred_regs),
-                                    ),
-                                );
-                            } else if lhs_raw == "1" {
-                                eq_one_pred.insert(
-                                    dst.clone(),
-                                    (
-                                        parse_atom_sym(rhs_raw, &sst.use_map, contract, arch),
-                                        eq_flag,
-                                        collect_uses(&pred_regs),
-                                    ),
-                                );
-                            }
                         }
                         bb_insts.push(CfgInst::AssignBool {
                             dst,
@@ -4579,12 +5340,7 @@ pub fn parse_ptx_to_cfg(
                     inst_guard: inst_guard.clone(),
                     uses: collect_uses(&pred_regs),
                 });
-                let sync_units = [
-                    "WARP_GROUP_0",
-                    "WARP_GROUP_1",
-                    "TMA_ENGINE",
-                    "TCGEN05_ENGINE",
-                ];
+                let sync_units = [group0, group1, "TMA_ENGINE", "TCGEN05_ENGINE"];
                 for ua in &sync_units {
                     for ub in &sync_units {
                         bb_insts.push(CfgInst::SyncEvent {
@@ -4598,62 +5354,75 @@ pub fn parse_ptx_to_cfg(
                             flag_id: 0,
                             mode_id: 0,
                             explicit_lag: 0,
-                            inst_guard: BoolExpr::Lit(true),
-                            uses: Vec::new(),
+                            inst_guard: inst_guard.clone(),
+                            uses: collect_uses(&pred_regs),
                         });
                     }
                 }
                 continue;
             }
 
-            if mnem.starts_with("bar.sync") || mnem.starts_with("barrier.sync") {
+            let named_barrier = mnem.starts_with("bar.sync") || mnem.starts_with("barrier.sync");
+            if named_barrier || mnem.starts_with("bar.arrive") || mnem.starts_with("barrier.arrive")
+            {
                 op_counter += 1;
-                let bar_id = ops
-                    .first()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .map_or(0, |v| v);
-                let sync_units = ["WARP_GROUP_0", "WARP_GROUP_1", "TMA_ENGINE"];
-                for ua in &sync_units {
-                    for ub in &sync_units {
-                        bb_insts.push(CfgInst::SyncEvent {
-                            op_id: op_counter,
-                            kind: SyncKind::Barrier,
-                            src_unit: (*ua).to_string(),
-                            dst_unit: (*ub).to_string(),
-                            channel: format!("bar_{}", bar_id),
-                            slot_index: None,
-                            sem_class: "named_barrier".to_string(),
-                            flag_id: bar_id,
-                            mode_id: 0,
-                            explicit_lag: 0,
-                            inst_guard: BoolExpr::Lit(true),
-                            uses: Vec::new(),
-                        });
+                let resolve = |raw: &String| {
+                    raw.trim().parse::<i64>().ok().or_else(|| {
+                        sst.use_map
+                            .get(raw.trim())
+                            .and_then(|r| sym_preview.get(r))?
+                            .eval_const_i64()
+                    })
+                };
+                let Some(bar_id) = ops.first().and_then(resolve) else {
+                    bb_insts.push(CfgInst::UnsupportedEffect {
+                        reason: format!("Unresolved named barrier ID in {mnem}"),
+                    });
+                    continue;
+                };
+                let participants = match ops.get(1) {
+                    None => 0,
+                    Some(raw) => match resolve(raw) {
+                        Some(n) if n > 0 => n,
+                        _ => -1,
+                    },
+                };
+                if named_barrier {
+                    let sync_units = [group0, group1, "TMA_ENGINE"];
+                    for ua in &sync_units {
+                        for ub in &sync_units {
+                            bb_insts.push(CfgInst::SyncEvent {
+                                op_id: op_counter,
+                                kind: SyncKind::Barrier,
+                                src_unit: (*ua).to_string(),
+                                dst_unit: (*ub).to_string(),
+                                channel: format!("bar_{}", bar_id),
+                                slot_index: None,
+                                sem_class: "named_barrier".to_string(),
+                                flag_id: bar_id,
+                                mode_id: participants,
+                                explicit_lag: 0,
+                                inst_guard: inst_guard.clone(),
+                                uses: collect_uses(&pred_regs),
+                            });
+                        }
                     }
+                } else {
+                    bb_insts.push(CfgInst::SyncEvent {
+                        op_id: op_counter,
+                        kind: SyncKind::Signal,
+                        src_unit: unit_hint.clone(),
+                        dst_unit: group0.to_string(),
+                        channel: format!("bar_{}", bar_id),
+                        slot_index: None,
+                        sem_class: "named_barrier".to_string(),
+                        flag_id: bar_id,
+                        mode_id: participants,
+                        explicit_lag: 0,
+                        inst_guard,
+                        uses: collect_uses(&pred_regs),
+                    });
                 }
-                continue;
-            }
-
-            if mnem.starts_with("bar.arrive") || mnem.starts_with("barrier.arrive") {
-                op_counter += 1;
-                let bar_id = ops
-                    .first()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .map_or(0, |v| v);
-                bb_insts.push(CfgInst::SyncEvent {
-                    op_id: op_counter,
-                    kind: SyncKind::Signal,
-                    src_unit: unit_hint.clone(),
-                    dst_unit: "WARP_GROUP_0".to_string(),
-                    channel: format!("bar_{}", bar_id),
-                    slot_index: None,
-                    sem_class: "named_barrier".to_string(),
-                    flag_id: bar_id,
-                    mode_id: 0,
-                    explicit_lag: 0,
-                    inst_guard,
-                    uses: collect_uses(&pred_regs),
-                });
                 continue;
             }
 
@@ -4836,7 +5605,7 @@ pub fn parse_ptx_to_cfg(
                 units_used.insert("TCGEN05_ENGINE".to_string());
                 bb_insts.push(CfgInst::LifecycleEvent {
                     op_id: op_counter,
-                    kind: LifecycleKind::PoolAsyncWrite,
+                    kind: LifecycleKind::PoolEngineWrite,
                     unit: "TCGEN05_ENGINE".to_string(),
                     space: "tmem".to_string(),
                     target: "tcgen05_engine".to_string(),
@@ -4850,6 +5619,7 @@ pub fn parse_ptx_to_cfg(
             }
 
             if mnem.starts_with("mbarrier.init") {
+                proxy_fenced = false;
                 op_counter += 1;
                 let (chan, slot) = resolve_mbar_channel_and_slot(
                     ops,
@@ -4859,6 +5629,10 @@ pub fn parse_ptx_to_cfg(
                     contract,
                     arch,
                 );
+                let init_cnt = ops
+                    .last()
+                    .filter(|o| !o.contains('['))
+                    .map(|o| parse_atom_sym(o, &sst.use_map, contract, arch));
                 bb_insts.push(CfgInst::LifecycleEvent {
                     op_id: op_counter,
                     kind: LifecycleKind::BarrierInit,
@@ -4866,7 +5640,7 @@ pub fn parse_ptx_to_cfg(
                     space: "smem".to_string(),
                     target: chan,
                     slot_index: slot,
-                    byte_len: None,
+                    byte_len: init_cnt,
                     mode_id: 0,
                     inst_guard,
                     uses: collect_uses(&pred_regs),
@@ -5082,8 +5856,6 @@ pub fn parse_ptx_to_cfg(
                 || mnem.starts_with("wgmma.commit_group")
                 || mnem.starts_with("wgmma.wait_group")
                 || mnem.starts_with("tcgen05.fence")
-                || mnem.starts_with("cp.async.commit_group")
-                || mnem.starts_with("cp.async.bulk.commit_group")
                 || mnem.starts_with("st.param.")
                 || mnem.starts_with("st.local.")
             {
@@ -5117,24 +5889,52 @@ pub fn parse_ptx_to_cfg(
                 continue;
             }
 
-            if mnem.starts_with("cp.async.wait_group")
-                || mnem.starts_with("cp.async.wait_all")
-                || mnem.starts_with("cp.async.bulk.wait_group")
+            if mnem.starts_with("cp.async.wait")
+                || mnem.starts_with("cp.async.commit")
+                || mnem.starts_with("cp.async.bulk.wait")
+                || mnem.starts_with("cp.async.bulk.commit")
             {
+                let bulk = mnem.starts_with("cp.async.bulk.");
+                let (kind, lag) = match mnem {
+                    "cp.async.commit_group" | "cp.async.bulk.commit_group" => {
+                        (SyncKind::AsyncCommit, 0)
+                    }
+                    "cp.async.wait_all" => (SyncKind::AsyncWaitAll, 0),
+                    "cp.async.wait_group"
+                    | "cp.async.bulk.wait_group"
+                    | "cp.async.bulk.wait_group.read" => {
+                        let n = ops
+                            .first()
+                            .and_then(|v| v.trim().parse::<u8>().ok())
+                            .ok_or_else(|| format!("Invalid pending group count {mnem}"))?;
+                        (SyncKind::AsyncWait, i64::from(n))
+                    }
+                    _ => {
+                        bb_insts.push(CfgInst::UnsupportedEffect {
+                            reason: format!("Unsupported async operation {mnem}"),
+                        });
+                        continue;
+                    }
+                };
                 op_counter += 1;
                 bb_insts.push(CfgInst::SyncEvent {
                     op_id: op_counter,
-                    kind: SyncKind::Barrier,
-                    src_unit: "TMA_ENGINE".to_string(),
+                    kind,
+                    src_unit: if bulk {
+                        "TMA_ENGINE"
+                    } else {
+                        "CP_ASYNC_ENGINE"
+                    }
+                    .into(),
                     dst_unit: unit_hint,
-                    channel: "cp_async_group".to_string(),
+                    channel: if bulk { "bulk_group" } else { "copy_group" }.into(),
                     slot_index: None,
-                    sem_class: "mbarrier".to_string(),
+                    sem_class: "async_group".into(),
                     flag_id: 0,
-                    mode_id: 0,
-                    explicit_lag: 0,
-                    inst_guard: BoolExpr::Lit(true),
-                    uses: collect_uses(&[]),
+                    mode_id: i64::from(mnem.ends_with(".read")),
+                    explicit_lag: lag,
+                    inst_guard,
+                    uses: collect_uses(&pred_regs),
                 });
                 continue;
             }
@@ -5153,7 +5953,7 @@ pub fn parse_ptx_to_cfg(
                     op_id: op_counter,
                     kind: SyncKind::Signal,
                     src_unit: "TMA_ENGINE".to_string(),
-                    dst_unit: "WARP_GROUP_0".to_string(),
+                    dst_unit: group0.to_string(),
                     channel: chan,
                     slot_index: slot,
                     sem_class: "mbarrier".to_string(),
@@ -5184,6 +5984,23 @@ pub fn parse_ptx_to_cfg(
                     });
                 }
                 if mnem.contains("expect_tx") {
+                    let tx_bytes = ops
+                        .last()
+                        .filter(|o| !o.contains('['))
+                        .map(|o| parse_atom_sym(o, &sst.use_map, contract, arch));
+                    op_counter += 1;
+                    bb_insts.push(CfgInst::LifecycleEvent {
+                        op_id: op_counter,
+                        kind: LifecycleKind::BarrierExpectTx,
+                        unit: unit_hint.clone(),
+                        space: "smem".into(),
+                        target: chan.clone(),
+                        slot_index: slot.clone(),
+                        byte_len: tx_bytes.clone(),
+                        mode_id: 0,
+                        inst_guard: inst_guard.clone(),
+                        uses: collect_uses(&pred_regs),
+                    });
                     if saw_inline_mbar_tx {
                         saw_inline_mbar_tx = false;
                         op_counter += 1;
@@ -5212,10 +6029,6 @@ pub fn parse_ptx_to_cfg(
                         });
                         continue;
                     }
-                    let tx_bytes = ops
-                        .last()
-                        .filter(|o| !o.contains('['))
-                        .map(|o| parse_atom_sym(o, &sst.use_map, contract, arch));
                     pending_expect_tx = Some((chan, slot, tx_bytes));
                     continue;
                 }
@@ -5367,6 +6180,14 @@ pub fn parse_ptx_to_cfg(
                 let mut expect_bytes_opt = pending_expect_tx
                     .as_ref()
                     .and_then(|(_, _, b_opt)| b_opt.clone());
+                let box_bytes = src_ptr
+                    .as_ref()
+                    .filter(|p| p.space == "gm")
+                    .or_else(|| dst_ptr.as_ref().filter(|p| p.space == "gm"))
+                    .and_then(|p| contract.tensors.get(&p.buffer))
+                    .and_then(|t| t.tma_box_bytes_expr.as_deref())
+                    .map(kverify_ir::expr::parse_contract_expr)
+                    .transpose()?;
                 let mut shared_mbar_consumers = 1usize;
                 let mut matched_later_expect = false;
                 if mnem.contains("mbarrier::complete_tx") && ops.len() >= 3 && ops[2].contains('[')
@@ -5379,6 +6200,21 @@ pub fn parse_ptx_to_cfg(
                         contract,
                         arch,
                     );
+                    if is_tensor_bulk {
+                        op_counter += 1;
+                        bb_insts.push(CfgInst::LifecycleEvent {
+                            op_id: op_counter,
+                            kind: LifecycleKind::BarrierCompleteTx,
+                            unit: "TMA_ENGINE".into(),
+                            space: "smem".into(),
+                            target: target_chan.clone(),
+                            slot_index: target_slot.clone(),
+                            byte_len: box_bytes.clone(),
+                            mode_id: 0,
+                            inst_guard: inst_guard.clone(),
+                            uses: collect_uses(&pred_regs),
+                        });
+                    }
                     shared_mbar_consumers = 0;
                     for peer in &ssa_blocks[bb].stmts {
                         let pp = &payloads[peer.payload_id];
@@ -5459,7 +6295,7 @@ pub fn parse_ptx_to_cfg(
                     .and_then(|tb| tb.logical_slice_bytes_per_block_expr.as_ref())
                     .and_then(|es| kverify_ir::expr::parse_contract_expr(es).ok());
                 let nbytes = if is_tensor_bulk {
-                    if let Some(cs) = contract_slice_opt {
+                    if let Some(cs) = box_bytes.or(contract_slice_opt) {
                         cs
                     } else if shared_mbar_consumers <= 1 {
                         match expect_bytes_opt {
@@ -5485,6 +6321,12 @@ pub fn parse_ptx_to_cfg(
                 units_used.insert("TMA_ENGINE".to_string());
                 let is_bulk =
                     mnem.starts_with("cp.async.bulk") || mnem.starts_with("cp.reduce.async.bulk");
+                let dma_unit = if is_bulk {
+                    "TMA_ENGINE"
+                } else {
+                    "CP_ASYNC_ENGINE"
+                };
+                units_used.insert(dma_unit.into());
                 let cp_align = if is_bulk || mnem.starts_with("cp.async.cg") {
                     smem_align
                 } else {
@@ -5501,12 +6343,12 @@ pub fn parse_ptx_to_cfg(
                         bb_insts.push(CfgInst::LifecycleEvent {
                             op_id: op_counter,
                             kind: LifecycleKind::TmaTensorRead,
-                            unit: "TMA_ENGINE".to_string(),
+                            unit: dma_unit.into(),
                             space: "gm".to_string(),
                             target: sp.buffer,
                             slot_index: None,
                             byte_len: Some(nbytes.clone()),
-                            mode_id: 0,
+                            mode_id: if fenced_flag { 1 } else { 0 },
                             inst_guard: inst_guard.clone(),
                             uses: collect_uses(&pred_regs),
                         });
@@ -5514,7 +6356,7 @@ pub fn parse_ptx_to_cfg(
                         op_counter += 1;
                         bb_insts.push(CfgInst::MemAccess {
                             op_id: op_counter,
-                            unit: "TMA_ENGINE".to_string(),
+                            unit: dma_unit.into(),
                             kind: MemKind::Read,
                             space: sp.space.clone(),
                             buffer: sp.buffer,
@@ -5539,12 +6381,12 @@ pub fn parse_ptx_to_cfg(
                             bb_insts.push(CfgInst::LifecycleEvent {
                                 op_id: op_counter,
                                 kind: LifecycleKind::TmaTensorRead,
-                                unit: "TMA_ENGINE".to_string(),
+                                unit: dma_unit.into(),
                                 space: "gm".to_string(),
                                 target: dp.buffer.clone(),
                                 slot_index: None,
                                 byte_len: Some(nbytes.clone()),
-                                mode_id: 0,
+                                mode_id: if fenced_flag { 1 } else { 0 },
                                 inst_guard: inst_guard.clone(),
                                 uses: collect_uses(&pred_regs),
                             });
@@ -5553,12 +6395,12 @@ pub fn parse_ptx_to_cfg(
                         bb_insts.push(CfgInst::LifecycleEvent {
                             op_id: op_counter,
                             kind: LifecycleKind::TmaTensorWrite,
-                            unit: "TMA_ENGINE".to_string(),
+                            unit: dma_unit.into(),
                             space: "gm".to_string(),
                             target: dp.buffer,
                             slot_index: None,
                             byte_len: Some(nbytes),
-                            mode_id: 0,
+                            mode_id: if fenced_flag { 1 } else { 0 },
                             inst_guard: inst_guard.clone(),
                             uses: collect_uses(&pred_regs),
                         });
@@ -5566,7 +6408,7 @@ pub fn parse_ptx_to_cfg(
                         op_counter += 1;
                         bb_insts.push(CfgInst::MemAccess {
                             op_id: op_counter,
-                            unit: "TMA_ENGINE".to_string(),
+                            unit: dma_unit.into(),
                             kind: if is_reduce_bulk && dp.space == "gm" {
                                 MemKind::AtomicRmw
                             } else {
@@ -5617,7 +6459,7 @@ pub fn parse_ptx_to_cfg(
                         bb_insts.push(CfgInst::SyncEvent {
                             op_id: op_counter,
                             kind: SyncKind::Signal,
-                            src_unit: "TMA_ENGINE".to_string(),
+                            src_unit: dma_unit.into(),
                             dst_unit: consumer_eng,
                             channel: mbar_chan,
                             slot_index: mbar_slot,
@@ -5644,7 +6486,7 @@ pub fn parse_ptx_to_cfg(
                     bb_insts.push(CfgInst::SyncEvent {
                         op_id: op_counter,
                         kind: SyncKind::Signal,
-                        src_unit: "TMA_ENGINE".to_string(),
+                        src_unit: dma_unit.into(),
                         dst_unit: consumer_eng,
                         channel: mbar_chan,
                         slot_index: mbar_slot,
@@ -5672,7 +6514,7 @@ pub fn parse_ptx_to_cfg(
                     op_counter += 1;
                     bb_insts.push(CfgInst::LifecycleEvent {
                         op_id: op_counter,
-                        kind: LifecycleKind::PoolAsyncWrite,
+                        kind: LifecycleKind::PoolEngineWrite,
                         unit: eng.clone(),
                         space: "tmem".to_string(),
                         target: "tcgen05_engine".to_string(),
@@ -5858,9 +6700,10 @@ pub fn parse_ptx_to_cfg(
                 units_used.insert(unit_hint.clone());
                 if !ops[0].contains('[') {
                     for d_ssa in sst.def_map.values() {
+                        let unk_tag = format!("ptx:atom_old:{}", d_ssa);
                         bb_insts.push(CfgInst::AssignSym {
                             dst: d_ssa.clone(),
-                            expr: SymExpr::Const(0),
+                            expr: SymExpr::UnknownVal(unk_tag),
                             uses: Vec::new(),
                         });
                     }
@@ -5875,6 +6718,91 @@ pub fn parse_ptx_to_cfg(
                         arch,
                     ) {
                         if pi.space != "local" {
+                            let val_idx = addr_idx + 1;
+                            let mut atom_val_uses = Vec::new();
+                            let parse_atom_val =
+                                |tok_raw: &str, uses_out: &mut Vec<String>| -> Option<ValueExpr> {
+                                    let v_tok = tok_raw.trim();
+                                    if let Some(sv) = sst.use_map.get(v_tok) {
+                                        uses_out.push(sv.clone());
+                                        Some(ValueExpr::Var(sv.clone()))
+                                    } else if v_tok.parse::<i64>().is_ok()
+                                        || v_tok.starts_with("0f")
+                                        || v_tok.starts_with("0F")
+                                    {
+                                        Some(ValueExpr::F32(v_tok.to_string()))
+                                    } else {
+                                        None
+                                    }
+                                };
+                            let a_ty = if mnem.contains(".f32") {
+                                if mnem.contains(".noftz") {
+                                    "f32"
+                                } else {
+                                    "f32_ftz"
+                                }
+                            } else if mnem.contains(".f16") {
+                                "f16"
+                            } else if mnem.contains(".bf16") {
+                                "bf16"
+                            } else if mnem.contains(".f64") {
+                                "f64"
+                            } else if mnem.contains(".u64")
+                                || mnem.contains(".b64")
+                                || mnem.contains(".s64")
+                            {
+                                "u64"
+                            } else {
+                                "u32"
+                            };
+                            let known_op = if mnem.contains(".add.") {
+                                Some("add")
+                            } else if mnem.contains(".min.") {
+                                Some("min")
+                            } else if mnem.contains(".max.") {
+                                Some("max")
+                            } else if mnem.contains(".exch.") {
+                                Some("exch")
+                            } else if mnem.contains(".and.") {
+                                Some("and")
+                            } else if mnem.contains(".or.") {
+                                Some("or")
+                            } else if mnem.contains(".xor.") {
+                                Some("xor")
+                            } else if mnem.contains(".inc.") {
+                                Some("inc")
+                            } else if mnem.contains(".dec.") {
+                                Some("dec")
+                            } else if mnem.contains(".cas.") {
+                                Some("cas")
+                            } else {
+                                None
+                            };
+                            let atom_v_expr = match known_op {
+                                Some("cas") if val_idx + 1 < ops.len() => {
+                                    let cmp_arg = parse_atom_val(&ops[val_idx], &mut atom_val_uses);
+                                    let swp_arg =
+                                        parse_atom_val(&ops[val_idx + 1], &mut atom_val_uses);
+                                    match (cmp_arg, swp_arg) {
+                                        (Some(ce), Some(se)) => Some(ValueExpr::Binary {
+                                            op: format!("atomic_cas_{}", a_ty),
+                                            lhs: Box::new(ce),
+                                            rhs: Box::new(se),
+                                            commutative: false,
+                                        }),
+                                        _ => None,
+                                    }
+                                }
+                                Some(a_op) if a_op != "cas" && val_idx < ops.len() => {
+                                    parse_atom_val(&ops[val_idx], &mut atom_val_uses).map(|arg_e| {
+                                        ValueExpr::Unary {
+                                            op: format!("atomic_{}_{}", a_op, a_ty),
+                                            arg: Box::new(arg_e),
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
                             op_counter += 1;
                             bb_insts.push(CfgInst::MemAccess {
                                 op_id: op_counter,
@@ -5893,9 +6821,9 @@ pub fn parse_ptx_to_cfg(
                                 inst_guard,
                                 dcci_covered: false,
                                 proxy_fenced,
-                                value_expr: None,
+                                value_expr: atom_v_expr,
                                 uses: collect_uses(&pred_regs),
-                                val_uses: Vec::new(),
+                                val_uses: atom_val_uses,
                             });
                         }
                     }
@@ -5934,12 +6862,12 @@ pub fn parse_ptx_to_cfg(
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .trim();
-                let (b_tok, off_val) = parse_param_base_and_offset(inner_p);
-                let b_ssa = match sst.use_map.get(b_tok) {
-                    Some(s) => s.clone(),
-                    None => b_tok.to_string(),
-                };
                 if !mnem.contains(".global") && !mnem.contains(".shared") {
+                    let (b_tok, off_val) = parse_param_base_and_offset(inner_p)?;
+                    let b_ssa = match sst.use_map.get(b_tok) {
+                        Some(s) => s.clone(),
+                        None => b_tok.to_string(),
+                    };
                     if let Some((pk, poff)) = param_ptr_env.get(&b_ssa).cloned() {
                         let elem_step =
                             if mnem.contains(".b8") || mnem.contains(".u8") || mnem.contains(".s8")
@@ -5970,25 +6898,25 @@ pub fn parse_ptx_to_cfg(
                         };
                         for (lane_i, orig_d) in iter_dsts.iter().enumerate() {
                             let d_each = get_def(orig_d);
-                            let cur_off = poff + off_val + (lane_i as i64) * elem_step;
+                            let cur_off = poff
+                                .checked_add(off_val)
+                                .ok_or("PTX parameter offset overflow")?
+                                .checked_add((lane_i as i64) * elem_step)
+                                .ok_or("PTX parameter lane offset overflow")?;
                             let (cands, primary, ve) = resolve_param_scalar_sym(
                                 Some(pk.as_str()),
                                 cur_off,
                                 None,
                                 inner_p,
+                                Some((mnem, &param_extents)),
                                 &param_map,
                                 contract,
                             );
-                            reg_param_origin.insert(d_each.clone(), (pk.clone(), cur_off));
-                            let mut p_uses = collect_uses(&pred_regs);
-                            if !p_uses.contains(&d_each) {
-                                p_uses.push(d_each.clone());
-                            }
-                            param_offset_sym.insert((pk.clone(), cur_off), (ve.clone(), p_uses));
+
                             if is_fp {
                                 bb_insts.push(CfgInst::AssignVal {
                                     dst: d_each,
-                                    val: ValueExpr::Const(format!("fp_param:{}", primary)),
+                                    val: ValueExpr::F32(format!("fp_param:{}", primary)),
                                     uses: collect_uses(&pred_regs),
                                 });
                             } else if let Some(tkey) =
@@ -6095,7 +7023,7 @@ pub fn parse_ptx_to_cfg(
                                 SymExpr::Const(width),
                             ),
                             alignment_req: align_w,
-                            inst_guard,
+                            inst_guard: inst_guard.clone(),
                             dcci_covered: false,
                             proxy_fenced,
                             value_expr: None,
@@ -6140,6 +7068,11 @@ pub fn parse_ptx_to_cfg(
                                     dst: d_each.clone(),
                                     expr: SymExpr::UninterpretedLoad {
                                         tensor: pi.buffer.clone(),
+                                        bits: u8::try_from(lane_step * 8)
+                                            .map_err(|_| format!("Invalid width for {mnem}"))?,
+                                        signed: mnem
+                                            .split('.')
+                                            .any(|t| matches!(t, "s8" | "s16" | "s32" | "s64")),
                                         index: Box::new(lane_off),
                                     },
                                     uses: collect_uses(&pred_regs),
@@ -6162,11 +7095,11 @@ pub fn parse_ptx_to_cfg(
                                         .and_then(|od| sst.use_map.get(*od))
                                         .cloned();
                                     match prev_opt {
-                                        Some(prev_ssa) => ValueExpr::Binary {
-                                            op: "pad_merge".to_string(),
-                                            lhs: Box::new(base_in),
-                                            rhs: Box::new(ValueExpr::Var(prev_ssa)),
-                                            commutative: false,
+                                        Some(prev_ssa) => ValueExpr::Select {
+                                            cond: format!("{:?}", inst_guard),
+                                            cond_bool: Some(Box::new(inst_guard.clone())),
+                                            then_val: Box::new(base_in),
+                                            else_val: Box::new(ValueExpr::Var(prev_ssa)),
                                         },
                                         None => base_in,
                                     }
@@ -6270,7 +7203,18 @@ pub fn parse_ptx_to_cfg(
                                 || tk.starts_with("0f")
                                 || tk.starts_with("0F")
                             {
-                                lane_exprs.push(ValueExpr::Const((*tk).to_string()));
+                                let lane_bits = u32::try_from(width * 8 / st_toks.len() as i64)
+                                    .map_err(|_| "Invalid store width")?;
+                                lane_exprs.push(
+                                    if mnem.contains(".f32")
+                                        || tk.starts_with("0f")
+                                        || tk.starts_with("0F")
+                                    {
+                                        ValueExpr::F32((*tk).to_string())
+                                    } else {
+                                        ValueExpr::integer_literal(tk, lane_bits)?
+                                    },
+                                );
                             }
                         }
                         let v_expr = if lane_exprs.is_empty() {
@@ -6366,7 +7310,22 @@ pub fn parse_ptx_to_cfg(
         blocks: cfg_blocks,
         units_used,
         structured_loops: Vec::new(),
+        abi_bindings,
+        launch_reqs,
     };
     prog.recompute_cfg_edges();
-    Ok(prog)
+    let witness = if strict_abi_errors.is_empty() {
+        division::zero_input_division_witness(
+            &flat,
+            &payloads,
+            shared_buffers,
+            &prog,
+            &param_extents,
+            contract,
+            arch,
+        )
+    } else {
+        None
+    };
+    Ok((prog, witness))
 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
-use kverify_core::contract::{AbiIntType, KernelContract};
+use kverify_core::contract::{AbiIntType, KernelContract, RacePolicy};
 use kverify_core::report::Finding;
 use kverify_ir::cfg::{LifecycleKind, MemKind};
 use kverify_ir::expr::{
@@ -53,7 +53,7 @@ fn coalesce_mem_ops_for_bounds(mem_ops: &[LoweredMemOp]) -> Vec<CoalescedMemFami
             Vec<usize>,
             BoolExpr,
             i64,
-            bool,
+            Option<String>,
             SymExpr,
             i64,
         ),
@@ -86,19 +86,26 @@ fn coalesce_mem_ops_for_bounds(mem_ops: &[LoweredMemOp]) -> Vec<CoalescedMemFami
             });
             continue;
         }
-        let is_idem_const = matches!(&mop.value_expr, Some(ValueExpr::Const(_)))
-            && mop.physical_lo == mop.logical_lo
-            && mop.physical_hi == mop.logical_hi;
+        let const_val_key = match &mop.value_expr {
+            Some(c @ (ValueExpr::F32(_) | ValueExpr::Bits { .. }))
+                if mop.physical_lo == mop.logical_lo && mop.physical_hi == mop.logical_hi =>
+            {
+                Some(format!("{c:?}"))
+            }
+            _ => None,
+        };
         let (base_lo, c_off) = split_affine_base_and_const(&mop.physical_lo);
         let key = (
             mop.unit.clone(),
             mop.space.clone(),
             mop.buffer.clone(),
-            mop.kind.as_str().to_string(),
+            atomic_tag(mop)
+                .map_or(mop.kind.as_str(), |tag| tag)
+                .to_string(),
             mop.active_loops.clone(),
             mop.guard.clone(),
             mop.alignment_req,
-            is_idem_const,
+            const_val_key,
             base_lo,
             span_b,
         );
@@ -164,56 +171,243 @@ fn coalesce_mem_ops_for_bounds(mem_ops: &[LoweredMemOp]) -> Vec<CoalescedMemFami
     out
 }
 
-fn extract_dim_only_conjuncts(
-    bexpr: &BoolExpr,
-    allowed_syms: &BTreeSet<String>,
-    out: &mut Vec<BoolExpr>,
-) {
-    match bexpr {
-        BoolExpr::And(l, r) => {
-            extract_dim_only_conjuncts(l, allowed_syms, out);
-            extract_dim_only_conjuncts(r, allowed_syms, out);
+fn instantiate_skolem_access(
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    kernel: &AnalyzedKernel,
+    loops: &[usize],
+    predicate: &BoolExpr,
+    coords: &BTreeMap<String, SymExpr>,
+) -> Result<BoolExpr, String> {
+    let has_nd_grid = contract.has_nd_grid();
+    let bdim_e = if has_nd_grid {
+        SymExpr::Const(1)
+    } else {
+        parse_contract_expr(&contract.block_dim_expr)?
+    };
+    let sub_cap = arch.sub_cores_per_core.max(1);
+    let mut valid = BoolExpr::Lit(true);
+    let mut enabled = predicate.clone();
+
+    let mut bind_axis = |name: &str, hi_opt: Option<SymExpr>| {
+        let val_e = coords
+            .get(name)
+            .cloned()
+            .map_or_else(|| SymExpr::Const(0), |e| e);
+        valid = BoolExpr::and(
+            valid.clone(),
+            BoolExpr::cmp(CmpOp::Ge, val_e.clone(), SymExpr::Const(0)),
+        );
+        if let Some(hi_e) = hi_opt {
+            valid = BoolExpr::and(
+                valid.clone(),
+                BoolExpr::cmp(CmpOp::Ge, hi_e.clone(), SymExpr::Const(1)),
+            );
+            valid = BoolExpr::and(valid.clone(), BoolExpr::cmp(CmpOp::Lt, val_e.clone(), hi_e));
         }
-        other => {
-            let mut fvars = BTreeSet::new();
-            collect_bool_vars(other, &mut fvars);
-            if other.first_unknown().is_none()
-                && !matches!(other, BoolExpr::Var(_))
-                && fvars.iter().all(|v| allowed_syms.contains(v))
-            {
-                out.push(other.clone());
-            }
+        enabled = subst_bool(&enabled, name, &val_e);
+    };
+
+    bind_axis("tid", Some(SymExpr::Const(contract.threads_per_block)));
+    bind_axis("block_idx", Some(bdim_e));
+    bind_axis("sub_block_idx", Some(SymExpr::Const(sub_cap)));
+    if has_nd_grid {
+        for (cvar, gopt) in [
+            ("ctaid_x", Some(contract.grid_x_expr())),
+            ("ctaid_y", contract.grid_y_expr()),
+            ("ctaid_z", contract.grid_z_expr()),
+        ] {
+            let ge = match gopt {
+                Some(gs) => parse_contract_expr(gs)?,
+                None => SymExpr::Const(1),
+            };
+            bind_axis(cvar, Some(ge));
+        }
+    } else {
+        for cvar in ["ctaid_x", "ctaid_y", "ctaid_z"] {
+            bind_axis(cvar, None);
         }
     }
+    bind_axis("__dma_row", None);
+    for &id in loops {
+        let lp = &kernel.loops[id];
+        bind_axis(&lp.iv_name, Some(lp.trip_count.clone()));
+    }
+    Ok(BoolExpr::and(valid, enabled))
 }
 
-fn build_op_can_fire_bool(
+fn check_missing_access(
     ctx: &SmtContext<'_>,
     kernel: &AnalyzedKernel,
-    active_loops: &[usize],
-    guard: &BoolExpr,
-) -> BoolExpr {
-    let mut acc = BoolExpr::Lit(true);
-    for &lp_idx in active_loops {
-        if let Some(lp) = kernel.loops.get(lp_idx) {
-            let mut lp_vars = BTreeSet::new();
-            collect_sym_vars(&lp.trip_count, &mut lp_vars);
-            if lp.trip_count.first_unknown().is_none()
-                && lp_vars.iter().all(|v| ctx.allowed_symbols.contains(v))
-            {
-                acc = BoolExpr::and(
-                    acc,
-                    BoolExpr::cmp(CmpOp::Ge, lp.trip_count.clone(), SymExpr::Const(1)),
-                );
+    arch: &HardwareSpec,
+    z3: &mut Z3Process,
+    required: &BoolExpr,
+    accesses: &[(&[usize], &BoolExpr)],
+) -> Result<SatOutcome, String> {
+    let has_nd_grid = ctx.contract.has_nd_grid();
+    let bdim_e = if has_nd_grid {
+        SymExpr::Const(1)
+    } else {
+        parse_contract_expr(&ctx.contract.block_dim_expr)?
+    };
+    let max_tid = (ctx.contract.threads_per_block - 1).max(0);
+    let max_sb = (arch.sub_cores_per_core.max(1) - 1).max(0);
+
+    let mut covered = BoolExpr::Lit(false);
+    let zero_coords: BTreeMap<String, SymExpr> = BTreeMap::new();
+    for &(loops, predicate) in accesses {
+        let zero_inst =
+            instantiate_skolem_access(ctx.contract, arch, kernel, loops, predicate, &zero_coords)?;
+        covered = BoolExpr::or(covered, zero_inst);
+
+        let mut hi_coords: BTreeMap<String, SymExpr> = BTreeMap::new();
+        hi_coords.insert("tid".to_string(), SymExpr::Const(max_tid));
+        hi_coords.insert(
+            "block_idx".to_string(),
+            SymExpr::sub(bdim_e.clone(), SymExpr::Const(1)),
+        );
+        hi_coords.insert("sub_block_idx".to_string(), SymExpr::Const(max_sb));
+        if has_nd_grid {
+            for (cvar, gopt) in [
+                ("ctaid_x", Some(ctx.contract.grid_x_expr())),
+                ("ctaid_y", ctx.contract.grid_y_expr()),
+                ("ctaid_z", ctx.contract.grid_z_expr()),
+            ] {
+                let ge = match gopt {
+                    Some(gs) => parse_contract_expr(gs)?,
+                    None => SymExpr::Const(1),
+                };
+                hi_coords.insert(cvar.to_string(), SymExpr::sub(ge, SymExpr::Const(1)));
             }
         }
+        for &id in loops {
+            let lp = &kernel.loops[id];
+            hi_coords.insert(
+                lp.iv_name.clone(),
+                SymExpr::sub(lp.trip_count.clone(), SymExpr::Const(1)),
+            );
+        }
+        let hi_inst =
+            instantiate_skolem_access(ctx.contract, arch, kernel, loops, predicate, &hi_coords)?;
+        covered = BoolExpr::or(covered, hi_inst);
     }
-    let mut dim_conjs = Vec::new();
-    extract_dim_only_conjuncts(guard, &ctx.allowed_symbols, &mut dim_conjs);
-    for dc in dim_conjs {
-        acc = BoolExpr::and(acc, dc);
+
+    let mut seen_witnesses: BTreeSet<Vec<(String, i64)>> = BTreeSet::new();
+    for _round in 0..8 {
+        let shape = match z3
+            .probe(|z| ctx.check_single(z, required, &BoolExpr::not(covered.clone()), &[]))?
+        {
+            SatOutcome::Sat(w) => w,
+            result => return Ok(result),
+        };
+        let mut refined = false;
+        for &(loops, predicate) in accesses {
+            let mut domain = SmtContext::new(ctx.contract)?;
+            domain.bind_exec_domain(arch, kernel, loops)?;
+            let mut pred_vars = BTreeSet::new();
+            kverify_ir::expr::collect_bool_vars(predicate, &mut pred_vars);
+            if pred_vars.contains("__dma_row") {
+                domain.declare_var("__dma_row");
+                domain.add_constraint(BoolExpr::cmp(
+                    CmpOp::Ge,
+                    SymExpr::Var("__dma_row".to_string()),
+                    SymExpr::Const(0),
+                ));
+            }
+            for name in &ctx.contract.dim_order {
+                domain.add_constraint(BoolExpr::cmp(
+                    CmpOp::Eq,
+                    SymExpr::Var(name.clone()),
+                    SymExpr::Const(*shape.get(name).ok_or("Missing shape coordinate")?),
+                ));
+            }
+            let mut wvars = vec![
+                "tid",
+                "block_idx",
+                "sub_block_idx",
+                "ctaid_x",
+                "ctaid_y",
+                "ctaid_z",
+                "__dma_row",
+            ];
+            for &id in loops {
+                wvars.push(kernel.loops[id].iv_name.as_str());
+            }
+            match z3.probe(|z| domain.check_single(z, required, predicate, &wvars))? {
+                SatOutcome::Unsat => (),
+                SatOutcome::Sat(coord_w) => {
+                    let mut c_map: BTreeMap<String, SymExpr> = BTreeMap::new();
+                    let mut sig: Vec<(String, i64)> = Vec::new();
+                    for &vn in &wvars {
+                        if let Some(&cv) = coord_w.get(vn) {
+                            c_map.insert(vn.to_string(), SymExpr::Const(cv));
+                            sig.push((vn.to_string(), cv));
+                        }
+                    }
+                    if !seen_witnesses.insert(sig) {
+                        return Ok(SatOutcome::Unknown(
+                            "No finite piecewise execution coordinate schedule proved for all shapes"
+                                .into(),
+                        ));
+                    }
+                    let inst = instantiate_skolem_access(
+                        ctx.contract,
+                        arch,
+                        kernel,
+                        loops,
+                        predicate,
+                        &c_map,
+                    )?;
+                    covered = BoolExpr::or(covered, inst);
+                    refined = true;
+                    break;
+                }
+                result => return Ok(result),
+            }
+        }
+        if !refined {
+            for &(loops, predicate) in accesses {
+                let mut domain = SmtContext::new(ctx.contract)?;
+                domain.bind_exec_domain(arch, kernel, loops)?;
+                let mut pred_vars = BTreeSet::new();
+                kverify_ir::expr::collect_bool_vars(predicate, &mut pred_vars);
+                if pred_vars.contains("__dma_row") {
+                    domain.declare_var("__dma_row");
+                    domain.add_constraint(BoolExpr::cmp(
+                        CmpOp::Ge,
+                        SymExpr::Var("__dma_row".to_string()),
+                        SymExpr::Const(0),
+                    ));
+                }
+                for name in &ctx.contract.dim_order {
+                    domain.add_constraint(BoolExpr::cmp(
+                        CmpOp::Eq,
+                        SymExpr::Var(name.clone()),
+                        SymExpr::Const(*shape.get(name).ok_or("Missing shape coordinate")?),
+                    ));
+                }
+                let _ = domain.check_single(z3, required, predicate, &[])?;
+            }
+            return ctx.check_single(z3, required, &BoolExpr::not(covered), &[]);
+        }
     }
-    acc
+    Ok(SatOutcome::Unknown(
+        "No finite piecewise execution coordinate schedule proved for all shapes".into(),
+    ))
+}
+
+fn atomic_tag(mop: &LoweredMemOp) -> Option<&str> {
+    if mop.kind != MemKind::AtomicRmw {
+        return None;
+    }
+    match &mop.value_expr {
+        Some(ValueExpr::Unary { op, .. } | ValueExpr::Binary { op, .. })
+            if op.starts_with("atomic_") =>
+        {
+            Some(op)
+        }
+        _ => None,
+    }
 }
 
 fn build_grid_positive_exprs(contract: &KernelContract) -> Result<(BoolExpr, SymExpr), String> {
@@ -245,13 +439,18 @@ fn build_grid_positive_exprs(contract: &KernelContract) -> Result<(BoolExpr, Sym
 }
 
 fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) -> SymExpr {
-    let tid_var = SymExpr::Var(format!("tid{}", inst_idx));
+    let tid_var = SymExpr::Var(format!("__kv_tid{}", inst_idx));
+    let sb_var = SymExpr::Var(format!("__kv_sb{}", inst_idx));
     let dma_var = SymExpr::Var(format!("__dma_row_{}", inst_idx));
-    let base = subst_sym(&subst_sym(expr, "tid", &tid_var), "__dma_row", &dma_var);
+    let base = subst_sym(
+        &subst_sym(&subst_sym(expr, "tid", &tid_var), "sub_block_idx", &sb_var),
+        "__dma_row",
+        &dma_var,
+    );
     if has_nd_grid {
-        let cx = SymExpr::Var(format!("ctaid_x_{}", inst_idx));
-        let cy = SymExpr::Var(format!("ctaid_y_{}", inst_idx));
-        let cz = SymExpr::Var(format!("ctaid_z_{}", inst_idx));
+        let cx = SymExpr::Var(format!("__kv_ctaid_x_{}", inst_idx));
+        let cy = SymExpr::Var(format!("__kv_ctaid_y_{}", inst_idx));
+        let cz = SymExpr::Var(format!("__kv_ctaid_z_{}", inst_idx));
         subst_sym(
             &subst_sym(
                 &subst_sym(
@@ -266,18 +465,31 @@ fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) 
             &cz,
         )
     } else {
-        subst_sym(&base, "block_idx", &SymExpr::Var(format!("b{}", inst_idx)))
+        subst_sym(
+            &base,
+            "block_idx",
+            &SymExpr::Var(format!("__kv_b{}", inst_idx)),
+        )
     }
 }
 
 fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: bool) -> BoolExpr {
-    let tid_var = SymExpr::Var(format!("tid{}", inst_idx));
+    let tid_var = SymExpr::Var(format!("__kv_tid{}", inst_idx));
+    let sb_var = SymExpr::Var(format!("__kv_sb{}", inst_idx));
     let dma_var = SymExpr::Var(format!("__dma_row_{}", inst_idx));
-    let base = subst_bool(&subst_bool(bexpr, "tid", &tid_var), "__dma_row", &dma_var);
+    let base = subst_bool(
+        &subst_bool(
+            &subst_bool(bexpr, "tid", &tid_var),
+            "sub_block_idx",
+            &sb_var,
+        ),
+        "__dma_row",
+        &dma_var,
+    );
     if has_nd_grid {
-        let cx = SymExpr::Var(format!("ctaid_x_{}", inst_idx));
-        let cy = SymExpr::Var(format!("ctaid_y_{}", inst_idx));
-        let cz = SymExpr::Var(format!("ctaid_z_{}", inst_idx));
+        let cx = SymExpr::Var(format!("__kv_ctaid_x_{}", inst_idx));
+        let cy = SymExpr::Var(format!("__kv_ctaid_y_{}", inst_idx));
+        let cz = SymExpr::Var(format!("__kv_ctaid_z_{}", inst_idx));
         subst_bool(
             &subst_bool(
                 &subst_bool(
@@ -292,11 +504,19 @@ fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: boo
             &cz,
         )
     } else {
-        subst_bool(&base, "block_idx", &SymExpr::Var(format!("b{}", inst_idx)))
+        subst_bool(
+            &base,
+            "block_idx",
+            &SymExpr::Var(format!("__kv_b{}", inst_idx)),
+        )
     }
 }
 
-fn active_witness_vec(active_loops: &[usize], has_nd_grid: bool) -> Vec<String> {
+fn active_witness_vec(
+    kernel: &AnalyzedKernel,
+    active_loops: &[usize],
+    has_nd_grid: bool,
+) -> Vec<String> {
     let mut v = vec![
         "block_idx".to_string(),
         "tid".to_string(),
@@ -307,27 +527,293 @@ fn active_witness_vec(active_loops: &[usize], has_nd_grid: bool) -> Vec<String> 
         v.push("ctaid_y".to_string());
         v.push("ctaid_z".to_string());
     }
-    if !active_loops.is_empty() {
-        v.push("step".to_string());
-    }
-    if active_loops.len() >= 2 {
-        v.push("step_1".to_string());
-    }
-    if active_loops.len() >= 3 {
-        v.push("step_2".to_string());
-    }
+    v.extend(
+        active_loops
+            .iter()
+            .map(|&i| kernel.loops[i].iv_name.clone()),
+    );
     v
+}
+
+pub fn build_causal_prefix_guard(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    ctx: &SmtContext<'_>,
+    seq_order: usize,
+    active_loops: &[usize],
+) -> BoolExpr {
+    let mut prefix = BoolExpr::Lit(true);
+    for cob in &kernel.cast_obligations {
+        if cob.bits == 0
+            && cob.seq_order < seq_order
+            && cob.active_loops == active_loops
+            && ctx.can_compile_sym(&cob.expr)
+            && ctx.can_compile_bool(&cob.guard)
+        {
+            let ok = BoolExpr::or(
+                BoolExpr::not(cob.guard.clone()),
+                BoolExpr::cmp(CmpOp::Ne, cob.expr.clone(), SymExpr::Const(0)),
+            );
+            prefix = BoolExpr::and(prefix, ok);
+        }
+    }
+    for mop in &kernel.mem_ops {
+        if mop.space == "gm"
+            && mop.seq_order < seq_order
+            && mop.active_loops == active_loops
+            && !bool_mentions_dma_row(&mop.guard)
+            && ctx.can_compile_sym(&mop.physical_lo)
+            && ctx.can_compile_sym(&mop.physical_hi)
+            && ctx.can_compile_bool(&mop.guard)
+        {
+            if let Some(ts) = contract.tensors.get(&mop.buffer) {
+                if let Ok(te) = parse_contract_expr(&ts.total_elements_expr) {
+                    let alloc_e = SymExpr::mul(te, SymExpr::Const(ts.elem_bytes));
+                    let in_b = BoolExpr::and(
+                        BoolExpr::cmp(CmpOp::Ge, mop.physical_lo.clone(), SymExpr::Const(0)),
+                        BoolExpr::cmp(CmpOp::Le, mop.physical_hi.clone(), alloc_e),
+                    );
+                    prefix =
+                        BoolExpr::and(prefix, BoolExpr::or(BoolExpr::not(mop.guard.clone()), in_b));
+                }
+            }
+        }
+    }
+    if let Some(&lp0_idx) = active_loops.first() {
+        if let Some(lp0) = kernel.loops.get(lp0_idx) {
+            let iv_v = SymExpr::Var(lp0.iv_name.clone());
+            let step_gt0 = BoolExpr::cmp(CmpOp::Gt, iv_v.clone(), SymExpr::Const(0));
+            let prev_iv = SymExpr::sub(iv_v, SymExpr::Const(1));
+            for mop in &kernel.mem_ops {
+                if mop.space == "gm"
+                    && mop.active_loops == active_loops
+                    && !bool_mentions_dma_row(&mop.guard)
+                    && ctx.can_compile_sym(&mop.physical_lo)
+                    && ctx.can_compile_sym(&mop.physical_hi)
+                    && mop.guard.first_unknown().is_none()
+                {
+                    if let Some(ts) = contract.tensors.get(&mop.buffer) {
+                        if let Ok(te) = parse_contract_expr(&ts.total_elements_expr) {
+                            let alloc_e = SymExpr::mul(te, SymExpr::Const(ts.elem_bytes));
+                            for sub_e in [SymExpr::Const(0), prev_iv.clone()] {
+                                let g0 = subst_bool(&mop.guard, &lp0.iv_name, &sub_e);
+                                let lo0 = subst_sym(&mop.physical_lo, &lp0.iv_name, &sub_e);
+                                let hi0 = subst_sym(&mop.physical_hi, &lp0.iv_name, &sub_e);
+                                let ok0 = BoolExpr::or(
+                                    BoolExpr::not(g0),
+                                    BoolExpr::and(
+                                        BoolExpr::cmp(CmpOp::Ge, lo0, SymExpr::Const(0)),
+                                        BoolExpr::cmp(CmpOp::Le, hi0, alloc_e.clone()),
+                                    ),
+                                );
+                                prefix = BoolExpr::and(
+                                    prefix,
+                                    BoolExpr::or(BoolExpr::not(step_gt0.clone()), ok0),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    prefix
+}
+
+fn bool_mentions_dma_row(bexpr: &BoolExpr) -> bool {
+    let mut vars = BTreeSet::new();
+    collect_bool_vars(bexpr, &mut vars);
+    vars.iter().any(|v| v.starts_with("__dma_row"))
 }
 
 pub fn verify_memory_safety(
     kernel: &AnalyzedKernel,
     contract: &KernelContract,
     arch: &HardwareSpec,
+    f2i_nonzero_bounds: &BTreeMap<String, (i128, i128)>,
     z3: &mut Z3Process,
+    division_witness: Option<&BTreeMap<String, i64>>,
 ) -> (Vec<Finding>, Vec<String>) {
     let mut findings: Vec<Finding> = Vec::new();
     let mut unknowns: Vec<String> = Vec::new();
     let has_nd_grid = contract.has_nd_grid();
+
+    let default_witness: BTreeMap<String, i64> = match SmtContext::new(contract) {
+        Ok(c) => c.default_dim_point(),
+        Err(e) => {
+            unknowns.push(e);
+            return (findings, unknowns);
+        }
+    };
+
+    if let Some((rx, ry, rz)) = kernel.launch_reqs.req_ntid {
+        match rx.checked_mul(ry).and_then(|p| p.checked_mul(rz)) {
+            None => {
+                let mut w = default_witness.clone();
+                w.insert("threads_per_block".to_string(), contract.threads_per_block);
+                findings.push(Finding {
+                    category: "abi".to_string(),
+                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
+                    message: format!(
+                        "Kernel .reqntid ({}, {}, {}) product overflows 64-bit integer",
+                        rx, ry, rz
+                    ),
+                    witness: w,
+                });
+            }
+            Some(req_prod) if contract.threads_per_block != req_prod => {
+                let mut w = default_witness.clone();
+                w.insert("threads_per_block".to_string(), contract.threads_per_block);
+                w.insert("reqntid_product".to_string(), req_prod);
+                findings.push(Finding {
+                    category: "abi".to_string(),
+                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
+                    message: format!(
+                        "Contract threads_per_block ({}) violates kernel .reqntid product ({})",
+                        contract.threads_per_block, req_prod
+                    ),
+                    witness: w,
+                });
+            }
+            Some(_) => {
+                if let Some(lg) = &contract.launch_grid {
+                    for (axis_lbl, decl_opt, req_v) in [
+                        ("ntid_x", lg.ntid_x, rx),
+                        ("ntid_y", lg.ntid_y, ry),
+                        ("ntid_z", lg.ntid_z, rz),
+                    ] {
+                        if let Some(dv) = decl_opt {
+                            if dv != req_v {
+                                let mut w = default_witness.clone();
+                                w.insert(axis_lbl.to_string(), dv);
+                                findings.push(Finding {
+                                    category: "abi".to_string(),
+                                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
+                                    message: format!(
+                                        "Contract launch_grid {} ({}) violates kernel .reqntid ({}, {}, {})",
+                                        axis_lbl, dv, rx, ry, rz
+                                    ),
+                                    witness: w,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((mx, my, mz)) = kernel.launch_reqs.max_ntid {
+        match mx.checked_mul(my).and_then(|p| p.checked_mul(mz)) {
+            None => {
+                unknowns.push(format!(
+                    "Kernel .maxntid ({}, {}, {}) product overflows 64-bit integer",
+                    mx, my, mz
+                ));
+            }
+            Some(max_prod) if contract.threads_per_block > max_prod => {
+                let mut w = default_witness.clone();
+                w.insert("threads_per_block".to_string(), contract.threads_per_block);
+                w.insert("maxntid_product".to_string(), max_prod);
+                findings.push(Finding {
+                    category: "abi".to_string(),
+                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
+                    message: format!(
+                        "Contract threads_per_block ({}) exceeds kernel .maxntid ceiling ({})",
+                        contract.threads_per_block, max_prod
+                    ),
+                    witness: w,
+                });
+            }
+            Some(_) => {
+                if let Some(lg) = &contract.launch_grid {
+                    for (axis_lbl, decl_opt, lim_v) in [
+                        ("ntid_x", lg.ntid_x, mx),
+                        ("ntid_y", lg.ntid_y, my),
+                        ("ntid_z", lg.ntid_z, mz),
+                    ] {
+                        if let Some(dv) = decl_opt {
+                            if dv > lim_v {
+                                let mut w = default_witness.clone();
+                                w.insert(axis_lbl.to_string(), dv);
+                                findings.push(Finding {
+                                    category: "abi".to_string(),
+                                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
+                                    message: format!(
+                                        "Contract launch_grid {} ({}) exceeds kernel .maxntid ({}, {}, {})",
+                                        axis_lbl, dv, mx, my, mz
+                                    ),
+                                    witness: w,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref dyn_smem_str) = contract.dynamic_shared_mem_bytes_expr {
+        let run_dsmem: Result<(), String> = (|| {
+            let Some(smem_pool) = arch
+                .sram_pools
+                .get("smem")
+                .or_else(|| arch.sram_pools.get("shared"))
+            else {
+                unknowns.push(
+                    "Target architecture defines no shared SRAM pool for dynamic_shared_mem_bytes_expr"
+                        .to_string(),
+                );
+                return Ok(());
+            };
+            let max_smem = smem_pool.user_allocatable_bytes;
+            let ctx = SmtContext::new(contract)?;
+            let dyn_e = parse_contract_expr(dyn_smem_str)?;
+            let total_e = SymExpr::add(
+                SymExpr::Const(kernel.launch_reqs.static_smem_bytes),
+                dyn_e.clone(),
+            );
+            let viol = BoolExpr::or(
+                BoolExpr::cmp(CmpOp::Lt, dyn_e, SymExpr::Const(0)),
+                BoolExpr::cmp(CmpOp::Gt, total_e.clone(), SymExpr::Const(max_smem)),
+            );
+            let ob = BatchObligation {
+                guard: BoolExpr::Lit(true),
+                violation: viol,
+                witness_vars: Vec::new(),
+                probe_exprs: vec![("__dsmem_total_probe".to_string(), total_e)],
+                meta: (),
+            };
+            match ctx.check_batch(z3, vec![ob])? {
+                BatchOutcome::AllUnsat => {}
+                BatchOutcome::Unknown(r) => unknowns.push(r),
+                BatchOutcome::Hit {
+                    mut witness,
+                    probes,
+                    ..
+                } => {
+                    let probed = probes
+                        .get("__dsmem_total_probe")
+                        .copied()
+                        .ok_or("Missing memory model probe")?;
+                    witness.insert("shared_mem_bytes".to_string(), probed);
+                    findings.push(Finding {
+                        category: "memory".to_string(),
+                        rule_id: "SRAM_BOUNDS_OR_ALIGNMENT_VIOLATION".to_string(),
+                        message: format!(
+                            "Static ({}) + dynamic ('{}') shared memory violates [0, {}]",
+                            kernel.launch_reqs.static_smem_bytes, dyn_smem_str, max_smem
+                        ),
+                        witness,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = run_dsmem {
+            unknowns.push(e);
+        }
+    }
 
     if let Some(lg) = &contract.launch_grid {
         if let Some(cc) = lg.cluster_ctas {
@@ -375,8 +861,10 @@ pub fn verify_memory_safety(
                             probes,
                             ..
                         } => {
-                            let probed =
-                                probes.get("__launch_zero_probe").copied().map_or(0, |v| v);
+                            let probed = probes
+                                .get("__launch_zero_probe")
+                                .copied()
+                                .ok_or("Missing memory model probe")?;
                             witness.insert(format!("launch_grid_{}", axis_name), probed);
                             findings.push(Finding {
                                 category: "abi".to_string(),
@@ -472,7 +960,10 @@ pub fn verify_memory_safety(
                     probes,
                     ..
                 } => {
-                    let probed = probes.get("__launch_bdim_probe").copied().map_or(0, |v| v);
+                    let probed = probes
+                        .get("__launch_bdim_probe")
+                        .copied()
+                        .ok_or("Missing memory model probe")?;
                     witness.insert("block_dim".to_string(), probed);
                     findings.push(Finding {
                         category: "abi".to_string(),
@@ -558,6 +1049,9 @@ pub fn verify_memory_safety(
     let mut cast_groups: BTreeMap<(u32, bool, Vec<usize>, BoolExpr, SymExpr), CoalescedCast<'_>> =
         BTreeMap::new();
     for cob in &kernel.cast_obligations {
+        if kernel.has_unresolved_peer_sync && cob.pre_peer_wait_guard == BoolExpr::Lit(false) {
+            continue;
+        }
         if cob.bits == 0 {
             let key = (
                 0,
@@ -635,6 +1129,68 @@ pub fn verify_memory_safety(
     }
 
     let mut found_div_zero = false;
+    if let Some(witness) = division_witness {
+        for (active_loops, div_cobs) in &div_by_loops {
+            if found_div_zero {
+                break;
+            }
+            let verify_w: Result<(), String> = (|| {
+                let mut ctx = SmtContext::new(contract)?;
+                ctx.bind_exec_domain(arch, kernel, active_loops)?;
+                for (f2i_k, &(flo, fhi)) in f2i_nonzero_bounds {
+                    ctx.set_var_bounds_i128(f2i_k, flo, fhi);
+                }
+                let mut obs = Vec::with_capacity(div_cobs.len());
+                for cob in div_cobs {
+                    let prefix_g = build_causal_prefix_guard(
+                        kernel,
+                        contract,
+                        &ctx,
+                        cob.seq_order,
+                        active_loops,
+                    );
+                    let guard = BoolExpr::and(
+                        if kernel.has_unresolved_peer_sync {
+                            BoolExpr::and(cob.guard.clone(), cob.pre_peer_wait_guard.clone())
+                        } else {
+                            cob.guard.clone()
+                        },
+                        prefix_g,
+                    );
+                    obs.push((guard, cob.expr.clone()));
+                }
+                match ctx.verify_concrete_division_obligation(z3, &obs, witness)? {
+                    SatOutcome::Unsat => {}
+                    SatOutcome::Unknown(r) => {
+                        unknowns.push(format!(
+                            "Inconclusive concrete division witness discharge: {}",
+                            r
+                        ));
+                    }
+                    SatOutcome::Sat(verified_witness) => {
+                        found_div_zero = true;
+                        findings.push(Finding {
+                            category: "memory".to_string(),
+                            rule_id: "INTEGER_DIVIDE_BY_ZERO".to_string(),
+                            message:
+                                "Integer division by zero reached during concrete single-warp execution"
+                                    .to_string(),
+                            witness: verified_witness,
+                        });
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = verify_w {
+                unknowns.push(e);
+            }
+        }
+        if !found_div_zero && div_by_loops.is_empty() {
+            unknowns.push(
+                "Concrete division witness produced without lowered divisor obligation".to_string(),
+            );
+        }
+    }
     for (active_loops, div_cobs) in div_by_loops {
         if found_div_zero {
             break;
@@ -642,18 +1198,28 @@ pub fn verify_memory_safety(
         let run_div: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &active_loops)?;
-            let wvars = active_witness_vec(&active_loops, has_nd_grid);
+            for (f2i_k, &(flo, fhi)) in f2i_nonzero_bounds {
+                ctx.set_var_bounds_i128(f2i_k, flo, fhi);
+            }
+            let wvars = active_witness_vec(kernel, &active_loops, has_nd_grid);
             let mut batch = Vec::new();
             for cob in div_cobs {
-                if !z3.record_transcript {
-                    if let Some((lo, hi)) = ctx.infer_bounds(&cob.expr) {
-                        if lo > 0 || hi < 0 {
-                            continue;
-                        }
+                if let Some((lo, hi)) = ctx.infer_bounds(&cob.expr) {
+                    if lo > 0 || hi < 0 {
+                        continue;
                     }
                 }
+                let prefix_g =
+                    build_causal_prefix_guard(kernel, contract, &ctx, cob.seq_order, &active_loops);
                 batch.push(BatchObligation {
-                    guard: cob.guard.clone(),
+                    guard: BoolExpr::and(
+                        if kernel.has_unresolved_peer_sync {
+                            BoolExpr::and(cob.guard.clone(), cob.pre_peer_wait_guard.clone())
+                        } else {
+                            cob.guard.clone()
+                        },
+                        prefix_g,
+                    ),
                     violation: BoolExpr::cmp(CmpOp::Eq, cob.expr.clone(), SymExpr::Const(0)),
                     witness_vars: wvars.clone(),
                     probe_exprs: Vec::new(),
@@ -693,7 +1259,7 @@ pub fn verify_memory_safety(
         let run_narrow: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &active_loops)?;
-            let wvars = active_witness_vec(&active_loops, has_nd_grid);
+            let wvars = active_witness_vec(kernel, &active_loops, has_nd_grid);
             let mut batch = Vec::new();
             for cg in cgs {
                 let cob = cg.rep;
@@ -705,21 +1271,28 @@ pub fn verify_memory_safety(
                 let max_v = abi_ty.max_i128();
                 let lo_expr = SymExpr::add(cg.base_expr.clone(), SymExpr::Const(cg.min_offset));
                 let hi_expr = SymExpr::add(cg.base_expr.clone(), SymExpr::Const(cg.max_offset));
-                if !z3.record_transcript {
-                    if let (Some((lo_b, _)), Some((_, hi_b))) =
-                        (ctx.infer_bounds(&lo_expr), ctx.infer_bounds(&hi_expr))
-                    {
-                        if lo_b >= min_v && hi_b <= max_v {
-                            continue;
-                        }
+                if let (Some((lo_b, _)), Some((_, hi_b))) =
+                    (ctx.infer_bounds(&lo_expr), ctx.infer_bounds(&hi_expr))
+                {
+                    if lo_b >= min_v && hi_b <= max_v {
+                        continue;
                     }
                 }
                 let viol = BoolExpr::or(
                     BoolExpr::cmp(CmpOp::Lt, lo_expr, SymExpr::Const(min_v as i64)),
                     BoolExpr::cmp(CmpOp::Gt, hi_expr, SymExpr::Const(max_v as i64)),
                 );
+                let prefix_g =
+                    build_causal_prefix_guard(kernel, contract, &ctx, cob.seq_order, &active_loops);
                 batch.push(BatchObligation {
-                    guard: cob.guard.clone(),
+                    guard: BoolExpr::and(
+                        if kernel.has_unresolved_peer_sync {
+                            BoolExpr::and(cob.guard.clone(), cob.pre_peer_wait_guard.clone())
+                        } else {
+                            cob.guard.clone()
+                        },
+                        prefix_g,
+                    ),
                     violation: viol,
                     witness_vars: wvars.clone(),
                     probe_exprs: Vec::new(),
@@ -775,7 +1348,7 @@ pub fn verify_memory_safety(
             let max_v = abi_ty.max_i128();
             let lo_expr = SymExpr::add(cg.base_expr.clone(), SymExpr::Const(cg.min_offset));
             let hi_expr = SymExpr::add(cg.base_expr.clone(), SymExpr::Const(cg.max_offset));
-            let wvars = active_witness_vec(&cob.active_loops, has_nd_grid);
+            let wvars = active_witness_vec(kernel, &cob.active_loops, has_nd_grid);
             let wrefs: Vec<&str> = wvars.iter().map(|s| s.as_str()).collect();
             match ctx.check_range_violation(
                 z3, &cob.guard, &lo_expr, &hi_expr, min_v, max_v, &wrefs, None,
@@ -820,11 +1393,13 @@ pub fn verify_memory_safety(
         BTreeMap::new();
     let mut gm_align_groups: BTreeMap<(String, Vec<usize>), Vec<&CoalescedMemFamily<'_>>> =
         BTreeMap::new();
-    let mut gm_race_groups: BTreeMap<(String, Vec<usize>), Vec<&CoalescedMemFamily<'_>>> =
-        BTreeMap::new();
+    let mut gm_race_groups: BTreeMap<String, Vec<&CoalescedMemFamily<'_>>> = BTreeMap::new();
 
     for fam in &coalesced_mops {
         let mop = fam.rep;
+        if kernel.has_unresolved_peer_sync && mop.pre_peer_wait_guard == BoolExpr::Lit(false) {
+            continue;
+        }
         if arch.sram_pools.contains_key(&mop.space) {
             sram_groups
                 .entry((
@@ -834,8 +1409,7 @@ pub fn verify_memory_safety(
                 ))
                 .or_default()
                 .push(fam);
-        }
-        if mop.space == "gm" {
+        } else if mop.space == "gm" {
             if let Some(t_spec) = contract.tensors.get(&mop.buffer) {
                 if (mop.kind == MemKind::Write || mop.kind == MemKind::AtomicRmw)
                     && t_spec.access == "read_only"
@@ -849,22 +1423,27 @@ pub fn verify_memory_safety(
                     .entry((mop.buffer.clone(), mop.active_loops.clone()))
                     .or_default()
                     .push(fam);
-                if mop.alignment_req > t_spec.elem_bytes.max(1) {
+                if mop.alignment_req > t_spec.elem_bytes {
                     gm_align_groups
                         .entry((mop.buffer.clone(), mop.active_loops.clone()))
                         .or_default()
                         .push(fam);
                 }
-                let is_idempotent_const_init = matches!(&mop.value_expr, Some(ValueExpr::Const(_)))
-                    && mop.physical_lo == mop.logical_lo
-                    && mop.physical_hi == mop.logical_hi;
-                if mop.kind == MemKind::Write && !is_idempotent_const_init {
-                    gm_race_groups
-                        .entry((mop.buffer.clone(), mop.active_loops.clone()))
-                        .or_default()
-                        .push(fam);
-                }
+                gm_race_groups
+                    .entry(mop.buffer.clone())
+                    .or_default()
+                    .push(fam);
+            } else {
+                unknowns.push(format!(
+                    "Unbound external global memory access on '{}' at op #{}",
+                    mop.buffer, mop.op_id
+                ));
             }
+        } else {
+            unknowns.push(format!(
+                "Unmodeled memory space '{}' on '{}' at op #{}",
+                mop.space, mop.buffer, mop.op_id
+            ));
         }
     }
 
@@ -879,7 +1458,18 @@ pub fn verify_memory_safety(
         let run_sram: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &active_loops)?;
-            let wvars = active_witness_vec(&active_loops, has_nd_grid);
+            let wvars = active_witness_vec(kernel, &active_loops, has_nd_grid);
+            let dyn_alloc_ceil = if space == "smem" || space == "shared" {
+                match contract.dynamic_shared_mem_bytes_expr.as_ref() {
+                    Some(ds) => Some(SymExpr::add(
+                        SymExpr::Const(kernel.launch_reqs.static_smem_bytes),
+                        parse_contract_expr(ds)?,
+                    )),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let mut batch = Vec::new();
             for fam in fams {
                 let mop = fam.rep;
@@ -894,16 +1484,20 @@ pub fn verify_memory_safety(
                         SymExpr::Const(0),
                     )
                 };
+                let mut upper_viol = BoolExpr::cmp(
+                    CmpOp::Gt,
+                    fam_hi.clone(),
+                    SymExpr::Const(pool.user_allocatable_bytes),
+                );
+                if let Some(ref alloc_ceil) = dyn_alloc_ceil {
+                    upper_viol = BoolExpr::or(
+                        upper_viol,
+                        BoolExpr::cmp(CmpOp::Gt, fam_hi.clone(), alloc_ceil.clone()),
+                    );
+                }
                 let viol = BoolExpr::or(
                     BoolExpr::cmp(CmpOp::Lt, fam_lo, SymExpr::Const(0)),
-                    BoolExpr::or(
-                        BoolExpr::cmp(
-                            CmpOp::Gt,
-                            fam_hi.clone(),
-                            SymExpr::Const(pool.user_allocatable_bytes),
-                        ),
-                        align_viol,
-                    ),
+                    BoolExpr::or(upper_viol, align_viol),
                 );
                 batch.push(BatchObligation {
                     guard: mop.guard.clone(),
@@ -926,7 +1520,10 @@ pub fn verify_memory_safety(
                     witness,
                     probes,
                 } => {
-                    let hi_eval = probes.get("__sram_hi_probe").copied().map_or(0, |v| v);
+                    let hi_eval = probes
+                        .get("__sram_hi_probe")
+                        .copied()
+                        .ok_or("Missing memory model probe")?;
                     let reserved_hit =
                         hi_eval > pool.user_allocatable_bytes && hi_eval <= pool.physical_bytes;
                     let detail = if reserved_hit {
@@ -970,7 +1567,7 @@ pub fn verify_memory_safety(
         let run_ro: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &active_loops)?;
-            let wvars = active_witness_vec(&active_loops, has_nd_grid);
+            let wvars = active_witness_vec(kernel, &active_loops, has_nd_grid);
             let mut batch = Vec::new();
             for mop in mops {
                 batch.push(BatchObligation {
@@ -1012,7 +1609,7 @@ pub fn verify_memory_safety(
                 parse_contract_expr(&t_spec.total_elements_expr)?,
                 SymExpr::Const(t_spec.elem_bytes),
             );
-            let wvars = active_witness_vec(&active_loops, has_nd_grid);
+            let wvars = active_witness_vec(kernel, &active_loops, has_nd_grid);
             let mut batch = Vec::new();
             for fam in fams {
                 let mop = fam.rep;
@@ -1021,8 +1618,17 @@ pub fn verify_memory_safety(
                     BoolExpr::cmp(CmpOp::Lt, fam_lo, SymExpr::Const(0)),
                     BoolExpr::cmp(CmpOp::Gt, fam_hi, alloc_e.clone()),
                 );
+                let prefix_g =
+                    build_causal_prefix_guard(kernel, contract, &ctx, mop.seq_order, &active_loops);
                 batch.push(BatchObligation {
-                    guard: mop.guard.clone(),
+                    guard: BoolExpr::and(
+                        if kernel.has_unresolved_peer_sync {
+                            BoolExpr::and(mop.guard.clone(), mop.pre_peer_wait_guard.clone())
+                        } else {
+                            mop.guard.clone()
+                        },
+                        prefix_g,
+                    ),
                     violation: viol,
                     witness_vars: wvars.clone(),
                     probe_exprs: Vec::new(),
@@ -1067,7 +1673,7 @@ pub fn verify_memory_safety(
         let run_align: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
             ctx.bind_exec_domain(arch, kernel, &active_loops)?;
-            let wvars = active_witness_vec(&active_loops, has_nd_grid);
+            let wvars = active_witness_vec(kernel, &active_loops, has_nd_grid);
             let mut batch = Vec::new();
             for fam in fams {
                 let mop = fam.rep;
@@ -1118,8 +1724,8 @@ pub fn verify_memory_safety(
     }
 
     let mut seen_gm_race: BTreeSet<String> = BTreeSet::new();
-    for ((buffer, active_loops), fams) in gm_race_groups {
-        if seen_gm_race.contains(&buffer) {
+    for (buffer, fams) in gm_race_groups {
+        if seen_gm_race.contains(&buffer) || !fams.iter().any(|f| f.rep.kind != MemKind::Read) {
             continue;
         }
         let run_race: Result<(), String> = (|| {
@@ -1138,8 +1744,8 @@ pub fn verify_memory_safety(
                         None => SymExpr::Const(1),
                     };
                     let g_bounds = ctx.infer_bounds(&ge);
-                    let c1_name = format!("{}_1", base_var);
-                    let c2_name = format!("{}_2", base_var);
+                    let c1_name = format!("__kv_{}_1", base_var);
+                    let c2_name = format!("__kv_{}_2", base_var);
                     ctx.declare_var(&c1_name);
                     ctx.declare_var(&c2_name);
                     if let Some((_, hi)) = g_bounds {
@@ -1178,153 +1784,198 @@ pub fn verify_memory_safety(
             } else {
                 let bdim_e = parse_contract_expr(&contract.block_dim_expr)?;
                 let b_bounds = ctx.infer_bounds(&bdim_e);
-                ctx.declare_var("b1");
-                ctx.declare_var("b2");
+                ctx.declare_var("__kv_b1");
+                ctx.declare_var("__kv_b2");
                 if let Some((_, hi)) = b_bounds {
-                    ctx.set_var_bounds_i128("b1", 0, (hi - 1).max(0));
-                    ctx.set_var_bounds_i128("b2", 0, (hi - 1).max(0));
+                    ctx.set_var_bounds_i128("__kv_b1", 0, (hi - 1).max(0));
+                    ctx.set_var_bounds_i128("__kv_b2", 0, (hi - 1).max(0));
                 }
                 ctx.add_constraint(BoolExpr::cmp(CmpOp::Ge, bdim_e.clone(), SymExpr::Const(2)));
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Ge,
-                    SymExpr::Var("b1".to_string()),
+                    SymExpr::Var("__kv_b1".to_string()),
                     SymExpr::Const(0),
                 ));
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Lt,
-                    SymExpr::Var("b1".to_string()),
+                    SymExpr::Var("__kv_b1".to_string()),
                     bdim_e.clone(),
                 ));
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Ge,
-                    SymExpr::Var("b2".to_string()),
+                    SymExpr::Var("__kv_b2".to_string()),
                     SymExpr::Const(0),
                 ));
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Lt,
-                    SymExpr::Var("b2".to_string()),
+                    SymExpr::Var("__kv_b2".to_string()),
                     bdim_e,
                 ));
                 ctx.add_constraint(BoolExpr::cmp(
                     CmpOp::Ne,
-                    SymExpr::Var("b1".to_string()),
-                    SymExpr::Var("b2".to_string()),
+                    SymExpr::Var("__kv_b1".to_string()),
+                    SymExpr::Var("__kv_b2".to_string()),
                 ));
-                race_wvars.push("b1".to_string());
-                race_wvars.push("b2".to_string());
+                race_wvars.push("__kv_b1".to_string());
+                race_wvars.push("__kv_b2".to_string());
             }
 
             let max_tid = (contract.threads_per_block - 1).max(0);
-            ctx.declare_bounded_var("tid1", 0, max_tid);
-            ctx.declare_bounded_var("tid2", 0, max_tid);
+            ctx.declare_bounded_var("__kv_tid1", 0, max_tid);
+            ctx.declare_bounded_var("__kv_tid2", 0, max_tid);
             let sub_cap = arch.sub_cores_per_core.max(1);
-            ctx.declare_bounded_var("sub_block_idx", 0, (sub_cap - 1).max(0));
-            race_wvars.push("tid1".to_string());
-            race_wvars.push("tid2".to_string());
-
-            for &lp_idx in &active_loops {
-                if let Some(lp) = kernel.loops.get(lp_idx) {
-                    let iv1_name = format!("{}_b1", lp.iv_name);
-                    let iv2_name = format!("{}_b2", lp.iv_name);
-                    ctx.declare_var(&iv1_name);
-                    ctx.declare_var(&iv2_name);
-                }
-            }
-
-            for &lp_idx in &active_loops {
-                if let Some(lp) = kernel.loops.get(lp_idx) {
-                    let mut tc1 = subst_block_instance_sym(&lp.trip_count, 1, has_nd_grid);
-                    let mut tc2 = subst_block_instance_sym(&lp.trip_count, 2, has_nd_grid);
-                    for &other_idx in &active_loops {
-                        if other_idx != lp_idx {
-                            if let Some(olp) = kernel.loops.get(other_idx) {
-                                tc1 = subst_sym(
-                                    &tc1,
-                                    &olp.iv_name,
-                                    &SymExpr::Var(format!("{}_b1", olp.iv_name)),
-                                );
-                                tc2 = subst_sym(
-                                    &tc2,
-                                    &olp.iv_name,
-                                    &SymExpr::Var(format!("{}_b2", olp.iv_name)),
-                                );
-                            }
-                        }
-                    }
-                    let b_t1 = ctx.infer_bounds(&tc1);
-                    let b_t2 = ctx.infer_bounds(&tc2);
-                    let iv1_name = format!("{}_b1", lp.iv_name);
-                    let iv2_name = format!("{}_b2", lp.iv_name);
-                    if let Some((_, hi)) = b_t1 {
-                        ctx.set_var_bounds_i128(&iv1_name, 0, (hi - 1).max(0));
-                    }
-                    if let Some((_, hi)) = b_t2 {
-                        ctx.set_var_bounds_i128(&iv2_name, 0, (hi - 1).max(0));
-                    }
-                    ctx.add_constraint(BoolExpr::cmp(
-                        CmpOp::Ge,
-                        SymExpr::Var(iv1_name.clone()),
-                        SymExpr::Const(0),
-                    ));
-                    ctx.add_constraint(BoolExpr::cmp(
-                        CmpOp::Lt,
-                        SymExpr::Var(iv1_name.clone()),
-                        tc1,
-                    ));
-                    ctx.add_constraint(BoolExpr::cmp(
-                        CmpOp::Ge,
-                        SymExpr::Var(iv2_name.clone()),
-                        SymExpr::Const(0),
-                    ));
-                    ctx.add_constraint(BoolExpr::cmp(
-                        CmpOp::Lt,
-                        SymExpr::Var(iv2_name.clone()),
-                        tc2,
-                    ));
-                    race_wvars.push(iv1_name);
-                    race_wvars.push(iv2_name);
-                }
-            }
+            ctx.declare_bounded_var("__kv_sb1", 0, (sub_cap - 1).max(0));
+            ctx.declare_bounded_var("__kv_sb2", 0, (sub_cap - 1).max(0));
+            ctx.add_constraint(BoolExpr::cmp(
+                CmpOp::Ge,
+                SymExpr::Var("__dma_row_1".to_string()),
+                SymExpr::Const(0),
+            ));
+            ctx.add_constraint(BoolExpr::cmp(
+                CmpOp::Ge,
+                SymExpr::Var("__dma_row_2".to_string()),
+                SymExpr::Const(0),
+            ));
+            race_wvars.push("__kv_tid1".to_string());
+            race_wvars.push("__kv_tid2".to_string());
 
             let mut batch = Vec::new();
-            for fam in fams {
-                let mop = fam.rep;
-                let (fam_lo1, fam_hi1) = fam.instantiate(&mut ctx, "gmr1");
-                let (fam_lo2, fam_hi2) = fam.instantiate(&mut ctx, "gmr2");
-                let mut g1 = subst_block_instance_bool(&mop.guard, 1, has_nd_grid);
-                let mut g2 = subst_block_instance_bool(&mop.guard, 2, has_nd_grid);
-                let mut lo1 = subst_block_instance_sym(&fam_lo1, 1, has_nd_grid);
-                let mut hi1 = subst_block_instance_sym(&fam_hi1, 1, has_nd_grid);
-                let mut lo2 = subst_block_instance_sym(&fam_lo2, 2, has_nd_grid);
-                let mut hi2 = subst_block_instance_sym(&fam_hi2, 2, has_nd_grid);
-                for &lp_idx in &active_loops {
-                    if let Some(lp) = kernel.loops.get(lp_idx) {
-                        let iv1_v = SymExpr::Var(format!("{}_b1", lp.iv_name));
-                        let iv2_v = SymExpr::Var(format!("{}_b2", lp.iv_name));
-                        g1 = subst_bool(&g1, &lp.iv_name, &iv1_v);
-                        lo1 = subst_sym(&lo1, &lp.iv_name, &iv1_v);
-                        hi1 = subst_sym(&hi1, &lp.iv_name, &iv1_v);
-                        g2 = subst_bool(&g2, &lp.iv_name, &iv2_v);
-                        lo2 = subst_sym(&lo2, &lp.iv_name, &iv2_v);
-                        hi2 = subst_sym(&hi2, &lp.iv_name, &iv2_v);
+            for i in 0..fams.len() {
+                for j in i..fams.len() {
+                    let fam_a = fams[i];
+                    let fam_b = fams[j];
+                    let mop_a = fam_a.rep;
+                    let mop_b = fam_b.rep;
+                    if mop_a.kind == MemKind::Read && mop_b.kind == MemKind::Read {
+                        continue;
                     }
+                    let mut pair_vars = race_wvars.clone();
+                    let mut domain = BoolExpr::Lit(true);
+                    for (side, mop) in [(1, mop_a), (2, mop_b)] {
+                        for &lid in &mop.active_loops {
+                            let lp = &kernel.loops[lid];
+                            let name = format!("__kv_iv{}_{}", side, lp.iv_name);
+                            ctx.declare_var(&name);
+                            let mut trip =
+                                subst_block_instance_sym(&lp.trip_count, side, has_nd_grid);
+                            for &outer in &mop.active_loops {
+                                let iv = &kernel.loops[outer].iv_name;
+                                trip = subst_sym(
+                                    &trip,
+                                    iv,
+                                    &SymExpr::Var(format!("__kv_iv{}_{}", side, iv)),
+                                );
+                            }
+                            if let Some((_, hi)) = ctx.infer_bounds(&trip) {
+                                ctx.set_var_bounds_i128(&name, 0, (hi - 1).max(0));
+                            }
+                            let iv = SymExpr::Var(name.clone());
+                            domain = BoolExpr::and(
+                                domain,
+                                BoolExpr::and(
+                                    BoolExpr::cmp(CmpOp::Ge, iv.clone(), SymExpr::Const(0)),
+                                    BoolExpr::cmp(CmpOp::Lt, iv, trip),
+                                ),
+                            );
+                            pair_vars.push(name);
+                        }
+                    }
+                    let tag1 = format!("gmr1_{}_{}", i, j);
+                    let tag2 = format!("gmr2_{}_{}", i, j);
+                    let (fam_lo1, fam_hi1) = fam_a.instantiate(&mut ctx, &tag1);
+                    let (fam_lo2, fam_hi2) = fam_b.instantiate(&mut ctx, &tag2);
+                    let mut g1 = subst_block_instance_bool(&mop_a.guard, 1, has_nd_grid);
+                    let mut g2 = subst_block_instance_bool(&mop_b.guard, 2, has_nd_grid);
+                    let mut lo1 = subst_block_instance_sym(&fam_lo1, 1, has_nd_grid);
+                    let mut hi1 = subst_block_instance_sym(&fam_hi1, 1, has_nd_grid);
+                    let mut lo2 = subst_block_instance_sym(&fam_lo2, 2, has_nd_grid);
+                    let mut hi2 = subst_block_instance_sym(&fam_hi2, 2, has_nd_grid);
+                    for &lp_idx in &mop_a.active_loops {
+                        if let Some(lp) = kernel.loops.get(lp_idx) {
+                            let iv1_v = SymExpr::Var(format!("__kv_iv1_{}", lp.iv_name));
+                            g1 = subst_bool(&g1, &lp.iv_name, &iv1_v);
+                            lo1 = subst_sym(&lo1, &lp.iv_name, &iv1_v);
+                            hi1 = subst_sym(&hi1, &lp.iv_name, &iv1_v);
+                        }
+                    }
+                    for &lp_idx in &mop_b.active_loops {
+                        if let Some(lp) = kernel.loops.get(lp_idx) {
+                            let iv2_v = SymExpr::Var(format!("__kv_iv2_{}", lp.iv_name));
+                            g2 = subst_bool(&g2, &lp.iv_name, &iv2_v);
+                            lo2 = subst_sym(&lo2, &lp.iv_name, &iv2_v);
+                            hi2 = subst_sym(&hi2, &lp.iv_name, &iv2_v);
+                        }
+                    }
+                    if ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2) {
+                        continue;
+                    }
+                    let same_idem_const = contract.race_policy
+                        == Some(RacePolicy::AllowIdenticalAlignedWrites)
+                        && mop_a.kind == MemKind::Write
+                        && mop_b.kind == MemKind::Write
+                        && matches!(
+                            &mop_a.value_expr,
+                            Some(ValueExpr::F32(_) | ValueExpr::Bits { .. })
+                        )
+                        && mop_a.value_expr == mop_b.value_expr
+                        && mop_a.physical_lo == mop_a.logical_lo
+                        && mop_a.physical_hi == mop_a.logical_hi
+                        && mop_b.physical_lo == mop_b.logical_lo
+                        && mop_b.physical_hi == mop_b.logical_hi
+                        && !fam_a.is_parametric_span
+                        && !fam_b.is_parametric_span
+                        && fam_a.span_bytes == fam_b.span_bytes;
+                    let guard = BoolExpr::and(domain, BoolExpr::and(g1, g2));
+                    let compatible_atomic =
+                        atomic_tag(mop_a).is_some() && atomic_tag(mop_a) == atomic_tag(mop_b);
+                    let overlap = BoolExpr::and(
+                        BoolExpr::cmp(CmpOp::Lt, lo1.clone(), hi2.clone()),
+                        BoolExpr::cmp(CmpOp::Lt, lo2.clone(), hi1.clone()),
+                    );
+                    let violation = if compatible_atomic {
+                        let elem = contract.tensors[&buffer].elem_bytes;
+                        BoolExpr::and(
+                            overlap,
+                            [lo1, lo2, hi1, hi2].into_iter().fold(
+                                BoolExpr::Lit(false),
+                                |bad, addr| {
+                                    BoolExpr::or(
+                                        bad,
+                                        BoolExpr::cmp(
+                                            CmpOp::Ne,
+                                            SymExpr::Mod(Box::new(addr), elem),
+                                            SymExpr::Const(0),
+                                        ),
+                                    )
+                                },
+                            ),
+                        )
+                    } else if same_idem_const {
+                        BoolExpr::and(
+                            overlap,
+                            BoolExpr::or(
+                                BoolExpr::or(
+                                    BoolExpr::cmp(
+                                        CmpOp::Ne,
+                                        SymExpr::Mod(Box::new(lo1.clone()), fam_a.span_bytes),
+                                        SymExpr::Const(0),
+                                    ),
+                                    BoolExpr::cmp(CmpOp::Ne, lo1, lo2),
+                                ),
+                                BoolExpr::cmp(CmpOp::Ne, hi1, hi2),
+                            ),
+                        )
+                    } else {
+                        overlap
+                    };
+                    batch.push(BatchObligation {
+                        guard,
+                        violation,
+                        witness_vars: pair_vars,
+                        probe_exprs: Vec::new(),
+                        meta: (),
+                    });
                 }
-                if !z3.record_transcript && ctx.footprints_provably_disjoint(&lo1, &hi1, &lo2, &hi2)
-                {
-                    continue;
-                }
-                let guard = BoolExpr::and(g1, g2);
-                let overlap = BoolExpr::and(
-                    BoolExpr::cmp(CmpOp::Lt, lo1, hi2),
-                    BoolExpr::cmp(CmpOp::Lt, lo2, hi1),
-                );
-                batch.push(BatchObligation {
-                    guard,
-                    violation: overlap,
-                    witness_vars: race_wvars.clone(),
-                    probe_exprs: Vec::new(),
-                    meta: (),
-                });
             }
 
             match ctx.check_batch(z3, batch)? {
@@ -1357,6 +2008,19 @@ pub fn verify_memory_safety(
 
     for lop in &kernel.lifecycle_ops {
         if lop.space == "gm"
+            && matches!(
+                lop.kind,
+                LifecycleKind::TmaTensorRead | LifecycleKind::TmaTensorWrite
+            )
+            && !contract.tensors.contains_key(&lop.target)
+        {
+            unknowns.push(format!(
+                "Unbound external TMA tensor transfer on '{}' at op #{}",
+                lop.target, lop.op_id
+            ));
+            continue;
+        }
+        if lop.space == "gm"
             && lop.kind == LifecycleKind::TmaTensorWrite
             && !seen_ro_mut.contains(&lop.target)
         {
@@ -1365,21 +2029,28 @@ pub fn verify_memory_safety(
                     let run_tma_ro: Result<(), String> = (|| {
                         let mut ctx = SmtContext::new(contract)?;
                         ctx.bind_exec_domain(arch, kernel, &lop.active_loops)?;
-                        let wvars = active_witness_vec(&lop.active_loops, has_nd_grid);
+                        let wvars = active_witness_vec(kernel, &lop.active_loops, has_nd_grid);
                         let wrefs: Vec<&str> = wvars.iter().map(|s| s.as_str()).collect();
-                        if let SatOutcome::Sat(witness) =
-                            ctx.check_single(z3, &BoolExpr::Lit(true), &lop.guard, &wrefs)?
-                        {
-                            seen_ro_mut.insert(lop.target.clone());
-                            findings.push(Finding {
-                                category: "memory".to_string(),
-                                rule_id: "READ_ONLY_INPUT_MUTATION".to_string(),
-                                message: format!(
-                                    "TMA store mutates read_only contract tensor '{}'",
-                                    lop.target
-                                ),
-                                witness,
-                            });
+                        match ctx.check_single(z3, &BoolExpr::Lit(true), &lop.guard, &wrefs)? {
+                            SatOutcome::Unsat => {}
+                            SatOutcome::Unknown(r) => {
+                                unknowns.push(format!(
+                                    "Inconclusive TMA read-only mutation check on {}: {}",
+                                    lop.target, r
+                                ));
+                            }
+                            SatOutcome::Sat(witness) => {
+                                seen_ro_mut.insert(lop.target.clone());
+                                findings.push(Finding {
+                                    category: "memory".to_string(),
+                                    rule_id: "READ_ONLY_INPUT_MUTATION".to_string(),
+                                    message: format!(
+                                        "TMA store mutates read_only contract tensor '{}'",
+                                        lop.target
+                                    ),
+                                    witness,
+                                });
+                            }
                         }
                         Ok(())
                     })();
@@ -1391,6 +2062,10 @@ pub fn verify_memory_safety(
         }
     }
 
+    if kernel.has_unresolved_peer_sync {
+        return (findings, unknowns);
+    }
+
     for t_name in &contract.tensor_order {
         if let Some(t_spec) = contract.tensors.get(t_name) {
             if t_spec.must_read == Some(true) {
@@ -1398,16 +2073,13 @@ pub fn verify_memory_safety(
                     let ctx = SmtContext::new(contract)?;
                     let tot_e = parse_contract_expr(&t_spec.total_elements_expr)?;
                     let (grid_pos_b, _) = build_grid_positive_exprs(contract)?;
-                    let mut any_fire = BoolExpr::Lit(false);
+                    let mut accesses: Vec<(&[usize], &BoolExpr)> = Vec::new();
                     for mop in &kernel.mem_ops {
                         if mop.space == "gm"
                             && mop.buffer == *t_name
                             && (mop.kind == MemKind::Read || mop.kind == MemKind::AtomicRmw)
                         {
-                            any_fire = BoolExpr::or(
-                                any_fire,
-                                build_op_can_fire_bool(&ctx, kernel, &mop.active_loops, &mop.guard),
-                            );
+                            accesses.push((&mop.active_loops, &mop.guard));
                         }
                     }
                     for lop in &kernel.lifecycle_ops {
@@ -1415,18 +2087,14 @@ pub fn verify_memory_safety(
                             && lop.target == *t_name
                             && lop.kind == LifecycleKind::TmaTensorRead
                         {
-                            any_fire = BoolExpr::or(
-                                any_fire,
-                                build_op_can_fire_bool(&ctx, kernel, &lop.active_loops, &lop.guard),
-                            );
+                            accesses.push((&lop.active_loops, &lop.guard));
                         }
                     }
                     let guard = BoolExpr::and(
                         BoolExpr::cmp(CmpOp::Ge, tot_e, SymExpr::Const(1)),
                         grid_pos_b,
                     );
-                    let no_reads = BoolExpr::not(any_fire);
-                    match ctx.check_single(z3, &guard, &no_reads, &[])? {
+                    match check_missing_access(&ctx, kernel, arch, z3, &guard, &accesses)? {
                         SatOutcome::Unsat => {}
                         SatOutcome::Unknown(r) => {
                             unknowns.push(format!(
@@ -1464,63 +2132,36 @@ pub fn verify_memory_safety(
                         ),
                     };
                     let (grid_pos_b, grid_total_e) = build_grid_positive_exprs(contract)?;
-                    let mut any_fire = BoolExpr::Lit(false);
-                    let mut has_tma_write = false;
-                    let mut per_cta_byte_terms: Vec<SymExpr> = Vec::new();
-                    let mut capacity_exact = true;
-
-                    for mop in &kernel.mem_ops {
-                        if mop.space == "gm"
-                            && mop.buffer == *t_name
-                            && (mop.kind == MemKind::Write || mop.kind == MemKind::AtomicRmw)
+                    let mut accesses: Vec<(&[usize], &BoolExpr)> = Vec::new();
+                    let mut writes = Vec::new();
+                    for m in &kernel.mem_ops {
+                        if m.space == "gm"
+                            && m.buffer == *t_name
+                            && matches!(m.kind, MemKind::Write | MemKind::AtomicRmw)
                         {
-                            any_fire = BoolExpr::or(
-                                any_fire,
-                                build_op_can_fire_bool(&ctx, kernel, &mop.active_loops, &mop.guard),
-                            );
-                            let span_e =
-                                SymExpr::sub(mop.logical_hi.clone(), mop.logical_lo.clone());
-                            let mut term_e = SymExpr::mul(
-                                span_e,
-                                SymExpr::Const(contract.threads_per_block.max(1)),
-                            );
-                            for &lp_idx in &mop.active_loops {
-                                if let Some(lp) = kernel.loops.get(lp_idx) {
-                                    let clamped_trip = SymExpr::Ite {
-                                        cond: Box::new(BoolExpr::cmp(
-                                            CmpOp::Gt,
-                                            lp.trip_count.clone(),
-                                            SymExpr::Const(0),
-                                        )),
-                                        then_val: Box::new(lp.trip_count.clone()),
-                                        else_val: Box::new(SymExpr::Const(0)),
-                                    };
-                                    term_e = SymExpr::mul(term_e, clamped_trip);
-                                } else {
-                                    capacity_exact = false;
-                                }
-                            }
-                            let mut tvars = BTreeSet::new();
-                            collect_sym_vars(&term_e, &mut tvars);
-                            if term_e.first_unknown().is_none()
-                                && tvars.iter().all(|v| ctx.allowed_symbols.contains(v))
-                            {
-                                per_cta_byte_terms.push(term_e);
-                            } else {
-                                capacity_exact = false;
-                            }
+                            accesses.push((&m.active_loops, &m.guard));
+                            writes.push((
+                                cancel_affine_difference(&m.logical_hi, &m.logical_lo),
+                                contract.threads_per_block,
+                            ));
                         }
                     }
-                    for lop in &kernel.lifecycle_ops {
-                        if lop.space == "gm"
-                            && lop.target == *t_name
-                            && lop.kind == LifecycleKind::TmaTensorWrite
+                    for m in &kernel.lifecycle_ops {
+                        if m.space == "gm"
+                            && m.target == *t_name
+                            && m.kind == LifecycleKind::TmaTensorWrite
                         {
-                            has_tma_write = true;
-                            any_fire = BoolExpr::or(
-                                any_fire,
-                                build_op_can_fire_bool(&ctx, kernel, &lop.active_loops, &lop.guard),
-                            );
+                            accesses.push((&m.active_loops, &m.guard));
+                            let size = parse_contract_expr(
+                                t_spec
+                                    .tma_box_bytes_expr
+                                    .as_deref()
+                                    .ok_or_else(|| format!("Missing tile volume for {t_name}"))?,
+                            )?;
+                            if m.byte_len.as_ref() != Some(&size) {
+                                return Err(format!("Inconsistent tile volume for {t_name}"));
+                            }
+                            writes.push((size, 1));
                         }
                     }
 
@@ -1528,8 +2169,7 @@ pub fn verify_memory_safety(
                         BoolExpr::cmp(CmpOp::Ge, req_bytes_e.clone(), SymExpr::Const(1)),
                         grid_pos_b,
                     );
-                    let no_writes = BoolExpr::not(any_fire);
-                    match ctx.check_single(z3, &guard, &no_writes, &[])? {
+                    match check_missing_access(&ctx, kernel, arch, z3, &guard, &accesses)? {
                         SatOutcome::Unsat => {}
                         SatOutcome::Unknown(r) => {
                             unknowns.push(format!(
@@ -1552,25 +2192,122 @@ pub fn verify_memory_safety(
                         }
                     }
 
-                    if !has_tma_write && capacity_exact && !per_cta_byte_terms.is_empty() {
-                        let mut sum_per_cta = per_cta_byte_terms[0].clone();
-                        for extra in per_cta_byte_terms.iter().skip(1) {
-                            sum_per_cta = SymExpr::add(sum_per_cta, extra.clone());
+                    if writes.is_empty() {
+                        return Err(format!("Missing output volume proof for {t_name}"));
+                    }
+                    let mut base = SymExpr::Const(0);
+                    let mut activation = Vec::new();
+                    let mut exact_upper = true;
+                    for ((bytes, threads), &(loops, predicate)) in writes.into_iter().zip(&accesses)
+                    {
+                        let mut rank = if contract.has_nd_grid() {
+                            let gy = match contract.grid_y_expr() {
+                                Some(s) => parse_contract_expr(s)?,
+                                None => SymExpr::Const(1),
+                            };
+                            let row = SymExpr::add(
+                                SymExpr::v("ctaid_y"),
+                                SymExpr::mul(gy, SymExpr::v("ctaid_z")),
+                            );
+                            SymExpr::add(
+                                SymExpr::v("ctaid_x"),
+                                SymExpr::mul(parse_contract_expr(contract.grid_x_expr())?, row),
+                            )
+                        } else {
+                            SymExpr::v("block_idx")
+                        };
+                        let mut count = grid_total_e.clone();
+                        for &id in loops {
+                            let lp = &kernel.loops[id];
+                            let trip = SymExpr::Ite {
+                                cond: Box::new(BoolExpr::cmp(
+                                    CmpOp::Gt,
+                                    lp.trip_count.clone(),
+                                    SymExpr::Const(0),
+                                )),
+                                then_val: Box::new(lp.trip_count.clone()),
+                                else_val: Box::new(SymExpr::Const(0)),
+                            };
+                            count = SymExpr::mul(count, trip.clone());
+                            rank = SymExpr::add(SymExpr::mul(rank, trip), SymExpr::v(&lp.iv_name));
                         }
-                        let total_cap_e = SymExpr::mul(grid_total_e, sum_per_cta);
-                        let cap_viol = BoolExpr::cmp(CmpOp::Lt, total_cap_e, req_bytes_e);
-                        if let Ok(SatOutcome::Sat(witness)) =
-                            ctx.check_single(z3, &guard, &cap_viol, &[])
+                        let mut vars = BTreeSet::new();
+                        collect_sym_vars(&count, &mut vars);
+                        collect_sym_vars(&bytes, &mut vars);
+                        if !vars.is_subset(&ctx.allowed_symbols)
+                            || !ctx.can_compile_sym(&count)
+                            || !ctx.can_compile_sym(&bytes)
                         {
-                            findings.push(Finding {
-                                category: "memory".to_string(),
-                                rule_id: "OUTPUT_COVERAGE_GAP".to_string(),
-                                message: format!(
-                                    "Maximum written byte volume across all launched blocks and loop trips falls short of required slice on '{}'",
-                                    t_name
-                                ),
-                                witness,
-                            });
+                            return Err(format!("Nonuniform output volume for {t_name}"));
+                        }
+                        let negative = BoolExpr::cmp(CmpOp::Lt, bytes.clone(), SymExpr::Const(0));
+                        if !matches!(
+                            z3.probe(|z| ctx.check_single(z, &guard, &negative, &[]))?,
+                            SatOutcome::Unsat
+                        ) {
+                            return Err(format!("Unproved nonnegative transfer size for {t_name}"));
+                        }
+                        exact_upper &=
+                            threads == contract.threads_per_block && arch.sub_cores_per_core == 1;
+                        let lanes = SymExpr::Const(threads);
+                        rank = SymExpr::add(SymExpr::mul(rank, lanes.clone()), SymExpr::v("tid"));
+                        let ordinal = SymExpr::add(base.clone(), SymExpr::mul(rank, bytes.clone()));
+                        activation.push((loops, predicate, ordinal, lanes.clone()));
+                        base = SymExpr::add(base, SymExpr::mul(SymExpr::mul(count, lanes), bytes));
+                    }
+                    {
+                        let cap_viol = BoolExpr::cmp(CmpOp::Lt, base, req_bytes_e.clone());
+                        match ctx.check_single(z3, &guard, &cap_viol, &[])? {
+                            SatOutcome::Unsat => {
+                                for (loops, pred, ordinal, lanes) in activation {
+                                    let mut domain = SmtContext::new(contract)?;
+                                    domain.bind_exec_domain(arch, kernel, loops)?;
+                                    let needed = BoolExpr::and(
+                                        BoolExpr::cmp(
+                                            CmpOp::Lt,
+                                            ordinal.clone(),
+                                            req_bytes_e.clone(),
+                                        ),
+                                        BoolExpr::cmp(CmpOp::Lt, SymExpr::v("tid"), lanes),
+                                    );
+                                    let missing =
+                                        BoolExpr::and(needed, BoolExpr::not(pred.clone()));
+                                    if !matches!(
+                                        z3.probe(|z| domain.check_single(
+                                            z,
+                                            &guard,
+                                            &missing,
+                                            &[]
+                                        ))?,
+                                        SatOutcome::Unsat
+                                    ) {
+                                        return Err(format!(
+                                            "Unproved enabled write volume on {t_name}"
+                                        ));
+                                    }
+                                    z3.record(&format!("write_volume tensor={t_name} ordinal={ordinal:?} enabled={pred:?}"));
+                                }
+                            }
+                            SatOutcome::Sat(_) if !exact_upper => {
+                                return Err(format!("Insufficient proved volume for {t_name}"))
+                            }
+                            SatOutcome::Unknown(r) => {
+                                unknowns.push(format!(
+                                    "Inconclusive output coverage volume check on {}: {}",
+                                    t_name, r
+                                ));
+                            }
+                            SatOutcome::Sat(witness) => {
+                                findings.push(Finding {
+                                    category: "memory".to_string(),
+                                    rule_id: "OUTPUT_COVERAGE_GAP".to_string(),
+                                    message: format!(
+                                        "Maximum written byte volume across all launched blocks and loop trips falls short of required slice on '{}'",
+                                        t_name
+                                    ),
+                                    witness,
+                                });
+                            }
                         }
                     }
                     Ok(())

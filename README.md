@@ -32,7 +32,7 @@ Coding agents that write or optimize custom kernels typically validate candidate
 - **Fixed-Width Integer and IEEE-754 Floating-Point Reasoning**: Checks fixed-width integer overflow and division by zero using `QF_BV` and linear/nonlinear integer arithmetic; combines an outward-rounded IEEE-754 interval domain with bit-exact `QF_FP` solving to check `NaN`, `±Inf`, zero division, and `fp16`/`bf16` conversions.
 - **Bilateral Equivalence Checking (`verify-equiv`)**: Compares a baseline kernel IR against an optimized candidate IR under the same contract, reporting either observational equivalence (`PROVED`), well-definedness or output separation with a concrete input witness (`REFUTED`), or inconclusive status (`UNKNOWN`).
 - **Boundary Shape Synthesis (`synthesize-shapes`)**: Extracts boundary dimension tuples (tail-block remainders, loop trip thresholds, alignment boundaries) from kernel control flow and memory expressions to augment hardware test suites.
-- **Standalone SMT-LIB2 Transcripts (`--dump-smt2`)**: Exports self-contained SMT-LIB2 obligation scripts and obligation manifests so external SMT solvers (such as `z3`) can independently verify discharged `unsat` obligations and `sat` counterexample models without trusting the `kverify` binary.
+- **Standalone SMT-LIB2 Proof Certificates (`--dump-smt2`)**: Exports self-contained SMT-LIB2 query scripts and a numbered obligation manifest where every recorded proof obligation corresponds to an executable `(check-sat)` query (`unsat` for discharged safety, inductive-invariant, numerical, and equivalence obligations; pinned `sat` models for refutations) independently verifiable by external SMT solvers such as `z3`; frontend IR lifting and declarative hardware-intrinsic range specifications define the modeling boundary.
 
 ## Comparison and Benchmarks
 
@@ -179,18 +179,24 @@ Hardware parameters are defined declaratively in [`archs/`](archs/) without vend
 
 ## Roadmap
 
-- **v0.1.2 (In Progress)**
-  - Complete SMT-LIB2 obligation manifests and standalone certificate replay compatibility across Z3 4.13 and Z3 5.4.
-  - Require concrete, realizable input witnesses (including 32-bit IEEE-754 bit patterns) for all numerical and division-by-zero refutations; route unconfirmed abstract hazards to `UNKNOWN`.
-  - Strict fixed-width integer/float type isolation in equivalence checking, unified pre-test loop exit induction variables, conservative `fp16`/`bf16` subnormal underflow intervals, and deterministic Z3 `rlimit` budgets.
-- **v0.1.3**
-  - Expand decidable coverage for currently `UNKNOWN` patterns: integer-to-float vector casts (`hivm.hir.vcast`), float-to-integer index loads (`arith.fptosi` + reverse IEEE-754 witness construction), non-deterministic boolean guard abstraction for self-balanced conditional sync blocks, closed-form synchronization occurrence counting for nested loops, and semiring recurrence invariants for online softmax/normalization denominators.
-- **v0.1.4**
-  - Paired multi-module verification (`--peer-module`) for split AIC/AIV `MIX` kernels on Ascend NPUs.
-  - Python contract-tracing utility to automatically generate `contract.json` from PyTorch and Triton test executions.
-- **v0.2.0**
-  - Formalize target PTX and DaVinci operational semantics, pipeline cutoff induction theorems, and IEEE-754 interval soundness theorems in Lean 4.
-  - Add per-kernel proof certificate export (`--dump-lean`) checked independently by Lean 4 outside the Rust codebase, backed by minimal hardware validation tests on CUDA GPUs and Ascend NPUs.
+- **v0.1.2 — Reproducible verdicts**
+  - Check fixed-width types, loop exit values, subnormal rounding, and memory versions. Require an executable path and a valid launch for device violations. Preserve the stored input format, bit pattern, and byte offset for numerical witnesses.
+  - Bound per-query solver work by deterministic resource-step budgets rather than wall-clock timeouts, requiring identical verdicts, rule IDs, exit codes, and concrete witnesses with and without SMT-LIB export on the same build while replaying exported ordered queries across Z3 4.13.3 and 5.4.1. Report structural deductions and input errors separately. Resolve discrepancies and complete independent review before release.
+
+- **v0.1.3 — Diagnostics, launch contracts, and single-module coverage**
+  - Identify each confirmed violation and unresolved obligation separately. Report original IR locations, related operations, relevant contract fields, and source and inline locations when available.
+  - Record compiler inputs, specialization constants, launch dimensions, tensor layouts, and observed scalar values from real PyTorch and Triton calls. Distinguish observed values from verified constraints on the full input domain.
+  - Track typed values through memory, casts, selects, and loop results. Check indirect-index witnesses against the original data. Measure support for conditional synchronization, repeated event schedules, vector operations, and nonempty masked reductions separately.
+  - Publish verdict transitions and unresolved obligations on a fixed corpus, including distinct inputs and regressions. Define an optional per-output tolerance criterion and collect compiled pairs with different reduction orders.
+
+- **v0.1.4 — Bounded numerical comparison and multi-module verification**
+  - Keep exact comparison as the default. Match final writes by output coordinate and resolve shared-memory dependencies. For supported finite outputs, prove `|candidate − reference| ≤ atol + rtol × |reference|` per element. Account for approximate instructions and reduction order separately.
+  - Check tensor-map descriptors, transaction sizes, barrier phases, and visibility on supported transfers. Bind paired AIC and AIV modules to one build and verify their matching events, progress, capacity, and workspace accesses.
+  - Generate candidate contracts from recorded launches. Require evidence for generalized bounds and preserve the original benchmark inputs.
+
+- **v0.2.0 — Independent certificates for a defined instruction subset**
+  - Start with fixed-width addresses, bounds, and write disjointness. Bind each Lean 4 proof to its original program, contract, semantics, and complete set of claimed obligations. Publish assumptions and trusted dependencies.
+  - Extend checked semantics to PTX and DaVinci synchronization and floating-point bounds rule by rule. Validate disputed ordering, capacity, and rounding assumptions against recorded CUDA and Ascend executions.
 
 ## Repository Structure
 

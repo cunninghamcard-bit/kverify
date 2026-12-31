@@ -7,6 +7,7 @@ use kverify_ir::expr::SymExpr;
 #[derive(Debug, Clone)]
 pub struct NaturalLoop {
     pub header: BlockId,
+    pub pre_test: bool,
     pub latches: Vec<BlockId>,
     pub body_blocks: BTreeSet<BlockId>,
     pub parent: Option<usize>,
@@ -21,6 +22,16 @@ pub struct NaturalLoop {
 pub struct LoopForest {
     pub loops: Vec<NaturalLoop>,
     pub block_loops: BTreeMap<BlockId, Vec<usize>>,
+}
+
+impl NaturalLoop {
+    pub fn exit_index(&self, trip: &SymExpr) -> SymExpr {
+        if self.pre_test {
+            trip.clone()
+        } else {
+            SymExpr::sub(trip.clone(), SymExpr::Const(1))
+        }
+    }
 }
 
 impl LoopForest {
@@ -107,11 +118,17 @@ pub fn analyze_loops(prog: &CfgProgram, dom: &DominatorTree) -> LoopForest {
                 if idx == 0 {
                     "step".to_string()
                 } else {
-                    format!("step_{}", idx)
+                    format!("step_{}", prog.blocks.len() + idx)
                 }
             }
         };
+        let pre_test = !latches.contains(&header)
+            && prog.blocks[header]
+                .succs
+                .iter()
+                .any(|s| !body_blocks.contains(s));
         loops.push(NaturalLoop {
+            pre_test,
             header,
             latches,
             body_blocks,

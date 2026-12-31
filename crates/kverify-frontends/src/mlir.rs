@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
-use kverify_core::contract::KernelContract;
+use kverify_core::contract::{AbiBindingMode, AbiIntType, KernelContract};
+use kverify_core::report::AbiParamBinding;
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, MemKind, PhiNode, PtrInfo, StructuredLoopHint,
-    SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, LaunchRequirements, MemKind, PhiNode, PtrInfo,
+    StructuredLoopHint, SyncKind, Terminator,
 };
-use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, SymExpr, ValueExpr};
+use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, ReduceTopology, SymExpr, ValueExpr};
 
 #[derive(Debug, Clone)]
 struct MemRefDesc {
@@ -16,6 +17,7 @@ struct MemRefDesc {
     byte_offset: SymExpr,
     byte_len: SymExpr,
     elem_bytes: i64,
+    elem_dtype: String,
     row_count: Option<SymExpr>,
     row_stride_elems: Option<SymExpr>,
 }
@@ -59,7 +61,7 @@ fn is_mlir_int_dtype(dt: &str) -> bool {
     )
 }
 
-fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
+fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String, String)> {
     let pos = ty_str.find("memref<")?;
     let after = &ty_str[pos + 7..];
     let mut depth = 1i32;
@@ -107,14 +109,15 @@ fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
             break;
         }
         match dim_s.parse::<i64>() {
-            Ok(v) => {
+            Ok(v) if v >= 0 => {
                 if let Some(p) = static_prod {
-                    static_prod = Some(p.saturating_mul(v));
+                    let prod = p.checked_mul(v)?;
+                    let _ = prod.checked_mul(eb)?;
+                    static_prod = Some(prod);
                 }
             }
-            Err(_) => {
-                static_prod = None;
-                break;
+            _ => {
+                return None;
             }
         }
     }
@@ -127,10 +130,10 @@ fn parse_memref_type_info(ty_str: &str) -> Option<(Option<i64>, i64, String)> {
     } else {
         "gm".to_string()
     };
-    Some((static_prod, eb, space))
+    Some((static_prod, eb, space, dtype.to_string()))
 }
 
-fn find_last_memref_type_info(s: &str) -> Option<(Option<i64>, i64, String)> {
+fn find_last_memref_type_info(s: &str) -> Option<(Option<i64>, i64, String, String)> {
     let mut last = None;
     let mut search = s;
     while let Some(pos) = search.find("memref<") {
@@ -140,6 +143,20 @@ fn find_last_memref_type_info(s: &str) -> Option<(Option<i64>, i64, String)> {
         search = &search[pos + 7..];
     }
     last
+}
+
+fn extract_atomic_op_tag(s: &str) -> Option<String> {
+    let pos = s.find("atomic")?;
+    let after = &s[pos + 6..];
+    if let (Some(lt), Some(gt)) = (after.find('<'), after.find('>')) {
+        if lt < gt {
+            let tag = after[lt + 1..gt].trim().to_ascii_lowercase();
+            if !tag.is_empty() && tag != "none" {
+                return Some(tag);
+            }
+        }
+    }
+    Some("unsupported".into())
 }
 
 fn strip_mlir_comments(text: &str) -> String {
@@ -240,8 +257,9 @@ struct MlirCfgBuilder<'a> {
     bool_ssa_set: BTreeSet<String>,
     exp_shift23_set: BTreeSet<String>,
     narrow_int_env: BTreeMap<String, (SymExpr, u32, String)>,
-    ub_origin: BTreeMap<String, String>,
+    ub_origin: BTreeMap<(String, SymExpr), (String, SymExpr)>,
     mem_env: BTreeMap<String, MemRefDesc>,
+    abi_bindings: Vec<AbiParamBinding>,
     dcci_active: bool,
     is_part_of_mix: bool,
     op_counter: usize,
@@ -275,6 +293,7 @@ impl<'a> MlirCfgBuilder<'a> {
             narrow_int_env: BTreeMap::new(),
             ub_origin: BTreeMap::new(),
             mem_env: BTreeMap::new(),
+            abi_bindings: Vec::new(),
             dcci_active: false,
             is_part_of_mix: false,
             op_counter: 0,
@@ -327,7 +346,114 @@ impl<'a> MlirCfgBuilder<'a> {
         SymExpr::Var(t.to_string())
     }
 
-    fn bind_func_arguments(&mut self, raw_args: &[(String, String)]) {
+    fn integer_binary(
+        &mut self,
+        op: &str,
+        ty: &str,
+        dst: &str,
+        ea: SymExpr,
+        eb: SymExpr,
+        uses: &[String],
+    ) -> Result<SymExpr, String> {
+        let bits = || -> Result<u32, String> {
+            match ty {
+                "index" => Ok(64),
+                _ => Ok(AbiIntType::parse(ty, op)?.bits),
+            }
+        };
+        Ok(match op {
+            "arith.addi" => SymExpr::add(ea, eb),
+            "arith.subi" => SymExpr::sub(ea, eb),
+            "arith.muli" => SymExpr::mul(ea, eb),
+            "arith.andi" => SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
+            "arith.ori" => SymExpr::sign_ext(SymExpr::BitOr(Box::new(ea), Box::new(eb)), bits()?),
+            "arith.xori" => SymExpr::BitXor(Box::new(ea), Box::new(eb)),
+            "arith.maxsi" | "arith.maxui" | "arith.minsi" | "arith.minui" => {
+                let interpret = if op.ends_with("ui") {
+                    SymExpr::zero_ext
+                } else {
+                    SymExpr::sign_ext
+                };
+                let (ea, eb) = (interpret(ea, bits()?), interpret(eb, bits()?));
+                SymExpr::Ite {
+                    cond: Box::new(BoolExpr::cmp(
+                        if op.starts_with("arith.max") {
+                            CmpOp::Ge
+                        } else {
+                            CmpOp::Le
+                        },
+                        ea.clone(),
+                        eb.clone(),
+                    )),
+                    then_val: Box::new(ea),
+                    else_val: Box::new(eb),
+                }
+            }
+            "arith.shli" => match eb {
+                SymExpr::Const(sh) if (0..i64::from(bits()?)).contains(&sh) => {
+                    SymExpr::mul(ea, SymExpr::Const(1i64 << sh))
+                }
+                _ => SymExpr::UnknownVal(format!("Invalid shift at {dst}")),
+            },
+            "arith.shrsi" | "arith.shrui" => {
+                SymExpr::shift_right(ea, eb, bits()?, op == "arith.shrsi")
+            }
+            "arith.divsi" | "arith.divui" | "arith.remsi" | "arith.remui" => {
+                crate::llvm::lower_divmod(
+                    &mut self.blocks[self.cur_bb].insts,
+                    format!("mlir:{op}:{dst}"),
+                    uses,
+                    AbiIntType {
+                        bits: bits()?,
+                        signed: op.ends_with("si"),
+                    },
+                    ea,
+                    eb,
+                    op.starts_with("arith.rem"),
+                )
+            }
+            "arith.ceildivsi" => {
+                let bits = bits()?;
+                let ea = SymExpr::sign_ext(ea, bits);
+                let eb = SymExpr::sign_ext(eb, bits);
+                match eb {
+                    SymExpr::Const(1) => ea,
+                    SymExpr::Const(d) if d > 0 => SymExpr::CeilDiv(Box::new(ea), d),
+                    _ => {
+                        let quotient = crate::llvm::lower_divmod(
+                            &mut self.blocks[self.cur_bb].insts,
+                            format!("mlir:{op}:{dst}"),
+                            uses,
+                            AbiIntType { bits, signed: true },
+                            ea.clone(),
+                            eb.clone(),
+                            false,
+                        );
+                        let positive = BoolExpr::not(BoolExpr::Xor(
+                            Box::new(BoolExpr::cmp(CmpOp::Lt, ea.clone(), SymExpr::Const(0))),
+                            Box::new(BoolExpr::cmp(CmpOp::Lt, eb.clone(), SymExpr::Const(0))),
+                        ));
+                        let nonzero = BoolExpr::cmp(
+                            CmpOp::Ne,
+                            SymExpr::trunc_divmod(ea, eb, true),
+                            SymExpr::Const(0),
+                        );
+                        SymExpr::add(
+                            quotient,
+                            SymExpr::Ite {
+                                cond: Box::new(BoolExpr::and(positive, nonzero)),
+                                then_val: Box::new(SymExpr::Const(1)),
+                                else_val: Box::new(SymExpr::Const(0)),
+                            },
+                        )
+                    }
+                }
+            }
+            _ => return Err(format!("Unsupported integer operation {op}")),
+        })
+    }
+
+    fn bind_func_arguments(&mut self, raw_args: &[(String, String)]) -> Result<(), String> {
         let mut non_abi_scalars = 0usize;
         for (_, ty) in raw_args {
             if !ty.contains("#hacc.arg_type<") && !ty.contains("memref<") && !ty.contains("!tt.ptr")
@@ -338,9 +464,22 @@ impl<'a> MlirCfgBuilder<'a> {
         let declared_scalars = self.contract.dim_order.len() + self.contract.scalar_order.len();
         let has_implicit_grid3 = non_abi_scalars == declared_scalars + 3;
 
-        let mut t_idx = 0usize;
+        let remaining = self
+            .contract
+            .tensor_order
+            .iter()
+            .filter(|t| {
+                self.contract.tensors[*t].param_index.is_none()
+                    && !raw_args.iter().any(|(ssa, ty)| {
+                        (ty.contains("memref<") || ty.contains("!tt.ptr"))
+                            && ssa.trim_start_matches('%') == t.as_str()
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut positional = remaining.into_iter();
         let mut s_idx = 0usize;
-        for (ssa, ty) in raw_args {
+        for (arg_idx, (ssa, ty)) in raw_args.iter().enumerate() {
             let arg_clean = ssa.trim_start_matches('%');
             if let Some(abi_pos) = ty.find("#hacc.arg_type<") {
                 let rest = &ty[abi_pos + 15..];
@@ -348,6 +487,17 @@ impl<'a> MlirCfgBuilder<'a> {
                     Some(ge) => rest[..ge].trim(),
                     None => "abi",
                 };
+                self.abi_bindings.push(AbiParamBinding {
+                    param_index: arg_idx,
+                    param_symbol: ssa.clone(),
+                    byte_offset: 0,
+                    byte_width: 8,
+                    ir_type: ty.clone(),
+                    binding_kind: format!("hacc_{}", abi_kind),
+                    contract_target: format!("__hacc_{}", abi_kind),
+                    access: None,
+                    binding_source: "hacc_attr".to_string(),
+                });
                 if ty.contains("memref<") {
                     self.mem_env.insert(
                         ssa.clone(),
@@ -358,6 +508,7 @@ impl<'a> MlirCfgBuilder<'a> {
                             byte_offset: SymExpr::Const(0),
                             byte_len: SymExpr::Const(64),
                             elem_bytes: 1,
+                            elem_dtype: "i8".to_string(),
                             row_count: None,
                             row_stride_elems: None,
                         },
@@ -374,24 +525,73 @@ impl<'a> MlirCfgBuilder<'a> {
             }
 
             if ty.contains("memref<") || ty.contains("!tt.ptr") {
-                let matched_t = if self.contract.tensors.contains_key(arg_clean) {
-                    arg_clean.to_string()
-                } else if t_idx < self.contract.tensor_order.len() {
-                    self.contract.tensor_order[t_idx].clone()
+                let explicit_t = self
+                    .contract
+                    .tensor_order
+                    .iter()
+                    .find(|tn| {
+                        self.contract
+                            .tensors
+                            .get(*tn)
+                            .is_some_and(|tb| tb.param_index == Some(arg_idx))
+                    })
+                    .cloned();
+                let (matched_t, b_src) = if let Some(exp_tn) = explicit_t {
+                    (exp_tn, "explicit_index")
+                } else if self
+                    .contract
+                    .tensors
+                    .get(arg_clean)
+                    .is_some_and(|tb| tb.param_index.is_none())
+                {
+                    (arg_clean.to_string(), "name_match")
+                } else if let Some(t) = positional.next() {
+                    (t, "positional_order")
                 } else {
-                    arg_clean.to_string()
+                    (arg_clean.to_string(), "unbound")
                 };
-                t_idx += 1;
-                let (st_elems, eb, space) = match parse_memref_type_info(ty) {
-                    Some((se, e, sp)) => (se, e, sp),
+                if self.contract.abi_mode == Some(AbiBindingMode::StrictExplicit)
+                    && b_src == "positional_order"
+                {
+                    self.emit(CfgInst::UnsupportedEffect {
+                        reason: format!(
+                            "Strict explicit ABI mode rejects positional tensor binding for '{}'",
+                            ssa
+                        ),
+                    });
+                }
+                let (st_elems, eb, space, dt) = match parse_memref_type_info(ty) {
+                    Some((se, e, sp, d)) => (se, e, sp, d),
                     None => {
-                        let fallback_eb = match self.contract.tensors.get(&matched_t) {
-                            Some(tb) => tb.elem_bytes,
-                            None => 2,
-                        };
-                        (None, fallback_eb, "gm".to_string())
+                        let dtype = ty
+                            .split_once("!tt.ptr<")
+                            .and_then(|(_, rest)| rest.split([',', '>']).next())
+                            .ok_or_else(|| format!("Unsupported MLIR memory argument type '{ty}'"))?
+                            .trim();
+                        (
+                            None,
+                            elem_bytes_of_dtype(dtype)?,
+                            "gm".to_string(),
+                            dtype.to_string(),
+                        )
                     }
                 };
+                let acc_opt = self
+                    .contract
+                    .tensors
+                    .get(&matched_t)
+                    .map(|tb| tb.access.clone());
+                self.abi_bindings.push(AbiParamBinding {
+                    param_index: arg_idx,
+                    param_symbol: ssa.clone(),
+                    byte_offset: 0,
+                    byte_width: 8,
+                    ir_type: format!("memref<{}>", dt),
+                    binding_kind: "tensor_memref".to_string(),
+                    contract_target: matched_t.clone(),
+                    access: acc_opt,
+                    binding_source: b_src.to_string(),
+                });
                 let init_bytes = match st_elems {
                     Some(cnt) => SymExpr::Const(cnt * eb),
                     None => SymExpr::Const(eb),
@@ -405,6 +605,7 @@ impl<'a> MlirCfgBuilder<'a> {
                         byte_offset: SymExpr::Const(0),
                         byte_len: init_bytes.clone(),
                         elem_bytes: eb,
+                        elem_dtype: dt,
                         row_count: None,
                         row_stride_elems: None,
                     },
@@ -422,9 +623,15 @@ impl<'a> MlirCfgBuilder<'a> {
                 });
             } else {
                 let mut is_contract_bound = true;
+                let mut b_src = "positional_order";
+                let mut target_lbl = String::new();
                 let bound_expr = if self.contract.dims.contains_key(arg_clean) {
+                    b_src = "name_match";
+                    target_lbl = arg_clean.to_string();
                     SymExpr::Var(arg_clean.to_string())
                 } else if let Some(sb) = self.contract.scalar_bindings.get(arg_clean) {
+                    b_src = "name_match";
+                    target_lbl = arg_clean.to_string();
                     match parse_contract_expr(&sb.expr) {
                         Ok(SymExpr::Const(cv)) => {
                             self.const_env.insert(ssa.clone(), cv);
@@ -435,11 +642,13 @@ impl<'a> MlirCfgBuilder<'a> {
                 } else if s_idx < self.contract.dim_order.len() {
                     let d = self.contract.dim_order[s_idx].clone();
                     s_idx += 1;
+                    target_lbl = d.clone();
                     SymExpr::Var(d)
                 } else if s_idx - self.contract.dim_order.len() < self.contract.scalar_order.len() {
                     let sc =
                         self.contract.scalar_order[s_idx - self.contract.dim_order.len()].clone();
                     s_idx += 1;
+                    target_lbl = sc.clone();
                     match self
                         .contract
                         .scalar_bindings
@@ -455,18 +664,30 @@ impl<'a> MlirCfgBuilder<'a> {
                 } else if has_implicit_grid3 {
                     let grid_pos = s_idx - declared_scalars;
                     s_idx += 1;
+                    b_src = "implicit_grid3";
+                    target_lbl = format!("grid_{}", grid_pos);
                     if grid_pos == 0 {
-                        parse_contract_expr(&self.contract.block_dim_expr)
-                            .map_or(SymExpr::Const(1), |e| e)
+                        parse_contract_expr(&self.contract.block_dim_expr)?
                     } else {
                         self.const_env.insert(ssa.clone(), 1);
                         SymExpr::Const(1)
                     }
                 } else {
                     is_contract_bound = false;
+                    b_src = "unbound";
                     s_idx += 1;
                     SymExpr::UnknownVal(format!("Unbound MLIR scalar parameter '{}'", ssa))
                 };
+                if self.contract.abi_mode == Some(AbiBindingMode::StrictExplicit)
+                    && b_src == "positional_order"
+                {
+                    self.emit(CfgInst::UnsupportedEffect {
+                        reason: format!(
+                            "Strict explicit ABI mode rejects positional scalar binding for '{}'",
+                            ssa
+                        ),
+                    });
+                }
                 if is_contract_bound {
                     if let Some(bits) = parse_narrow_mlir_int_bits(ty) {
                         self.narrow_int_env.insert(
@@ -479,6 +700,18 @@ impl<'a> MlirCfgBuilder<'a> {
                     .split(|c: char| c.is_ascii_whitespace() || c == '{')
                     .next()
                     .map_or("", |v| v);
+                let bw = elem_bytes_of_dtype(ty_base)?;
+                self.abi_bindings.push(AbiParamBinding {
+                    param_index: arg_idx,
+                    param_symbol: ssa.clone(),
+                    byte_offset: 0,
+                    byte_width: bw,
+                    ir_type: ty_base.to_string(),
+                    binding_kind: "scalar".to_string(),
+                    contract_target: target_lbl,
+                    access: None,
+                    binding_source: b_src.to_string(),
+                });
                 if matches!(ty_base, "f16" | "bf16" | "f32" | "f64") {
                     let p_key = match &bound_expr {
                         SymExpr::Var(vn) => vn.clone(),
@@ -486,7 +719,7 @@ impl<'a> MlirCfgBuilder<'a> {
                     };
                     self.emit(CfgInst::AssignVal {
                         dst: ssa.clone(),
-                        val: ValueExpr::Const(format!("fp_param:{}", p_key)),
+                        val: ValueExpr::F32(format!("fp_param:{}", p_key)),
                         uses: Vec::new(),
                     });
                 } else {
@@ -498,6 +731,7 @@ impl<'a> MlirCfgBuilder<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     fn effective_mem_footprint(&self, mv: &MemRefDesc) -> (SymExpr, SymExpr, BoolExpr) {
@@ -555,15 +789,29 @@ impl<'a> MlirCfgBuilder<'a> {
         dv: &MemRefDesc,
         pipe: &str,
         padded: bool,
-        is_atomic: bool,
+        atomic_tag: Option<&str>,
     ) {
+        if let Some(tag) = atomic_tag {
+            if !matches!(
+                tag,
+                "add" | "min" | "max" | "and" | "or" | "xor" | "exchange"
+            ) {
+                self.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Unsupported atomic operation {tag}"),
+                });
+                return;
+            }
+        }
+        let is_atomic = atomic_tag.is_some();
         self.units_used.insert(pipe.to_string());
         let gran = self.arch.dma_min_granularity_bytes;
         let (s_lo, s_len, s_guard) = self.effective_mem_footprint(sv);
         let (d_lo, d_len, d_guard) = self.effective_mem_footprint(dv);
         if sv.space == "gm" && dv.space != "gm" {
-            self.ub_origin
-                .insert(format!("{:?}", dv.byte_offset), sv.buffer.clone());
+            self.ub_origin.insert(
+                (dv.buffer.clone(), dv.byte_offset.clone()),
+                (sv.buffer.clone(), sv.byte_offset.clone()),
+            );
         }
         let is_subgran_static_load = matches!(s_len, SymExpr::Const(b) if b > 0 && b < gran);
         let is_subgran_static_store = matches!(d_len, SymExpr::Const(b) if b > 0 && b < gran);
@@ -648,10 +896,25 @@ impl<'a> MlirCfgBuilder<'a> {
             inst_guard: d_guard,
             dcci_covered: dcci,
             proxy_fenced: false,
-            value_expr: Some(ValueExpr::Input {
-                tensor: sv.buffer.clone(),
-                byte_offset: s_lo,
-            }),
+            value_expr: if is_mlir_int_dtype(&sv.elem_dtype)
+                && is_mlir_int_dtype(&dv.elem_dtype)
+                && !is_atomic
+            {
+                None
+            } else {
+                let base_v = ValueExpr::Input {
+                    tensor: sv.buffer.clone(),
+                    byte_offset: s_lo,
+                }
+                .extend_input(&sv.elem_dtype);
+                match atomic_tag {
+                    Some(atag) if dv.space == "gm" => Some(ValueExpr::Unary {
+                        op: format!("atomic_{}_{}", atag, dv.elem_dtype),
+                        arg: Box::new(base_v),
+                    }),
+                    _ => Some(base_v),
+                }
+            },
             uses: r_uses,
             val_uses: Vec::new(),
         });
@@ -786,7 +1049,13 @@ impl<'a> MlirCfgBuilder<'a> {
         }
     }
 
-    fn emit_hivm_compute(&mut self, op_name: &str, in_regs: &[String], out_reg: &str) {
+    fn emit_hivm_compute(
+        &mut self,
+        op_name: &str,
+        in_regs: &[String],
+        out_reg: &str,
+        signature: &str,
+    ) {
         let out_space = match self.mem_env.get(out_reg) {
             Some(m) => m.space.clone(),
             None => {
@@ -849,7 +1118,7 @@ impl<'a> MlirCfgBuilder<'a> {
                     byte_offset: mv.byte_offset,
                 });
             } else if let Some(&cv) = self.const_env.get(ir) {
-                in_vals.push(ValueExpr::FromInt(SymExpr::Const(cv)));
+                in_vals.push(ValueExpr::int_to_f32(SymExpr::Const(cv), 64, true));
             } else if ir.starts_with('%') {
                 in_vals.push(ValueExpr::Var(ir.clone()));
             }
@@ -870,10 +1139,39 @@ impl<'a> MlirCfgBuilder<'a> {
                 None => 1,
             };
             let short_tag = op_name.split('.').last().map_or("vop", |v| v).to_string();
+            let out_is_int = is_mlir_int_dtype(&ov.elem_dtype);
+            let any_in_is_int = in_regs
+                .iter()
+                .filter_map(|ir| self.mem_env.get(ir))
+                .any(|mv| is_mlir_int_dtype(&mv.elem_dtype));
             let v_out = if short_tag == "varange" {
                 Some(ValueExpr::Unary {
                     op: "varange".to_string(),
-                    arg: Box::new(ValueExpr::Const("0".to_string())),
+                    arg: Box::new(ValueExpr::F32("0".to_string())),
+                })
+            } else if (out_is_int && short_tag != "vcmp" && short_tag != "vnot")
+                || (short_tag.starts_with("vreduce") && any_in_is_int)
+            {
+                None
+            } else if short_tag.starts_with("vreduce") && !in_vals.is_empty() {
+                let Some(first_in_elem_cnt) = reduction_length(signature) else {
+                    self.emit(CfgInst::UnsupportedEffect {
+                        reason: "Unresolved floating reduction length".into(),
+                    });
+                    return;
+                };
+                let red_op = if short_tag.contains("max") {
+                    "max"
+                } else if short_tag.contains("min") {
+                    "min"
+                } else {
+                    "sum"
+                };
+                Some(ValueExpr::Reduce {
+                    op: red_op.to_string(),
+                    elem_count: first_in_elem_cnt,
+                    topology: ReduceTopology::FixedUnknownImplTree,
+                    arg: Box::new(in_vals[0].clone()),
                 })
             } else if short_tag == "vsel" && in_vals.len() >= 3 {
                 let cond_key = match &in_vals[0] {
@@ -888,6 +1186,7 @@ impl<'a> MlirCfgBuilder<'a> {
                 };
                 Some(ValueExpr::Select {
                     cond: cond_key,
+                    cond_bool: None,
                     then_val: Box::new(in_vals[1].clone()),
                     else_val: Box::new(in_vals[2].clone()),
                 })
@@ -945,6 +1244,8 @@ impl<'a> MlirCfgBuilder<'a> {
             },
             units_used: self.units_used,
             structured_loops: self.structured_loops,
+            abi_bindings: self.abi_bindings,
+            launch_reqs: LaunchRequirements::empty(),
         };
         prog.recompute_cfg_edges();
         prog
@@ -1204,18 +1505,67 @@ impl<'a> GenericParser<'a> {
     }
 }
 
-fn extract_attr_int(blob: &str, key: &str) -> Option<i64> {
-    let pos = blob.find(key)?;
-    let after = &blob[pos + key.len()..];
-    let eq = after.find('=')?;
-    let val_part = after[eq + 1..].trim();
-    let end = val_part
-        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-        .map_or(val_part.len(), |v| v);
-    if end == 0 {
-        return None;
+#[derive(logos::Logos, Debug, PartialEq, Eq)]
+#[logos(skip r"[ \t\r\n]+")]
+enum AttributeToken {
+    #[regex(r"[A-Za-z_][A-Za-z_0-9]*")]
+    Name,
+    #[regex(r"-?[0-9]+")]
+    Integer,
+    #[regex(r#""([^"\\]|\\.)*""#)]
+    Quoted,
+    #[token("=")]
+    Equal,
+    #[token("<")]
+    Open,
+    #[token(">")]
+    Close,
+    #[token(":")]
+    Colon,
+    #[token(",")]
+    Comma,
+    #[token("}")]
+    End,
+    #[regex(r"[^ \t\r\n]", priority = 0)]
+    Other,
+}
+
+fn attributes(blob: &str) -> Result<Vec<(AttributeToken, &str)>, String> {
+    use logos::Logos;
+    AttributeToken::lexer(blob)
+        .spanned()
+        .map(|(t, r)| {
+            Ok((
+                t.map_err(|_| format!("Invalid MLIR attribute in {blob}"))?,
+                &blob[r],
+            ))
+        })
+        .collect()
+}
+
+fn extract_attr_int(blob: &str, key: &str) -> Result<Option<i64>, String> {
+    use AttributeToken::*;
+    let tokens = attributes(blob)?;
+    let mut result = None;
+    for (i, (kind, name)) in tokens.iter().enumerate() {
+        if *kind != Name || *name != key {
+            continue;
+        }
+        let [(Equal, _), (Integer, value), tail @ ..] = &tokens[i + 1..] else {
+            return Err(format!("Invalid {key} attribute in {blob}"));
+        };
+        if result.is_some()
+            || !matches!(tail.first(), None | Some((Comma | Colon | Close | End, _)))
+        {
+            return Err(format!("Ambiguous {key} attribute in {blob}"));
+        }
+        result = Some(
+            value
+                .parse()
+                .map_err(|_| format!("Invalid {key} integer {value}"))?,
+        );
     }
-    val_part[..end].parse::<i64>().ok()
+    Ok(result)
 }
 
 fn extract_attr_str(blob: &str, key: &str) -> Option<String> {
@@ -1227,31 +1577,28 @@ fn extract_attr_str(blob: &str, key: &str) -> Option<String> {
     Some(rest[..q2].to_string())
 }
 
-fn extract_pipe_tokens(blob: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut scan = blob;
-    while let Some(pos) = scan.find("PIPE_") {
-        let rest = &scan[pos..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(rest.len(), |v| v);
-        out.push(rest[..end].to_string());
-        scan = &rest[end..];
-    }
-    out
+fn extract_pipe_tokens(blob: &str) -> Result<Vec<String>, String> {
+    Ok(attributes(blob)?
+        .into_iter()
+        .filter(|(k, s)| *k == AttributeToken::Name && s.starts_with("PIPE_"))
+        .map(|(_, s)| s.to_owned())
+        .collect())
 }
 
-fn extract_event_id(blob: &str) -> i64 {
-    if let Some(pos) = blob.find("EVENT_ID") {
-        let rest = &blob[pos + 8..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .map_or(rest.len(), |v| v);
-        if let Ok(v) = rest[..end].parse::<i64>() {
-            return v;
-        }
-    }
-    0
+fn extract_event_id(blob: &str) -> Result<i64, String> {
+    use AttributeToken::*;
+    let tokens = attributes(blob)?;
+    let ids = tokens
+        .windows(3)
+        .filter_map(|w| match w {
+            [(Open, _), (Name, s), (Close, _)] => s.strip_prefix("EVENT_ID"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [s] = ids.as_slice() else {
+        return Err(format!("Expected one MLIR EVENT_ID in {blob}"));
+    };
+    s.parse().map_err(|_| format!("Invalid MLIR EVENT_ID{s}"))
 }
 
 fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), String> {
@@ -1270,7 +1617,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             }
             b.is_part_of_mix = meta.contains("part_of_mix");
             if let Some(reg) = op.regions.first() {
-                b.bind_func_arguments(&reg.args);
+                b.bind_func_arguments(&reg.args)?;
                 for child in &reg.ops {
                     lower_generic_op(child, b)?;
                 }
@@ -1288,7 +1635,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
         | "hivm.hir.create_sync_block_lock" => {}
         "arith.constant" => {
             if let Some(dst) = op.results.first() {
-                let val = extract_attr_int(&meta, "value").map_or(0, |v| v);
+                let val = extract_attr_int(&meta, "value")?.ok_or("Missing value attribute")?;
                 b.const_env.insert(dst.clone(), val);
                 b.emit(CfgInst::AssignSym {
                     dst: dst.clone(),
@@ -1317,11 +1664,19 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
         }
         "arith.addi" | "arith.subi" | "arith.muli" | "arith.divsi" | "arith.divui"
         | "arith.ceildivsi" | "arith.remsi" | "arith.remui" | "arith.andi" | "arith.ori"
-        | "arith.xori" | "arith.maxsi" | "arith.maxui" | "arith.minsi" | "arith.minui" => {
+        | "arith.shli" | "arith.shrsi" | "arith.shrui" | "arith.xori" | "arith.maxsi"
+        | "arith.maxui" | "arith.minsi" | "arith.minui" => {
             if let (Some(dst), true) = (op.results.first(), op.operands.len() >= 2) {
+                let ty = op
+                    .sig_raw
+                    .trim_start_matches('(')
+                    .split_once(',')
+                    .ok_or_else(|| format!("Malformed {} type signature", op.name))?
+                    .0
+                    .trim();
                 let is_bool_i1 =
                     (op.name == "arith.andi" || op.name == "arith.ori" || op.name == "arith.xori")
-                        && op.sig_raw.contains("i1");
+                        && ty == "i1";
                 if is_bool_i1 {
                     let a_tok = op.operands[0].trim();
                     let b_tok = op.operands[1].trim();
@@ -1348,44 +1703,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     let mut uses = Vec::new();
                     let ea = b.sym_tok(&op.operands[0], &mut uses);
                     let eb = b.sym_tok(&op.operands[1], &mut uses);
-                    let expr = match op.name.as_str() {
-                        "arith.addi" => SymExpr::add(ea, eb),
-                        "arith.subi" => SymExpr::sub(ea, eb),
-                        "arith.muli" => SymExpr::mul(ea, eb),
-                        "arith.andi" => SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
-                        "arith.xori" => SymExpr::BitXor(Box::new(ea), Box::new(eb)),
-                        "arith.maxsi" | "arith.maxui" => SymExpr::Ite {
-                            cond: Box::new(BoolExpr::Cmp {
-                                op: CmpOp::Ge,
-                                lhs: Box::new(ea.clone()),
-                                rhs: Box::new(eb.clone()),
-                            }),
-                            then_val: Box::new(ea),
-                            else_val: Box::new(eb),
-                        },
-                        "arith.minsi" | "arith.minui" => SymExpr::Ite {
-                            cond: Box::new(BoolExpr::Cmp {
-                                op: CmpOp::Le,
-                                lhs: Box::new(ea.clone()),
-                                rhs: Box::new(eb.clone()),
-                            }),
-                            then_val: Box::new(ea),
-                            else_val: Box::new(eb),
-                        },
-                        "arith.divsi" | "arith.divui" => match eb {
-                            SymExpr::Const(d) if d > 0 => SymExpr::FloorDiv(Box::new(ea), d),
-                            _ => SymExpr::SymDiv(Box::new(ea), Box::new(eb)),
-                        },
-                        "arith.ceildivsi" => match eb {
-                            SymExpr::Const(d) if d > 0 => SymExpr::CeilDiv(Box::new(ea), d),
-                            _ => SymExpr::UnknownVal(op.name.clone()),
-                        },
-                        "arith.remsi" | "arith.remui" => match eb {
-                            SymExpr::Const(d) if d > 0 => SymExpr::Mod(Box::new(ea), d),
-                            _ => SymExpr::SymMod(Box::new(ea), Box::new(eb)),
-                        },
-                        _ => SymExpr::UnknownVal(op.name.clone()),
-                    };
+                    let expr = b.integer_binary(&op.name, ty, dst, ea, eb, &uses)?;
                     b.emit(CfgInst::AssignSym {
                         dst: dst.clone(),
                         expr,
@@ -1395,11 +1713,18 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             }
         }
         "arith.cmpi" => {
-            if let (Some(dst), true) = (op.results.first(), op.operands.len() >= 2) {
+            if let (Some(dst), true) = (op.results.first(), op.operands.len() == 2) {
                 let mut uses = Vec::new();
                 let ea = b.sym_tok(&op.operands[0], &mut uses);
                 let eb = b.sym_tok(&op.operands[1], &mut uses);
-                let pred_id = extract_attr_int(&meta, "predicate").map_or(0, |v| v);
+                let pred_id = op
+                    .props_raw
+                    .split(',')
+                    .chain(op.attrs_raw.split(','))
+                    .filter_map(|part| part.split_once('='))
+                    .find(|(key, _)| key.trim() == "predicate")
+                    .and_then(|(_, value)| value.split(':').next()?.trim().parse::<u8>().ok())
+                    .ok_or_else(|| format!("Invalid or missing arith.cmpi predicate in {meta}"))?;
                 let cop = match pred_id {
                     0 => CmpOp::Eq,
                     1 => CmpOp::Ne,
@@ -1407,7 +1732,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     3 | 7 => CmpOp::Le,
                     4 | 8 => CmpOp::Gt,
                     5 | 9 => CmpOp::Ge,
-                    _ => CmpOp::Eq,
+                    _ => return Err(format!("Unsupported arith.cmpi predicate {pred_id}")),
                 };
                 b.bool_ssa_set.insert(dst.clone());
                 b.emit(CfgInst::AssignBool {
@@ -1419,6 +1744,8 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     },
                     uses,
                 });
+            } else {
+                return Err(format!("Malformed arith.cmpi in {meta}"));
             }
         }
         "arith.cmpf" => {
@@ -1481,14 +1808,39 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 if src_t.starts_with('%') {
                     uses.push(src_t.to_string());
                 }
-                let out_is_fp = op.sig_raw.ends_with("(f16)")
-                    || op.sig_raw.ends_with("(bf16)")
-                    || op.sig_raw.ends_with("(f32)")
-                    || op.sig_raw.ends_with("(f64)");
-                if out_is_fp {
+                let out_fp_ty = if op.sig_raw.ends_with("(f16)") {
+                    Some(("F16", 16))
+                } else if op.sig_raw.ends_with("(bf16)") {
+                    Some(("BF16", 16))
+                } else if op.sig_raw.ends_with("(f32)") {
+                    Some(("F32", 32))
+                } else if op.sig_raw.ends_with("(f64)") {
+                    Some(("F64", 64))
+                } else {
+                    None
+                };
+                if let Some((fp_ty, width)) = out_fp_ty {
+                    let val = if let Some(&cv) = b.const_env.get(src_t) {
+                        let ValueExpr::Bits { value, .. } =
+                            ValueExpr::integer_literal(&cv.to_string(), width)?
+                        else {
+                            unreachable!()
+                        };
+                        if width == 32 {
+                            ValueExpr::F32(format!("0x{value:08x}"))
+                        } else {
+                            ValueExpr::Bits {
+                                ty: fp_ty.to_string(),
+                                width,
+                                value,
+                            }
+                        }
+                    } else {
+                        ValueExpr::Var(format!("unresolved_bitcast_{src_t}"))
+                    };
                     b.emit(CfgInst::AssignVal {
                         dst: dst.clone(),
-                        val: ValueExpr::Const("finite".to_string()),
+                        val,
                         uses,
                     });
                 } else {
@@ -1498,6 +1850,10 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         uses,
                     });
                 }
+            } else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing operand or result in '{}'", op.name),
+                });
             }
         }
         "arith.addf" | "arith.subf" | "arith.mulf" | "arith.divf" | "arith.sitofp"
@@ -1517,7 +1873,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
         }
         "memref.alloc" => {
             if let Some(dst) = op.results.first() {
-                let (st_elems, eb, space) = match find_last_memref_type_info(&op.sig_raw) {
+                let (st_elems, eb, space, dt) = match find_last_memref_type_info(&op.sig_raw) {
                     Some(info) => info,
                     None => {
                         b.emit(CfgInst::UnsupportedEffect {
@@ -1542,7 +1898,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 };
                 let off_e = if st_elems.is_some() && !op.operands.is_empty() {
                     b.sym_tok(&op.operands[0], &mut uses)
-                } else if let Some(off_c) = extract_attr_int(&meta, "offset") {
+                } else if let Some(off_c) = extract_attr_int(&meta, "offset")? {
                     SymExpr::Const(off_c)
                 } else {
                     SymExpr::Const(0)
@@ -1556,6 +1912,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         byte_offset: off_e,
                         byte_len: byte_len_e,
                         elem_bytes: eb,
+                        elem_dtype: dt,
                         row_count: None,
                         row_stride_elems: None,
                     },
@@ -1574,6 +1931,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                             byte_offset: sv.base_byte_offset.clone(),
                             byte_len: sv.byte_len,
                             elem_bytes: sv.elem_bytes,
+                            elem_dtype: sv.elem_dtype,
                             row_count: None,
                             row_stride_elems: None,
                         },
@@ -1604,8 +1962,9 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
         "hivm.hir.bitcast" => {
             if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
                 if let Some(mut mv) = b.mem_env.get(src.trim()).cloned() {
-                    if let Some((st_elems, eb, _)) = find_last_memref_type_info(&op.sig_raw) {
+                    if let Some((st_elems, eb, _, dt)) = find_last_memref_type_info(&op.sig_raw) {
                         mv.elem_bytes = eb;
+                        mv.elem_dtype = dt;
                         if let Some(cnt) = st_elems {
                             mv.byte_len = SymExpr::Const(cnt * eb);
                         }
@@ -1615,38 +1974,60 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             }
         }
         "memref_ext.alloc_workspace" | "memref.view" => {
-            if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
-                if let Some(base_v) = b.mem_env.get(src.trim()).cloned() {
-                    let mut uses = Vec::new();
-                    let off_b = if op.operands.len() >= 2 {
-                        b.sym_tok(&op.operands[1], &mut uses)
-                    } else {
-                        SymExpr::Const(0)
-                    };
-                    let (st_elems, eb, _) = match find_last_memref_type_info(&op.sig_raw) {
-                        Some(info) => info,
-                        None => (None, base_v.elem_bytes, base_v.space.clone()),
-                    };
-                    let boff = SymExpr::add(base_v.byte_offset, off_b);
-                    let blen = match st_elems {
-                        Some(cnt) => SymExpr::Const(cnt * eb),
-                        None => base_v.byte_len,
-                    };
-                    b.mem_env.insert(
-                        dst.clone(),
-                        MemRefDesc {
-                            space: base_v.space,
-                            buffer: base_v.buffer,
-                            base_byte_offset: boff.clone(),
-                            byte_offset: boff,
-                            byte_len: blen,
-                            elem_bytes: eb,
-                            row_count: None,
-                            row_stride_elems: None,
-                        },
-                    );
-                }
-            }
+            let Some((dst, src)) = op.results.first().zip(op.operands.first()) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing operand or result in '{}'", op.name),
+                });
+                return Ok(());
+            };
+            let Some(base_v) = b.mem_env.get(src.trim()).cloned() else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Unresolved source memref '{}' in '{}'", src, op.name),
+                });
+                return Ok(());
+            };
+            let mut uses = Vec::new();
+            let off_b = if op.operands.len() >= 2 {
+                b.sym_tok(&op.operands[1], &mut uses)
+            } else {
+                SymExpr::Const(0)
+            };
+            let (st_elems, eb, _, dt) = match find_last_memref_type_info(&op.sig_raw) {
+                Some(info) => info,
+                None => (
+                    None,
+                    base_v.elem_bytes,
+                    base_v.space.clone(),
+                    base_v.elem_dtype.clone(),
+                ),
+            };
+            let boff = SymExpr::add(base_v.byte_offset, off_b);
+            let blen = match st_elems {
+                Some(cnt) => match cnt.checked_mul(eb) {
+                    Some(total_b) => SymExpr::Const(total_b),
+                    None => {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!("Overflowing byte extent in '{}'", op.name),
+                        });
+                        return Ok(());
+                    }
+                },
+                None => base_v.byte_len,
+            };
+            b.mem_env.insert(
+                dst.clone(),
+                MemRefDesc {
+                    space: base_v.space,
+                    buffer: base_v.buffer,
+                    base_byte_offset: boff.clone(),
+                    byte_offset: boff,
+                    byte_len: blen,
+                    elem_bytes: eb,
+                    elem_dtype: dt,
+                    row_count: None,
+                    row_stride_elems: None,
+                },
+            );
         }
         "memref.subview" | "memref.reinterpret_cast" => {
             if let (Some(dst), Some(src)) = (op.results.first(), op.operands.first()) {
@@ -1665,9 +2046,14 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 } else {
                     SymExpr::Const(0)
                 };
-                let (st_elems, eb, _) = match find_last_memref_type_info(&op.sig_raw) {
+                let (st_elems, eb, _, dt) = match find_last_memref_type_info(&op.sig_raw) {
                     Some(info) => info,
-                    None => (None, base_v.elem_bytes, base_v.space.clone()),
+                    None => (
+                        None,
+                        base_v.elem_bytes,
+                        base_v.space.clone(),
+                        base_v.elem_dtype.clone(),
+                    ),
                 };
                 let byte_len_e = if op.operands.len() >= 3 {
                     SymExpr::mul(b.sym_tok(&op.operands[2], &mut uses), SymExpr::Const(eb))
@@ -1688,6 +2074,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         ),
                         byte_len: byte_len_e,
                         elem_bytes: eb,
+                        elem_dtype: dt,
                         row_count: None,
                         row_stride_elems: None,
                     },
@@ -1695,54 +2082,75 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             }
         }
         "hivm.hir.copy" => {
-            if op.operands.len() >= 2 {
-                if let (Some(sv), Some(dv)) = (
-                    b.mem_env.get(&op.operands[0]).cloned(),
-                    b.mem_env.get(&op.operands[1]).cloned(),
-                ) {
-                    if sv.space == "gm" || dv.space == "gm" {
-                        let pipe = if sv.space == "gm" {
-                            "PIPE_MTE2"
-                        } else {
-                            "PIPE_MTE3"
-                        };
-                        b.emit_dma_pair(
-                            &sv,
-                            &dv,
-                            pipe,
-                            meta.contains("pad_mode"),
-                            meta.contains("atomic"),
-                        );
-                    } else {
-                        b.emit_hivm_compute(
-                            "hivm.hir.copy",
-                            &[op.operands[0].clone()],
-                            &op.operands[1],
-                        );
-                    }
-                }
+            if op.operands.len() < 2 {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing memref operands in '{}'", op.name),
+                });
+                return Ok(());
+            }
+            let (Some(sv), Some(dv)) = (
+                b.mem_env.get(&op.operands[0]).cloned(),
+                b.mem_env.get(&op.operands[1]).cloned(),
+            ) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved memref operand '{}' or '{}' in '{}'",
+                        op.operands[0], op.operands[1], op.name
+                    ),
+                });
+                return Ok(());
+            };
+            if sv.space == "gm" || dv.space == "gm" {
+                let pipe = if sv.space == "gm" {
+                    "PIPE_MTE2"
+                } else {
+                    "PIPE_MTE3"
+                };
+                let atag = extract_atomic_op_tag(&meta);
+                b.emit_dma_pair(&sv, &dv, pipe, meta.contains("pad_mode"), atag.as_deref());
+            } else {
+                b.emit_hivm_compute(
+                    "hivm.hir.copy",
+                    &[op.operands[0].clone()],
+                    &op.operands[1],
+                    &meta,
+                );
             }
         }
         "hivm.hir.load" | "hivm.hir.store" => {
-            if op.operands.len() >= 2 {
-                let is_load = op.name == "hivm.hir.load";
-                let padded = meta.contains("pad_mode");
-                let is_atomic = meta.contains("atomic");
-                if let (Some(sv), Some(dv)) = (
-                    b.mem_env.get(&op.operands[0]).cloned(),
-                    b.mem_env.get(&op.operands[1]).cloned(),
-                ) {
-                    let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
-                    b.emit_dma_pair(&sv, &dv, pipe, padded, is_atomic);
-                }
+            if op.operands.len() < 2 {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing memref operands in '{}'", op.name),
+                });
+                return Ok(());
             }
+            let is_load = op.name == "hivm.hir.load";
+            let padded = meta.contains("pad_mode");
+            let atag = extract_atomic_op_tag(&meta);
+            let (Some(sv), Some(dv)) = (
+                b.mem_env.get(&op.operands[0]).cloned(),
+                b.mem_env.get(&op.operands[1]).cloned(),
+            ) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved memref operand '{}' or '{}' in '{}'",
+                        op.operands[0], op.operands[1], op.name
+                    ),
+                });
+                return Ok(());
+            };
+            let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
+            b.emit_dma_pair(&sv, &dv, pipe, padded, atag.as_deref());
         }
         "hivm.hir.set_flag" | "hivm.hir.wait_flag" => {
-            let pipes = extract_pipe_tokens(&meta);
-            if pipes.len() >= 2 {
+            let pipes = extract_pipe_tokens(&meta)?;
+            if pipes.len() != 2 {
+                return Err("Expected two synchronization pipes".into());
+            }
+            {
                 let src_p = pipes[0].clone();
                 let dst_p = pipes[1].clone();
-                let ev_id = extract_event_id(&meta);
+                let ev_id = extract_event_id(&meta)?;
                 let lag = if meta.contains("lag_stage") { -1 } else { 0 };
                 let kind = if op.name == "hivm.hir.set_flag" {
                     SyncKind::Signal
@@ -1768,16 +2176,16 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             }
         }
         "hivm.hir.sync_block_set" | "hivm.hir.sync_block_wait" => {
-            let pipes = extract_pipe_tokens(&meta);
+            let pipes = extract_pipe_tokens(&meta)?;
             let pipe_v = match pipes.first() {
                 Some(p) => p.clone(),
-                None => "PIPE_MTE3".to_string(),
+                None => return Err("Missing cross-core execution unit".into()),
             };
             let dst_pipe_v = match pipes.get(1) {
                 Some(p) => p.clone(),
                 None => pipe_v.clone(),
             };
-            let mode_v = match extract_attr_int(&meta, "mode") {
+            let mode_v = match extract_attr_int(&meta, "mode")? {
                 Some(v) => v,
                 None => {
                     if meta.contains("CUBE") {
@@ -1785,45 +2193,50 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     } else if meta.contains("VECTOR") {
                         1
                     } else {
-                        2
+                        return Err("Missing cross-core mode".into());
                     }
                 }
             };
-            let flag_v = extract_attr_int(&meta, "flag").map_or(0, |v| v);
+            let flag_v = extract_attr_int(&meta, "flag")?.ok_or("Missing flag attribute")?;
             let legal_mix_flag = flag_v >= 0
                 && flag_v <= b.arch.max_crosscore_flag_id
                 && !b.arch.reserved_crosscore_flags.contains(&flag_v);
-            if !(b.is_part_of_mix && legal_mix_flag) {
-                let is_sig = op.name == "hivm.hir.sync_block_set";
-                b.op_counter += 1;
-                let op_id = b.op_counter;
-                b.emit(CfgInst::SyncEvent {
-                    op_id,
-                    kind: if is_sig {
-                        SyncKind::Signal
-                    } else {
-                        SyncKind::Wait
-                    },
-                    src_unit: if is_sig {
-                        pipe_v
-                    } else {
-                        "CROSSCORE".to_string()
-                    },
-                    dst_unit: if is_sig {
-                        "CROSSCORE".to_string()
-                    } else {
-                        dst_pipe_v
-                    },
-                    channel: format!("cc_m{}_f{}", mode_v, flag_v),
-                    slot_index: None,
-                    sem_class: "crosscore_flag".to_string(),
-                    flag_id: flag_v,
-                    mode_id: mode_v,
-                    explicit_lag: 0,
-                    inst_guard: BoolExpr::Lit(true),
-                    uses: Vec::new(),
-                });
-            }
+            let is_sig = op.name == "hivm.hir.sync_block_set";
+            let ev_kind = if b.is_part_of_mix && legal_mix_flag {
+                if is_sig {
+                    SyncKind::UnresolvedPeerSignal
+                } else {
+                    SyncKind::UnresolvedPeerWait
+                }
+            } else if is_sig {
+                SyncKind::Signal
+            } else {
+                SyncKind::Wait
+            };
+            b.op_counter += 1;
+            let op_id = b.op_counter;
+            b.emit(CfgInst::SyncEvent {
+                op_id,
+                kind: ev_kind,
+                src_unit: if is_sig {
+                    pipe_v
+                } else {
+                    "CROSSCORE".to_string()
+                },
+                dst_unit: if is_sig {
+                    "CROSSCORE".to_string()
+                } else {
+                    dst_pipe_v
+                },
+                channel: format!("cc_m{}_f{}", mode_v, flag_v),
+                slot_index: None,
+                sem_class: "crosscore_flag".to_string(),
+                flag_id: flag_v,
+                mode_id: mode_v,
+                explicit_lag: 0,
+                inst_guard: BoolExpr::Lit(true),
+                uses: Vec::new(),
+            });
         }
         "scf.for" => {
             if op.operands.len() >= 3 {
@@ -1838,12 +2251,8 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                         });
                         return Ok(());
                     }
-                    let depth = b.active_loop_stack.len();
-                    let iv_name = if depth == 0 {
-                        "step".to_string()
-                    } else {
-                        format!("step_{}", depth)
-                    };
+                    let loop_id = b.blocks.len();
+                    let iv_name = format!("step_{}", loop_id);
                     let parent_hdr = b.active_loop_stack.last().map(|(h, _)| *h);
                     let hdr_bb = b.new_block("for_hdr");
                     let body_bb = b.new_block("for_body");
@@ -1960,7 +2369,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 if !op.operands.is_empty() {
                     let out_reg = &op.operands[op.operands.len() - 1];
                     let in_regs = &op.operands[..op.operands.len() - 1];
-                    b.emit_hivm_compute(other, in_regs, out_reg);
+                    b.emit_hivm_compute(other, in_regs, out_reg, &meta);
                 }
             } else {
                 b.emit(CfgInst::UnsupportedEffect {
@@ -2180,6 +2589,22 @@ fn extract_bracket_list(s: &str, key: &str) -> Option<String> {
     Some(rest[..close_b].trim().to_string())
 }
 
+fn reduction_length(signature: &str) -> Option<i64> {
+    let (_, input) = signature.split_once("memref<")?;
+    let (shape, _) = input.split([',', '>']).next()?.rsplit_once('x')?;
+    let dims: Vec<_> = shape.split('x').collect();
+    let axes = extract_bracket_list(signature, "reduce_dims")?;
+    let mut used = BTreeSet::new();
+    axes.split(',').try_fold(1i64, |n, axis| {
+        let index = axis.trim().parse::<usize>().ok()?;
+        if !used.insert(index) {
+            return None;
+        }
+        let extent = dims.get(index)?.parse::<i64>().ok().filter(|v| *v > 0)?;
+        n.checked_mul(extent)
+    })
+}
+
 fn extract_positional_brackets(s: &str) -> Vec<Vec<String>> {
     let head = match s.find(':') {
         Some(c) => &s[..c],
@@ -2271,71 +2696,37 @@ fn extract_sync_related_args(
     ))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(logos::Logos, Debug, Clone, PartialEq, Eq)]
+#[logos(skip r"[ \t\r\n]+")]
 enum AffineTok {
+    #[regex(r"[0-9]+", |lex| lex.slice().parse::<i64>().ok())]
     Num(i64),
+    #[regex(r"[A-Za-z_][A-Za-z0-9_]*", |lex| lex.slice().to_string())]
     Ident(String),
+    #[token("+")]
     Plus,
+    #[token("-")]
     Minus,
+    #[token("*")]
     Star,
+    #[token("(")]
     LParen,
+    #[token(")")]
     RParen,
+    #[token("floordiv")]
     FloorDiv,
+    #[token("ceildiv")]
     CeilDiv,
+    #[token("mod")]
     Mod,
 }
 
 fn tokenize_affine_expr(s: &str) -> Result<Vec<AffineTok>, String> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut out = Vec::new();
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch.is_ascii_whitespace() {
-            i += 1;
-        } else if ch == b'+' {
-            out.push(AffineTok::Plus);
-            i += 1;
-        } else if ch == b'-' {
-            out.push(AffineTok::Minus);
-            i += 1;
-        } else if ch == b'*' {
-            out.push(AffineTok::Star);
-            i += 1;
-        } else if ch == b'(' {
-            out.push(AffineTok::LParen);
-            i += 1;
-        } else if ch == b')' {
-            out.push(AffineTok::RParen);
-            i += 1;
-        } else if ch.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let num_s = std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?;
-            let v = num_s.parse::<i64>().map_err(|e| e.to_string())?;
-            out.push(AffineTok::Num(v));
-        } else if ch.is_ascii_alphabetic() || ch == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let id = std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?;
-            match id {
-                "floordiv" => out.push(AffineTok::FloorDiv),
-                "ceildiv" => out.push(AffineTok::CeilDiv),
-                "mod" => out.push(AffineTok::Mod),
-                _ => out.push(AffineTok::Ident(id.to_string())),
-            }
-        } else {
-            return Err(format!(
-                "Unexpected character in affine_map: '{}'",
-                ch as char
-            ));
-        }
-    }
-    Ok(out)
+    use logos::Logos;
+    AffineTok::lexer(s)
+        .spanned()
+        .map(|(token, span)| token.map_err(|()| format!("Invalid affine_map token '{}'", &s[span])))
+        .collect()
 }
 
 struct AffineParser<'a> {
@@ -2599,6 +2990,59 @@ fn eval_affine_rhs(
     Ok(acc)
 }
 
+#[derive(logos::Logos, PartialEq)]
+enum RegionToken {
+    #[regex(r"%[a-zA-Z_0-9.$-]+")]
+    Register,
+    #[regex(r#""([^"\\]|\\.)*""#)]
+    Quoted,
+    #[regex(r#"[^%"]+"#)]
+    Other,
+}
+
+fn scope_region_names(lines: &mut [String]) {
+    use logos::Logos;
+    let mut seen = BTreeSet::new();
+    let mut outer = Vec::new();
+    let mut aliases = BTreeMap::<String, String>::new();
+    for (index, ln) in lines.iter_mut().enumerate() {
+        if ln.starts_with('}') {
+            if let Some(parent) = outer.pop() {
+                aliases = parent;
+            }
+        }
+        let region = ln.ends_with('{') && (ln.contains("scf.") || ln.starts_with('}'));
+        let mut entered = false;
+        let mut result = String::new();
+        for (token, span) in RegionToken::lexer(ln).spanned() {
+            let raw = &ln[span.clone()];
+            if token == Ok(RegionToken::Register) {
+                if region && !entered && ln[..span.start].contains("scf.") {
+                    outer.push(aliases.clone());
+                    entered = true;
+                }
+                let rest = ln[span.end..].trim_start();
+                let definition = rest.starts_with('=')
+                    || rest.strip_prefix(':').is_some_and(|r| {
+                        r.trim_start_matches(|c: char| c.is_ascii_digit())
+                            .trim_start()
+                            .starts_with('=')
+                    });
+                if definition && !seen.insert(raw.to_owned()) {
+                    aliases.insert(raw.to_owned(), format!("{raw}_region_{index}"));
+                }
+                result.push_str(aliases.get(raw).map_or(raw, String::as_str));
+            } else {
+                result.push_str(raw)
+            }
+        }
+        if region && !entered {
+            outer.push(aliases.clone())
+        }
+        *ln = result;
+    }
+}
+
 pub fn parse_mlir_to_cfg(
     text: &str,
     contract: &KernelContract,
@@ -2610,7 +3054,8 @@ pub fn parse_mlir_to_cfg(
         return parse_generic_mlir_to_cfg(trimmed, contract, arch);
     }
 
-    let lines = join_pretty_mlir_lines(&cleaned, &contract.kernel_name);
+    let mut lines = join_pretty_mlir_lines(&cleaned, &contract.kernel_name);
+    scope_region_names(&mut lines);
     let mut b = MlirCfgBuilder::new(contract, arch);
     let mut scopes: Vec<ScopeFrame> = Vec::new();
     let mut init_tmp_counter = 0usize;
@@ -2623,7 +3068,7 @@ pub fn parse_mlir_to_cfg(
         if let Some((fname, fargs)) = extract_pretty_func_header(ln) {
             b.kernel_name = fname;
             b.is_part_of_mix = ln.contains("hivm.part_of_mix");
-            b.bind_func_arguments(&fargs);
+            b.bind_func_arguments(&fargs)?;
             in_func = true;
             continue;
         }
@@ -3177,12 +3622,8 @@ pub fn parse_mlir_to_cfg(
                         incoming: vec![(pre_bb, init_reg)],
                     });
                 }
-                let depth = b.active_loop_stack.len();
-                let iv_name = if depth == 0 {
-                    "step".to_string()
-                } else {
-                    format!("step_{}", depth)
-                };
+                let loop_id = b.blocks.len();
+                let iv_name = format!("step_{}", loop_id);
                 let hdr_bb = b.new_block("while_hdr");
                 let body_bb = b.new_block("while_body");
                 let exit_bb = b.new_block("while_exit");
@@ -3228,7 +3669,14 @@ pub fn parse_mlir_to_cfg(
                 let st_tok = rest_step
                     .split(|c: char| c.is_ascii_whitespace() || c == ':')
                     .next()
-                    .map_or("1", |v| v);
+                    .map_or("", |v| v)
+                    .trim();
+                if st_tok.is_empty() {
+                    b.emit(CfgInst::UnsupportedEffect {
+                        reason: format!("Missing scf.for step token in '{}'", ln),
+                    });
+                    continue;
+                }
 
                 let mut uses = Vec::new();
                 let lb_e = b.sym_tok(lb_tok, &mut uses);
@@ -3296,12 +3744,8 @@ pub fn parse_mlir_to_cfg(
                     });
                 }
 
-                let depth = b.active_loop_stack.len();
-                let iv_name = if depth == 0 {
-                    "step".to_string()
-                } else {
-                    format!("step_{}", depth)
-                };
+                let loop_id = b.blocks.len();
+                let iv_name = format!("step_{}", loop_id);
                 let parent_hdr = b.active_loop_stack.last().map(|(h, _)| *h);
                 let hdr_bb = b.new_block("for_hdr");
                 let body_bb = b.new_block("for_body");
@@ -3441,6 +3885,7 @@ pub fn parse_mlir_to_cfg(
                                 byte_offset: sv.base_byte_offset.clone(),
                                 byte_len: sv.byte_len,
                                 elem_bytes: sv.elem_bytes,
+                                elem_dtype: sv.elem_dtype,
                                 row_count: None,
                                 row_stride_elems: None,
                             },
@@ -3511,9 +3956,10 @@ pub fn parse_mlir_to_cfg(
 
                 if let Some(after_c) = rhs.strip_prefix("arith.constant ") {
                     let val_tok = after_c
-                        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                        .split_whitespace()
                         .next()
-                        .map_or("0", |v| v);
+                        .ok_or("Missing constant")?
+                        .trim_end_matches(':');
                     if val_tok == "true" || val_tok == "false" {
                         let iv = if val_tok == "true" { 1 } else { 0 };
                         b.const_env.insert(lhs.clone(), iv);
@@ -3529,6 +3975,17 @@ pub fn parse_mlir_to_cfg(
                             uses: Vec::new(),
                         });
                     } else if let Ok(iv) = val_tok.parse::<i64>() {
+                        if let Some(width) = after_c
+                            .rsplit_once(':')
+                            .and_then(|(_, ty)| ty.trim().strip_prefix('i'))
+                            .and_then(|w| w.parse::<u32>().ok())
+                        {
+                            b.emit(CfgInst::AssignVal {
+                                dst: lhs.clone(),
+                                val: ValueExpr::integer_literal(val_tok, width)?,
+                                uses: Vec::new(),
+                            });
+                        }
                         b.const_env.insert(lhs.clone(), iv);
                         b.emit(CfgInst::AssignSym {
                             dst: lhs,
@@ -3536,10 +3993,20 @@ pub fn parse_mlir_to_cfg(
                             uses: Vec::new(),
                         });
                     } else {
+                        if val_tok.parse::<f64>().is_err()
+                            && !val_tok
+                                .strip_prefix("0x")
+                                .is_some_and(|h| u64::from_str_radix(h, 16).is_ok())
+                        {
+                            b.emit(CfgInst::UnsupportedEffect {
+                                reason: format!("Invalid constant {val_tok}"),
+                            });
+                            continue;
+                        }
                         b.fp_const_env.insert(lhs.clone(), val_tok.to_string());
                         b.emit(CfgInst::AssignVal {
                             dst: lhs,
-                            val: ValueExpr::Const(val_tok.to_string()),
+                            val: ValueExpr::F32(val_tok.to_string()),
                             uses: Vec::new(),
                         });
                     }
@@ -3574,15 +4041,32 @@ pub fn parse_mlir_to_cfg(
                         .split(|c: char| c.is_ascii_whitespace() || c == ':')
                         .next()
                         .map_or("", |v| v);
-                    if let Some(mut mv) = b.mem_env.get(src_ssa).cloned() {
-                        if let Some((st_elems, eb, _)) = find_last_memref_type_info(rhs) {
-                            mv.elem_bytes = eb;
-                            if let Some(cnt) = st_elems {
-                                mv.byte_len = SymExpr::Const(cnt * eb);
-                            }
+                    let Some(mut mv) = b.mem_env.get(src_ssa).cloned() else {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!(
+                                "Unresolved source memref '{}' in hivm.hir.bitcast '{}'",
+                                src_ssa, ln
+                            ),
+                        });
+                        continue;
+                    };
+                    if let Some((st_elems, eb, _, dt)) = find_last_memref_type_info(rhs) {
+                        mv.elem_bytes = eb;
+                        mv.elem_dtype = dt;
+                        if let Some(cnt) = st_elems {
+                            let Some(total_b) = cnt.checked_mul(eb) else {
+                                b.emit(CfgInst::UnsupportedEffect {
+                                    reason: format!(
+                                        "Overflowing byte extent in hivm.hir.bitcast '{}'",
+                                        ln
+                                    ),
+                                });
+                                continue;
+                            };
+                            mv.byte_len = SymExpr::Const(total_b);
                         }
-                        b.mem_env.insert(lhs, mv);
                     }
+                    b.mem_env.insert(lhs, mv);
                     continue;
                 }
 
@@ -3595,18 +4079,14 @@ pub fn parse_mlir_to_cfg(
                     } else {
                         ""
                     };
-                    let base_v = match b.mem_env.get(src_ssa).cloned() {
-                        Some(m) => m,
-                        None => MemRefDesc {
-                            space: "gm".to_string(),
-                            buffer: "__hacc_workspace".to_string(),
-                            base_byte_offset: SymExpr::Const(0),
-                            byte_offset: SymExpr::Const(0),
-                            byte_len: SymExpr::Const(64),
-                            elem_bytes: 1,
-                            row_count: None,
-                            row_stride_elems: None,
-                        },
+                    let Some(base_v) = b.mem_env.get(src_ssa).cloned() else {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!(
+                                "Unresolved workspace memref '{}' in '{}'",
+                                src_ssa, ln
+                            ),
+                        });
+                        continue;
                     };
                     let mut uses = Vec::new();
                     let off_b = match extract_bracket_list(rhs, "offset") {
@@ -3616,13 +4096,29 @@ pub fn parse_mlir_to_cfg(
                         }
                         None => SymExpr::Const(0),
                     };
-                    let (st_elems, eb, sp) = match find_last_memref_type_info(rhs) {
+                    let (st_elems, eb, sp, dt) = match find_last_memref_type_info(rhs) {
                         Some(info) => info,
-                        None => (None, base_v.elem_bytes, base_v.space.clone()),
+                        None => (
+                            None,
+                            base_v.elem_bytes,
+                            base_v.space.clone(),
+                            base_v.elem_dtype.clone(),
+                        ),
                     };
                     let boff = SymExpr::add(base_v.byte_offset, off_b);
                     let blen = match st_elems {
-                        Some(cnt) => SymExpr::Const(cnt * eb),
+                        Some(cnt) => match cnt.checked_mul(eb) {
+                            Some(total_b) => SymExpr::Const(total_b),
+                            None => {
+                                b.emit(CfgInst::UnsupportedEffect {
+                                    reason: format!(
+                                        "Overflowing byte extent in alloc_workspace '{}'",
+                                        ln
+                                    ),
+                                });
+                                continue;
+                            }
+                        },
                         None => base_v.byte_len,
                     };
                     b.mem_env.insert(
@@ -3634,6 +4130,7 @@ pub fn parse_mlir_to_cfg(
                             byte_offset: boff,
                             byte_len: blen,
                             elem_bytes: eb,
+                            elem_dtype: dt,
                             row_count: None,
                             row_stride_elems: None,
                         },
@@ -3646,44 +4143,79 @@ pub fn parse_mlir_to_cfg(
                         .split(|c: char| c.is_ascii_whitespace() || c == '[' || c == ':')
                         .next()
                         .map_or("", |v| v);
-                    if let Some(base_v) = b.mem_env.get(src_ssa).cloned() {
-                        let mut uses = Vec::new();
-                        let groups = extract_positional_brackets(rhs);
-                        let shift_b = match groups.first().and_then(|g| g.first()) {
-                            Some(tok) => b.sym_tok(tok, &mut uses),
-                            None => SymExpr::Const(0),
-                        };
-                        let (st_elems, eb, sp) = match find_last_memref_type_info(rhs) {
-                            Some(info) => info,
-                            None => (None, base_v.elem_bytes, base_v.space.clone()),
-                        };
-                        let boff = SymExpr::add(base_v.byte_offset, shift_b);
-                        let blen = match st_elems {
-                            Some(cnt) => SymExpr::Const(cnt * eb),
-                            None => base_v.byte_len,
-                        };
-                        b.mem_env.insert(
-                            lhs,
-                            MemRefDesc {
-                                space: sp,
-                                buffer: base_v.buffer,
-                                base_byte_offset: boff.clone(),
-                                byte_offset: boff,
-                                byte_len: blen,
-                                elem_bytes: eb,
-                                row_count: None,
-                                row_stride_elems: None,
-                            },
-                        );
-                    }
+                    let Some(base_v) = b.mem_env.get(src_ssa).cloned() else {
+                        b.emit(CfgInst::UnsupportedEffect {
+                            reason: format!(
+                                "Unresolved source memref '{}' in memref.view '{}'",
+                                src_ssa, ln
+                            ),
+                        });
+                        continue;
+                    };
+                    let mut uses = Vec::new();
+                    let groups = extract_positional_brackets(rhs);
+                    let shift_b = match groups.first().and_then(|g| g.first()) {
+                        Some(tok) => b.sym_tok(tok, &mut uses),
+                        None => SymExpr::Const(0),
+                    };
+                    let (st_elems, eb, sp, dt) = match find_last_memref_type_info(rhs) {
+                        Some(info) => info,
+                        None => (
+                            None,
+                            base_v.elem_bytes,
+                            base_v.space.clone(),
+                            base_v.elem_dtype.clone(),
+                        ),
+                    };
+                    let boff = SymExpr::add(base_v.byte_offset, shift_b);
+                    let blen = match st_elems {
+                        Some(cnt) => match cnt.checked_mul(eb) {
+                            Some(total_b) => SymExpr::Const(total_b),
+                            None => {
+                                b.emit(CfgInst::UnsupportedEffect {
+                                    reason: format!(
+                                        "Overflowing byte extent in memref.view '{}'",
+                                        ln
+                                    ),
+                                });
+                                continue;
+                            }
+                        },
+                        None => base_v.byte_len,
+                    };
+                    b.mem_env.insert(
+                        lhs,
+                        MemRefDesc {
+                            space: sp,
+                            buffer: base_v.buffer,
+                            base_byte_offset: boff.clone(),
+                            byte_offset: boff,
+                            byte_len: blen,
+                            elem_bytes: eb,
+                            elem_dtype: dt,
+                            row_count: None,
+                            row_stride_elems: None,
+                        },
+                    );
                     continue;
                 }
 
                 if let Some(after_pc) = rhs.strip_prefix("hivm.hir.pointer_cast") {
                     let mut uses = Vec::new();
-                    let (byte_len_e, eb, space) = match find_last_memref_type_info(rhs) {
-                        Some((Some(cnt), eb, sp)) => (SymExpr::Const(cnt * eb), eb, sp),
-                        Some((None, eb, sp)) => {
+                    let (byte_len_e, eb, space, dt) = match find_last_memref_type_info(rhs) {
+                        Some((Some(cnt), eb, sp, dt)) => match cnt.checked_mul(eb) {
+                            Some(total_b) => (SymExpr::Const(total_b), eb, sp, dt),
+                            None => {
+                                b.emit(CfgInst::UnsupportedEffect {
+                                    reason: format!(
+                                        "Overflowing static byte extent in pointer_cast '{}'",
+                                        ln
+                                    ),
+                                });
+                                continue;
+                            }
+                        },
+                        Some((None, eb, sp, dt)) => {
                             let bgrps = extract_positional_brackets(after_pc);
                             let Some(sz_tok) = bgrps.first().and_then(|g| g.first()) else {
                                 b.emit(CfgInst::UnsupportedEffect {
@@ -3695,7 +4227,7 @@ pub fn parse_mlir_to_cfg(
                                 continue;
                             };
                             let sz_e = b.sym_tok(sz_tok, &mut uses);
-                            (SymExpr::mul(sz_e, SymExpr::Const(eb)), eb, sp)
+                            (SymExpr::mul(sz_e, SymExpr::Const(eb)), eb, sp, dt)
                         }
                         None => {
                             b.emit(CfgInst::UnsupportedEffect {
@@ -3733,6 +4265,7 @@ pub fn parse_mlir_to_cfg(
                             byte_offset: off_e,
                             byte_len: byte_len_e,
                             elem_bytes: eb,
+                            elem_dtype: dt,
                             row_count: None,
                             row_stride_elems: None,
                         },
@@ -3834,20 +4367,32 @@ pub fn parse_mlir_to_cfg(
                             uses.push(src_t.to_string());
                         }
                         if matches!(to_ty, "f16" | "bf16" | "f32" | "f64") {
-                            let val_lit = if let Some(&cv) = b.const_env.get(src_t) {
-                                if to_ty == "f64" {
-                                    format!("0x{:016x}", cv as u64)
+                            let val = if let Some(&cv) = b.const_env.get(src_t) {
+                                let width = match to_ty {
+                                    "f64" => 64,
+                                    "f32" => 32,
+                                    _ => 16,
+                                };
+                                let ValueExpr::Bits { value, .. } =
+                                    ValueExpr::integer_literal(&cv.to_string(), width)?
+                                else {
+                                    unreachable!()
+                                };
+                                if width == 32 {
+                                    ValueExpr::F32(format!("0x{value:08x}"))
                                 } else {
-                                    format!("0x{:08x}", (cv as i32) as u32)
+                                    ValueExpr::Bits {
+                                        ty: to_ty.to_ascii_uppercase(),
+                                        width,
+                                        value,
+                                    }
                                 }
-                            } else if b.exp_shift23_set.contains(src_t) {
-                                "1.0".to_string()
                             } else {
-                                "finite".to_string()
+                                ValueExpr::Var(format!("unresolved_bitcast_{src_t}"))
                             };
                             b.emit(CfgInst::AssignVal {
                                 dst: lhs,
-                                val: ValueExpr::Const(val_lit),
+                                val,
                                 uses,
                             });
                         } else {
@@ -3970,7 +4515,14 @@ pub fn parse_mlir_to_cfg(
                         let se = b.sym_tok(f_args[0].trim(), &mut i_uses);
                         b.emit(CfgInst::AssignVal {
                             dst: lhs,
-                            val: ValueExpr::FromInt(se),
+                            val: match ty_tail.split_once(" to ") {
+                                Some((ty, "f32")) => ValueExpr::int_to_f32(
+                                    se,
+                                    AbiIntType::parse(ty, mnem_f)?.bits,
+                                    mnem_f == "arith.sitofp",
+                                ),
+                                _ => ValueExpr::Var(f_args[0].clone()).unary("unknown_conversion"),
+                            },
                             uses,
                         });
                     } else if matches!(
@@ -4020,16 +4572,26 @@ pub fn parse_mlir_to_cfg(
                     {
                         let u_tag = match mnem_f {
                             "arith.negf" => "neg",
-                            "arith.extf" => "copy",
+                            "arith.extf" => match ty_tail {
+                                "f16 to f32" => "ext_f16",
+                                "bf16 to f32" => "ext_bf16",
+                                _ => "unknown_conversion",
+                            },
                             "arith.truncf" => {
                                 if ty_tail.contains("f8E4M3") {
                                     "trunc_fp8_e4m3"
                                 } else {
-                                    "copy"
+                                    match ty_tail {
+                                        "f32 to f16" => "cvt_f16",
+                                        "f32 to bf16" => "cvt_bf16",
+                                        _ => "unknown_conversion",
+                                    }
                                 }
                             }
-                            "math.exp" | "math.exp2" => "exp",
-                            "math.log" | "math.log2" => "ln",
+                            "math.exp" => "exp",
+                            "math.exp2" => "exp2",
+                            "math.log" => "ln",
+                            "math.log2" => "log2",
                             "math.sqrt" => "sqrt",
                             "math.rsqrt" => "rsqrt",
                             _ => "abs",
@@ -4117,78 +4679,7 @@ pub fn parse_mlir_to_cfg(
                         if op_full == "arith.shli" && eb == SymExpr::Const(23) {
                             b.exp_shift23_set.insert(lhs.clone());
                         }
-                        let expr = match op_full {
-                            "arith.addi" => SymExpr::add(ea, eb),
-                            "arith.subi" => SymExpr::sub(ea, eb),
-                            "arith.muli" => SymExpr::mul(ea, eb),
-                            "arith.andi" => SymExpr::BitAnd(Box::new(ea), Box::new(eb)),
-                            "arith.xori" => SymExpr::BitXor(Box::new(ea), Box::new(eb)),
-                            "arith.maxsi" | "arith.maxui" => SymExpr::Ite {
-                                cond: Box::new(BoolExpr::Cmp {
-                                    op: CmpOp::Ge,
-                                    lhs: Box::new(ea.clone()),
-                                    rhs: Box::new(eb.clone()),
-                                }),
-                                then_val: Box::new(ea),
-                                else_val: Box::new(eb),
-                            },
-                            "arith.minsi" | "arith.minui" => SymExpr::Ite {
-                                cond: Box::new(BoolExpr::Cmp {
-                                    op: CmpOp::Le,
-                                    lhs: Box::new(ea.clone()),
-                                    rhs: Box::new(eb.clone()),
-                                }),
-                                then_val: Box::new(ea),
-                                else_val: Box::new(eb),
-                            },
-                            "arith.shli" => match eb {
-                                SymExpr::Const(sh) if sh >= 0 && sh < 63 => {
-                                    SymExpr::mul(ea, SymExpr::Const(1i64 << sh))
-                                }
-                                _ => SymExpr::UnknownVal(ln.clone()),
-                            },
-                            "arith.shrsi" | "arith.shrui" => match eb {
-                                SymExpr::Const(sh) if sh >= 0 && sh < 63 => {
-                                    SymExpr::FloorDiv(Box::new(ea), 1i64 << sh)
-                                }
-                                _ => SymExpr::UnknownVal(ln.clone()),
-                            },
-                            "arith.divsi" | "arith.divui" => match (&ea, &eb) {
-                                (_, SymExpr::Const(1)) => ea,
-                                (SymExpr::Const(a), SymExpr::Const(d)) if *a >= 0 && *d > 0 => {
-                                    SymExpr::Const(*a / *d)
-                                }
-                                (_, SymExpr::Const(d)) if *d > 0 => {
-                                    SymExpr::FloorDiv(Box::new(ea), *d)
-                                }
-                                _ => SymExpr::SymDiv(Box::new(ea), Box::new(eb)),
-                            },
-                            "arith.ceildivsi" => match (&ea, &eb) {
-                                (_, SymExpr::Const(1)) => ea,
-                                (SymExpr::Const(a), SymExpr::Const(d)) if *a >= 0 && *d > 0 => {
-                                    SymExpr::Const((*a + *d - 1) / *d)
-                                }
-                                (_, SymExpr::Const(d)) if *d > 0 => {
-                                    SymExpr::CeilDiv(Box::new(ea), *d)
-                                }
-                                _ => {
-                                    let adj = SymExpr::sub(
-                                        SymExpr::add(ea, eb.clone()),
-                                        SymExpr::Const(1),
-                                    );
-                                    SymExpr::SymDiv(Box::new(adj), Box::new(eb))
-                                }
-                            },
-                            "arith.remsi" | "arith.remui" => match (&ea, &eb) {
-                                (_, SymExpr::Const(1)) => SymExpr::Const(0),
-                                (SymExpr::Const(a), SymExpr::Const(d)) if *a >= 0 && *d > 0 => {
-                                    SymExpr::Const(*a % *d)
-                                }
-                                (_, SymExpr::Const(d)) if *d > 0 => SymExpr::Mod(Box::new(ea), *d),
-                                _ => SymExpr::SymMod(Box::new(ea), Box::new(eb)),
-                            },
-                            _ => SymExpr::UnknownVal(ln.clone()),
-                        };
+                        let expr = b.integer_binary(op_full, ty_suffix, &lhs, ea, eb, &uses)?;
                         if let Some(bits) = parse_narrow_mlir_int_bits(ty_suffix) {
                             if op_full == "arith.muli"
                                 || op_full == "arith.addi"
@@ -4218,25 +4709,31 @@ pub fn parse_mlir_to_cfg(
                         None => after_cmp,
                     };
                     let parts = split_top_level_commas(left_no_ty);
-                    if parts.len() >= 3 {
-                        let mut uses = Vec::new();
-                        let ea = b.sym_tok(&parts[1], &mut uses);
-                        let eb = b.sym_tok(&parts[2], &mut uses);
-                        let bexpr = match CmpOp::from_token(&parts[0]) {
-                            Ok(op) => BoolExpr::Cmp {
-                                op,
-                                lhs: Box::new(ea),
-                                rhs: Box::new(eb),
-                            },
-                            Err(_) => BoolExpr::UnknownPred(ln.clone()),
-                        };
-                        b.bool_ssa_set.insert(lhs.clone());
-                        b.emit(CfgInst::AssignBool {
-                            dst: lhs,
-                            expr: bexpr,
-                            uses,
-                        });
+                    if parts.len() != 3
+                        || !matches!(
+                            parts[0].as_str(),
+                            "eq" | "ne"
+                                | "slt"
+                                | "sle"
+                                | "sgt"
+                                | "sge"
+                                | "ult"
+                                | "ule"
+                                | "ugt"
+                                | "uge"
+                        )
+                    {
+                        return Err(format!("Malformed arith.cmpi in '{ln}'"));
                     }
+                    let mut uses = Vec::new();
+                    let ea = b.sym_tok(&parts[1], &mut uses);
+                    let eb = b.sym_tok(&parts[2], &mut uses);
+                    b.bool_ssa_set.insert(lhs.clone());
+                    b.emit(CfgInst::AssignBool {
+                        dst: lhs,
+                        expr: BoolExpr::cmp(CmpOp::from_token(&parts[0])?, ea, eb),
+                        uses,
+                    });
                     continue;
                 }
 
@@ -4325,6 +4822,7 @@ pub fn parse_mlir_to_cfg(
                                 dst: lhs,
                                 val: ValueExpr::Select {
                                     cond: cond_tag,
+                                    cond_bool: None,
                                     then_val: Box::new(ValueExpr::Var(t_tok.to_string())),
                                     else_val: Box::new(ValueExpr::Var(f_tok.to_string())),
                                 },
@@ -4348,8 +4846,8 @@ pub fn parse_mlir_to_cfg(
                 }
 
                 if rhs.starts_with("memref.alloc") {
-                    let (st_elems, eb, space) = match find_last_memref_type_info(rhs) {
-                        Some((Some(cnt), eb, sp)) => (cnt, eb, sp),
+                    let (st_elems, eb, space, dt) = match find_last_memref_type_info(rhs) {
+                        Some((Some(cnt), eb, sp, dt)) => (cnt, eb, sp, dt),
                         _ => {
                             b.emit(CfgInst::UnsupportedEffect {
                                 reason: format!("Untyped or unbounded memref.alloc in '{}'", ln),
@@ -4382,6 +4880,7 @@ pub fn parse_mlir_to_cfg(
                             byte_offset: off_e,
                             byte_len: SymExpr::Const(nbytes),
                             elem_bytes: eb,
+                            elem_dtype: dt,
                             row_count: None,
                             row_stride_elems: None,
                         },
@@ -4405,7 +4904,11 @@ pub fn parse_mlir_to_cfg(
                         .split(|c: char| c.is_ascii_whitespace() || c == '[' || c == ':')
                         .next()
                         .map_or("", |v| v);
-                    if let Some(mv) = b.mem_env.get(src_ssa).cloned() {
+                    if let Some(mut mv) = b.mem_env.get(src_ssa).cloned() {
+                        if let Some((_, eb, _, dt)) = find_last_memref_type_info(rhs) {
+                            mv.elem_bytes = eb;
+                            mv.elem_dtype = dt;
+                        }
                         b.mem_env.insert(lhs, mv);
                     }
                     continue;
@@ -4434,9 +4937,14 @@ pub fn parse_mlir_to_cfg(
                     } else {
                         SymExpr::Const(0)
                     };
-                    let (st_elems, eb, _) = match find_last_memref_type_info(rhs) {
+                    let (st_elems, eb, _, dt) = match find_last_memref_type_info(rhs) {
                         Some(info) => info,
-                        None => (None, base_v.elem_bytes, base_v.space.clone()),
+                        None => (
+                            None,
+                            base_v.elem_bytes,
+                            base_v.space.clone(),
+                            base_v.elem_dtype.clone(),
+                        ),
                     };
                     let size_exprs: Vec<SymExpr> = match extract_bracket_list(rhs, "sizes") {
                         Some(slist) => slist
@@ -4491,6 +4999,7 @@ pub fn parse_mlir_to_cfg(
                             ),
                             byte_len: byte_len_e,
                             elem_bytes: eb,
+                            elem_dtype: dt,
                             row_count: row_cnt,
                             row_stride_elems: row_str,
                         },
@@ -4505,8 +5014,9 @@ pub fn parse_mlir_to_cfg(
                     let _ = sp.next();
                     let src_ssa = sp.next().map_or("", |v| v);
                     if let Some(mut mv) = b.mem_env.get(src_ssa).cloned() {
-                        if let Some((_, eb, _)) = find_last_memref_type_info(rhs) {
+                        if let Some((_, eb, _, dt)) = find_last_memref_type_info(rhs) {
                             mv.elem_bytes = eb;
+                            mv.elem_dtype = dt;
                         }
                         b.mem_env.insert(lhs, mv);
                     }
@@ -4533,9 +5043,14 @@ pub fn parse_mlir_to_cfg(
                             continue;
                         }
                     };
-                    let (st_elems, eb, _) = match find_last_memref_type_info(rhs) {
+                    let (st_elems, eb, _, dt) = match find_last_memref_type_info(rhs) {
                         Some(info) => info,
-                        None => (None, base_v.elem_bytes, base_v.space.clone()),
+                        None => (
+                            None,
+                            base_v.elem_bytes,
+                            base_v.space.clone(),
+                            base_v.elem_dtype.clone(),
+                        ),
                     };
                     let mut uses = Vec::new();
                     let groups = extract_positional_brackets(rhs);
@@ -4574,6 +5089,7 @@ pub fn parse_mlir_to_cfg(
                                 ),
                                 byte_len: SymExpr::mul(size_exprs[1].clone(), SymExpr::Const(eb)),
                                 elem_bytes: eb,
+                                elem_dtype: dt,
                                 row_count: Some(size_exprs[0].clone()),
                                 row_stride_elems: Some(r_stride),
                             },
@@ -4619,6 +5135,7 @@ pub fn parse_mlir_to_cfg(
                                 ),
                                 byte_len: byte_len_e,
                                 elem_bytes: eb,
+                                elem_dtype: dt,
                                 row_count: None,
                                 row_stride_elems: None,
                             },
@@ -4655,11 +5172,9 @@ pub fn parse_mlir_to_cfg(
                                     idx_e = SymExpr::add(idx_e, b.sym_tok(st, &mut uses));
                                 }
                             }
-                            let origin_key = format!("{:?}", mv.byte_offset);
-                            let boff = SymExpr::add(
-                                mv.byte_offset,
-                                SymExpr::mul(idx_e, SymExpr::Const(mv.elem_bytes)),
-                            );
+                            let origin_key = (mv.buffer.clone(), mv.byte_offset.clone());
+                            let byte_index = SymExpr::mul(idx_e, SymExpr::Const(mv.elem_bytes));
+                            let boff = SymExpr::add(mv.byte_offset, byte_index.clone());
                             let mut tset = BTreeSet::new();
                             kverify_ir::expr::collect_sym_vars(&boff, &mut tset);
                             for v in tset {
@@ -4696,52 +5211,40 @@ pub fn parse_mlir_to_cfg(
                                 val_uses: Vec::new(),
                             });
                             let m_buf = mv.buffer.clone();
-                            let dom_tensor = if contract
-                                .tensors
-                                .get(&mv.buffer)
-                                .and_then(|t| t.index_domain.as_ref())
-                                .is_some()
-                            {
-                                Some(mv.buffer)
+                            let loaded_dt = mv.elem_dtype.as_str();
+                            let source = if mv.space == "gm" {
+                                Some((mv.buffer, boff.clone()))
                             } else {
-                                b.ub_origin.get(&origin_key).and_then(|ot| {
-                                    if contract
-                                        .tensors
-                                        .get(ot)
-                                        .and_then(|t| t.index_domain.as_ref())
-                                        .is_some()
-                                    {
-                                        Some(ot.clone())
-                                    } else {
-                                        None
-                                    }
+                                b.ub_origin.get(&origin_key).map(|(name, base)| {
+                                    (name.clone(), SymExpr::add(base.clone(), byte_index))
                                 })
                             };
-                            let m_space = mv.space.clone();
-                            if let Some(tname) = dom_tensor {
+                            if let Some((tensor, address)) = source.filter(|(name, _)| {
+                                is_mlir_int_dtype(loaded_dt)
+                                    && contract
+                                        .tensors
+                                        .get(name)
+                                        .is_some_and(|t| t.access != "write_only")
+                            }) {
+                                let mut uses_set = BTreeSet::new();
+                                kverify_ir::expr::collect_sym_vars(&address, &mut uses_set);
+                                uses.extend(uses_set.into_iter().filter(|v| v.starts_with('%')));
                                 b.emit(CfgInst::AssignSym {
                                     dst: lhs,
                                     expr: SymExpr::UninterpretedLoad {
-                                        tensor: tname,
-                                        index: Box::new(boff),
+                                        tensor,
+                                        index: Box::new(address),
+                                        bits: if loaded_dt == "i1" {
+                                            1
+                                        } else {
+                                            (mv.elem_bytes * 8) as u8
+                                        },
+                                        signed: loaded_dt != "i1" && !loaded_dt.starts_with('u'),
                                     },
                                     uses,
                                 });
                             } else {
-                                let loaded_dt = after_ml
-                                    .find("memref<")
-                                    .and_then(|mp| {
-                                        let sub = &after_ml[mp + 7..];
-                                        let head =
-                                            sub.split(|c: char| c == ',' || c == '>').next()?;
-                                        if head.ends_with("index") {
-                                            Some("index")
-                                        } else {
-                                            head.split('x').last()
-                                        }
-                                    })
-                                    .map_or("", |v| v.trim());
-                                if m_space != "gm" && is_mlir_int_dtype(loaded_dt) {
+                                if mv.space != "gm" && is_mlir_int_dtype(loaded_dt) {
                                     let ub_sym = SymExpr::Var(format!(
                                         "__f2i_ub_{}",
                                         lhs.trim_start_matches('%')
@@ -4769,7 +5272,8 @@ pub fn parse_mlir_to_cfg(
                                     val: ValueExpr::Input {
                                         tensor: m_buf,
                                         byte_offset: boff,
-                                    },
+                                    }
+                                    .extend_input(loaded_dt),
                                     uses,
                                 });
                             }
@@ -4861,7 +5365,7 @@ pub fn parse_mlir_to_cfg(
                     } else {
                         "PIPE_MTE1"
                     };
-                    b.emit_dma_pair(&sv, &dv, pipe, false, false);
+                    b.emit_dma_pair(&sv, &dv, pipe, false, None);
                 }
             }
             continue;
@@ -4926,29 +5430,38 @@ pub fn parse_mlir_to_cfg(
         }
 
         if ln.starts_with("hivm.hir.copy ") {
-            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
-                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) =
-                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
-                    {
-                        if sv.space == "gm" || dv.space == "gm" {
-                            let pipe = if sv.space == "gm" {
-                                "PIPE_MTE2"
-                            } else {
-                                "PIPE_MTE3"
-                            };
-                            b.emit_dma_pair(
-                                &sv,
-                                &dv,
-                                pipe,
-                                ln.contains("pad_mode"),
-                                ln.contains("atomic ="),
-                            );
-                        } else {
-                            b.emit_hivm_compute("hivm.hir.copy", &in_regs, out0);
-                        }
-                    }
-                }
+            let Some((in_regs, out_regs)) = extract_ins_outs(ln) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Malformed ins/outs in hivm.hir.copy '{}'", ln),
+                });
+                continue;
+            };
+            let Some((in0, out0)) = in_regs.first().zip(out_regs.first()) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing memref operand in hivm.hir.copy '{}'", ln),
+                });
+                continue;
+            };
+            let (Some(sv), Some(dv)) = (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+            else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved memref operand '{}' or '{}' in hivm.hir.copy '{}'",
+                        in0, out0, ln
+                    ),
+                });
+                continue;
+            };
+            if sv.space == "gm" || dv.space == "gm" {
+                let pipe = if sv.space == "gm" {
+                    "PIPE_MTE2"
+                } else {
+                    "PIPE_MTE3"
+                };
+                let atag = extract_atomic_op_tag(ln);
+                b.emit_dma_pair(&sv, &dv, pipe, ln.contains("pad_mode"), atag.as_deref());
+            } else {
+                b.emit_hivm_compute("hivm.hir.copy", &in_regs, out0, ln);
             }
             continue;
         }
@@ -4956,44 +5469,86 @@ pub fn parse_mlir_to_cfg(
         if ln.starts_with("hivm.hir.load ") || ln.starts_with("hivm.hir.store ") {
             let is_load = ln.starts_with("hivm.hir.load ");
             let padded = ln.contains("pad_mode");
-            let is_atomic = ln.contains("atomic =");
-            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
-                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) =
-                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
-                    {
-                        let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
-                        b.emit_dma_pair(&sv, &dv, pipe, padded, is_atomic);
-                    }
-                }
-            }
+            let atag = extract_atomic_op_tag(ln);
+            let Some((in_regs, out_regs)) = extract_ins_outs(ln) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Malformed ins/outs in HIVM memory op '{}'", ln),
+                });
+                continue;
+            };
+            let Some((in0, out0)) = in_regs.first().zip(out_regs.first()) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing memref operand in HIVM memory op '{}'", ln),
+                });
+                continue;
+            };
+            let (Some(sv), Some(dv)) = (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+            else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved memref operand '{}' or '{}' in HIVM memory op '{}'",
+                        in0, out0, ln
+                    ),
+                });
+                continue;
+            };
+            let pipe = if is_load { "PIPE_MTE2" } else { "PIPE_MTE3" };
+            b.emit_dma_pair(&sv, &dv, pipe, padded, atag.as_deref());
             continue;
         }
 
         if ln.starts_with("hivm.hir.nd2nz") {
-            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
-                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) =
-                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
-                    {
-                        b.emit_dma_pair(&sv, &dv, "PIPE_MTE2", true, false);
-                    }
-                }
-            }
+            let Some((in_regs, out_regs)) = extract_ins_outs(ln) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Malformed ins/outs in hivm.hir.nd2nz '{}'", ln),
+                });
+                continue;
+            };
+            let Some((in0, out0)) = in_regs.first().zip(out_regs.first()) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing memref operand in hivm.hir.nd2nz '{}'", ln),
+                });
+                continue;
+            };
+            let (Some(sv), Some(dv)) = (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+            else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved memref operand '{}' or '{}' in hivm.hir.nd2nz '{}'",
+                        in0, out0, ln
+                    ),
+                });
+                continue;
+            };
+            b.emit_dma_pair(&sv, &dv, "PIPE_MTE2", true, None);
             continue;
         }
 
         if ln.starts_with("hivm.hir.fixpipe") {
             let padded = ln.contains("pad_mode");
-            if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
-                if let (Some(in0), Some(out0)) = (in_regs.first(), out_regs.first()) {
-                    if let (Some(sv), Some(dv)) =
-                        (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
-                    {
-                        b.emit_dma_pair(&sv, &dv, "PIPE_FIX", padded, false);
-                    }
-                }
-            }
+            let Some((in_regs, out_regs)) = extract_ins_outs(ln) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Malformed ins/outs in hivm.hir.fixpipe '{}'", ln),
+                });
+                continue;
+            };
+            let Some((in0, out0)) = in_regs.first().zip(out_regs.first()) else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!("Missing memref operand in hivm.hir.fixpipe '{}'", ln),
+                });
+                continue;
+            };
+            let (Some(sv), Some(dv)) = (b.mem_env.get(in0).cloned(), b.mem_env.get(out0).cloned())
+            else {
+                b.emit(CfgInst::UnsupportedEffect {
+                    reason: format!(
+                        "Unresolved memref operand '{}' or '{}' in hivm.hir.fixpipe '{}'",
+                        in0, out0, ln
+                    ),
+                });
+                continue;
+            };
+            b.emit_dma_pair(&sv, &dv, "PIPE_FIX", padded, None);
             continue;
         }
 
@@ -5013,6 +5568,8 @@ pub fn parse_mlir_to_cfg(
         {
             let op_name = if ln.starts_with("hivm.hir.vreduce") && ln.contains("<max") {
                 "hivm.hir.vreduce_max"
+            } else if ln.starts_with("hivm.hir.vreduce") && ln.contains("<min") {
+                "hivm.hir.vreduce_min"
             } else if ln.starts_with("hivm.hir.vreduce") && ln.contains("<sum>") {
                 "hivm.hir.vreduce_sum"
             } else if ln.starts_with("hivm.hir.vcmp") {
@@ -5023,9 +5580,9 @@ pub fn parse_mlir_to_cfg(
             if let Some((in_regs, out_regs)) = extract_ins_outs(ln) {
                 for (out_idx, out_reg) in out_regs.iter().enumerate() {
                     if out_idx == 0 {
-                        b.emit_hivm_compute(op_name, &in_regs, out_reg);
+                        b.emit_hivm_compute(op_name, &in_regs, out_reg, ln);
                     } else {
-                        b.emit_hivm_compute("hivm.hir.varange", &[], out_reg);
+                        b.emit_hivm_compute("hivm.hir.varange", &[], out_reg, ln);
                     }
                 }
             }
@@ -5034,11 +5591,14 @@ pub fn parse_mlir_to_cfg(
 
         if ln.starts_with("hivm.hir.set_flag") || ln.starts_with("hivm.hir.wait_flag") {
             let is_sig = ln.starts_with("hivm.hir.set_flag");
-            let pipes = extract_pipe_tokens(ln);
-            if pipes.len() >= 2 {
+            let pipes = extract_pipe_tokens(ln)?;
+            if pipes.len() != 2 {
+                return Err("Expected two synchronization pipes".into());
+            }
+            {
                 let src_p = pipes[0].clone();
                 let dst_p = pipes[1].clone();
-                let ev_id = extract_event_id(ln);
+                let ev_id = extract_event_id(ln)?;
                 let lag = if ln.contains("lag_stage") { -1 } else { 0 };
                 b.op_counter += 1;
                 let op_id = b.op_counter;
@@ -5065,7 +5625,7 @@ pub fn parse_mlir_to_cfg(
         }
 
         if ln.starts_with("hivm.hir.pipe_barrier") {
-            let pipes = extract_pipe_tokens(ln);
+            let pipes = extract_pipe_tokens(ln)?;
             if let Some(p_name) = pipes.first() {
                 b.op_counter += 1;
                 let op_id = b.op_counter;
@@ -5111,19 +5671,35 @@ pub fn parse_mlir_to_cfg(
 
         if ln.starts_with("hivm.hir.sync_block_set") || ln.starts_with("hivm.hir.sync_block_wait") {
             let is_sig = ln.starts_with("hivm.hir.sync_block_set");
-            if let (Some(ob), Some(cb)) = (ln.find('['), ln.find(']')) {
+            let (Some(ob), Some(cb)) = (ln.find('['), ln.find(']')) else {
+                return Err(format!("Missing synchronization attributes in {ln}"));
+            };
+            if ob >= cb {
+                return Err(format!("Invalid synchronization attributes in {ln}"));
+            }
+            {
                 let inner = &ln[ob + 1..cb];
                 let segs = split_top_level_commas(inner);
-                if segs.len() >= 3 {
-                    let mode_v = if segs[0].contains("CUBE") {
+                if segs.len() < 3 {
+                    return Err(format!("Incomplete synchronization attributes in {ln}"));
+                }
+                {
+                    let mode_v = if matches!(
+                        segs[0].trim().trim_matches(['<', '>']),
+                        "CUBE" | "SYNC_MODE_CUBE"
+                    ) {
                         0
-                    } else if segs[0].contains("VECTOR") {
+                    } else if matches!(
+                        segs[0].trim().trim_matches(['<', '>']),
+                        "VECTOR" | "SYNC_MODE_VECTOR"
+                    ) {
                         1
                     } else {
                         segs[0]
-                            .trim_matches(|c: char| !c.is_ascii_digit())
+                            .trim()
+                            .trim_matches(['<', '>'])
                             .parse::<i64>()
-                            .map_or(2, |v| v)
+                            .map_err(|_| format!("Invalid synchronization mode {ln}"))?
                     };
                     let pipe_v = segs[1]
                         .trim_matches(|c: char| c == '<' || c == '>')
@@ -5137,25 +5713,31 @@ pub fn parse_mlir_to_cfg(
                     } else {
                         wait_pipe_raw.to_string()
                     };
-                    let flag_v = match extract_attr_int(ln, "flag") {
+                    let flag_v = match extract_attr_int(ln, "flag")? {
                         Some(fv) => fv,
-                        None => segs[2].trim().parse::<i64>().map_or(0, |v| v),
+                        None => wait_pipe_raw
+                            .parse::<i64>()
+                            .map_err(|_| format!("Missing cross-core flag in {ln}"))?,
                     };
                     let legal_mix_flag = flag_v >= 0
                         && flag_v <= b.arch.max_crosscore_flag_id
                         && !b.arch.reserved_crosscore_flags.contains(&flag_v);
-                    if b.is_part_of_mix && legal_mix_flag {
-                        continue;
-                    }
+                    let ev_kind = if b.is_part_of_mix && legal_mix_flag {
+                        if is_sig {
+                            SyncKind::UnresolvedPeerSignal
+                        } else {
+                            SyncKind::UnresolvedPeerWait
+                        }
+                    } else if is_sig {
+                        SyncKind::Signal
+                    } else {
+                        SyncKind::Wait
+                    };
                     b.op_counter += 1;
                     let op_id = b.op_counter;
                     b.emit(CfgInst::SyncEvent {
                         op_id,
-                        kind: if is_sig {
-                            SyncKind::Signal
-                        } else {
-                            SyncKind::Wait
-                        },
+                        kind: ev_kind,
                         src_unit: if is_sig {
                             pipe_v
                         } else {

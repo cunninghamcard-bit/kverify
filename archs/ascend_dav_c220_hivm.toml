@@ -3,12 +3,15 @@ vendor = "ascend"
 execution_model = "decoupled_aic_aiv_1to2"
 physical_cores = 20
 sub_cores_per_core = 2
+warp_group_threads = 1
 warp_threads = 1
 vector_repeat_bytes = 256
 dma_min_granularity_bytes = 32
 dcache_line_bytes = 64
 units = ["PIPE_S", "PIPE_V", "PIPE_M", "PIPE_MTE1", "PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"]
+issue_unit = "PIPE_S"
 thread_parallel_units = []
+compute_engine_units = ["PIPE_V", "PIPE_M"]
 async_dma_units = ["PIPE_MTE1", "PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"]
 reserved_crosscore_flags = [11, 12, 13]
 max_crosscore_flag_id = 10
@@ -46,10 +49,16 @@ alignment_bytes = 512
 dynamic_lifecycle = false
 
 [semaphores.hard_event]
+protocol = "counting"
+capacity_unit = "per_arrival"
+arrival_multiplier = 1
 max_capacity = 1
 max_id = 7
 
 [semaphores.crosscore_flag]
+protocol = "cross_core_counting"
+capacity_unit = "per_arrival"
+arrival_multiplier = 1
 max_capacity = 15
 max_id = 10
 

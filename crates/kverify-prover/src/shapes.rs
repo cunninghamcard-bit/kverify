@@ -278,7 +278,7 @@ pub fn synthesize_critical_shapes(
         if arch.max_repeat_times > 0 {
             for d_name in &contract.dim_order {
                 if let Some(d_bound) = contract.dims.get(d_name) {
-                    let cliff = (arch.max_repeat_times + 1) * 128;
+                    let cliff = (arch.max_repeat_times + 1) * (arch.vector_repeat_bytes / 2);
                     if d_bound.max_val >= cliff {
                         try_add_shape(
                             "vector_repeat_uint8_cliff",

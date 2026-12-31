@@ -11,6 +11,8 @@ define_language! {
         "+" = Add([Id; 2]),
         "-" = Sub([Id; 2]),
         "*" = Mul([Id; 2]),
+        "signeddiv" = SignedDiv([Id; 2]),
+        "signedrem" = SignedRem([Id; 2]),
         "sdiv" = SymDiv([Id; 2]),
         "smod" = SymMod([Id; 2]),
         "fdiv" = FloorDiv([Id; 2]),
@@ -83,6 +85,16 @@ fn lower_to_recexpr(
             let b = lower_to_recexpr(r, rec, opaque);
             rec.add(IndexLang::Mul([a, b]))
         }
+        SymExpr::SignedDiv(l, r) => {
+            let a = lower_to_recexpr(l, rec, opaque);
+            let b = lower_to_recexpr(r, rec, opaque);
+            rec.add(IndexLang::SignedDiv([a, b]))
+        }
+        SymExpr::SignedRem(l, r) => {
+            let a = lower_to_recexpr(l, rec, opaque);
+            let b = lower_to_recexpr(r, rec, opaque);
+            rec.add(IndexLang::SignedRem([a, b]))
+        }
         SymExpr::SymDiv(l, r) => {
             let a = lower_to_recexpr(l, rec, opaque);
             let b = lower_to_recexpr(r, rec, opaque);
@@ -138,23 +150,22 @@ fn lower_to_recexpr(
             let b = lower_to_recexpr(r, rec, opaque);
             rec.add(IndexLang::BitShr([a, b]))
         }
-        SymExpr::NarrowCast {
-            expr: inner,
-            bits,
-            signed,
-            site,
-        } => {
+        SymExpr::TruncBits { expr: inner, bits } => {
             let simplified_inner = simplify_sym_via_egraph(inner);
             let key = format!("__opaque_eg_{}", opaque.len());
-            opaque.insert(
-                key.clone(),
-                SymExpr::NarrowCast {
-                    expr: Box::new(simplified_inner),
-                    bits: *bits,
-                    signed: *signed,
-                    site: site.clone(),
-                },
-            );
+            opaque.insert(key.clone(), SymExpr::trunc_bits(simplified_inner, *bits));
+            rec.add(IndexLang::Sym(Symbol::from(key.as_str())))
+        }
+        SymExpr::SignExt { expr: inner, bits } => {
+            let simplified_inner = simplify_sym_via_egraph(inner);
+            let key = format!("__opaque_eg_{}", opaque.len());
+            opaque.insert(key.clone(), SymExpr::sign_ext(simplified_inner, *bits));
+            rec.add(IndexLang::Sym(Symbol::from(key.as_str())))
+        }
+        SymExpr::ZeroExt { expr: inner, bits } => {
+            let simplified_inner = simplify_sym_via_egraph(inner);
+            let key = format!("__opaque_eg_{}", opaque.len());
+            opaque.insert(key.clone(), SymExpr::zero_ext(simplified_inner, *bits));
             rec.add(IndexLang::Sym(Symbol::from(key.as_str())))
         }
         SymExpr::Ite {
@@ -210,6 +221,14 @@ fn lift_from_recexpr(
         IndexLang::Mul([a, b]) => SymExpr::mul(
             lift_from_recexpr(rec, *a, opaque),
             lift_from_recexpr(rec, *b, opaque),
+        ),
+        IndexLang::SignedDiv([a, b]) => SymExpr::SignedDiv(
+            Box::new(lift_from_recexpr(rec, *a, opaque)),
+            Box::new(lift_from_recexpr(rec, *b, opaque)),
+        ),
+        IndexLang::SignedRem([a, b]) => SymExpr::SignedRem(
+            Box::new(lift_from_recexpr(rec, *a, opaque)),
+            Box::new(lift_from_recexpr(rec, *b, opaque)),
         ),
         IndexLang::SymDiv([a, b]) => SymExpr::SymDiv(
             Box::new(lift_from_recexpr(rec, *a, opaque)),
@@ -287,6 +306,7 @@ pub fn simplify_sym_via_egraph(expr: &SymExpr) -> SymExpr {
     let runner = Runner::default()
         .with_iter_limit(6)
         .with_node_limit(512)
+        .with_time_limit(std::time::Duration::from_secs(3600))
         .with_expr(&rec)
         .run(&rules);
     let extractor = Extractor::new(&runner.egraph, AstSize);

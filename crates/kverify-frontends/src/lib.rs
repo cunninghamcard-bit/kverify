@@ -18,6 +18,14 @@ pub fn lift_ir_file(
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> Result<CfgProgram, String> {
+    lift_ir_file_with_witness(path, contract, arch).map(|(cfg, _)| cfg)
+}
+
+pub fn lift_ir_file_with_witness(
+    path: &Path,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+) -> Result<(CfgProgram, Option<std::collections::BTreeMap<String, i64>>), String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Failed reading IR file '{}': {}", path.display(), e))?;
     let ext = match path.extension().and_then(|s| s.to_str()) {
@@ -29,7 +37,11 @@ pub fn lift_ir_file(
             ))
         }
     };
-    lift_ir_str(&text, ext, contract, arch)
+    if ext == "ptx" {
+        ptx::parse_ptx_with_witness(&text, contract, arch)
+    } else {
+        lift_ir_str(&text, ext, contract, arch).map(|cfg| (cfg, None))
+    }
 }
 
 pub fn lift_ir_str(

@@ -1,8 +1,31 @@
 use std::collections::BTreeSet;
 
+use kverify_core::report::AbiParamBinding;
+
 use crate::expr::{BoolExpr, SymExpr, ValueExpr};
 
 pub type BlockId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchRequirements {
+    pub req_ntid: Option<(i64, i64, i64)>,
+    pub max_ntid: Option<(i64, i64, i64)>,
+    pub has_extern_dynamic_smem: bool,
+    pub extern_dynamic_smem_align: i64,
+    pub static_smem_bytes: i64,
+}
+
+impl LaunchRequirements {
+    pub fn empty() -> Self {
+        Self {
+            req_ntid: None,
+            max_ntid: None,
+            has_extern_dynamic_smem: false,
+            extern_dynamic_smem_align: 1,
+            static_smem_bytes: 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtrInfo {
@@ -38,21 +61,31 @@ impl MemKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncKind {
+    AsyncCommit,
+    AsyncWait,
+    AsyncWaitAll,
     Signal,
     Wait,
     Barrier,
     Dcci,
     ProxyFence,
+    UnresolvedPeerSignal,
+    UnresolvedPeerWait,
 }
 
 impl SyncKind {
     pub fn as_str(&self) -> &'static str {
         match self {
+            SyncKind::AsyncCommit => "async_commit",
+            SyncKind::AsyncWait => "async_wait",
+            SyncKind::AsyncWaitAll => "async_wait_all",
             SyncKind::Signal => "signal",
             SyncKind::Wait => "wait",
             SyncKind::Barrier => "barrier",
             SyncKind::Dcci => "dcci",
             SyncKind::ProxyFence => "proxy_fence",
+            SyncKind::UnresolvedPeerSignal => "unresolved_peer_signal",
+            SyncKind::UnresolvedPeerWait => "unresolved_peer_wait",
         }
     }
 }
@@ -64,10 +97,12 @@ pub enum LifecycleKind {
     PoolDealloc,
     PoolAsyncRead,
     PoolAsyncWrite,
+    PoolEngineWrite,
     PoolWaitRead,
     PoolWaitWrite,
     BarrierInit,
     BarrierExpectTx,
+    BarrierCompleteTx,
     BarrierArrive,
     BarrierInvalidate,
     ClusterArrive,
@@ -204,7 +239,8 @@ impl CfgInst {
     pub fn is_verification_root(&self) -> bool {
         matches!(
             self,
-            CfgInst::CastCheck { .. }
+            CfgInst::OpaqueCompute { dst: None, .. }
+                | CfgInst::CastCheck { .. }
                 | CfgInst::MemAccess { .. }
                 | CfgInst::SyncEvent { .. }
                 | CfgInst::LifecycleEvent { .. }
@@ -274,6 +310,8 @@ pub struct CfgProgram {
     pub blocks: Vec<BasicBlock>,
     pub units_used: BTreeSet<String>,
     pub structured_loops: Vec<StructuredLoopHint>,
+    pub abi_bindings: Vec<AbiParamBinding>,
+    pub launch_reqs: LaunchRequirements,
 }
 
 impl CfgProgram {
