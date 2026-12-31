@@ -50,8 +50,8 @@ jobs:
           WORK="$(pwd)"
           cd /tmp
           /tmp/smoke-venv/bin/kverify --version
-          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/vadd_hivm_sync_after.mlir" \
-            --contract "${WORK}/corpus/cann91_bishengir/vadd_hivm.contract.json" \
+          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/mm_hivm_sync_after.mlir" \
+            --contract "${WORK}/corpus/cann91_bishengir/mm_hivm.contract.json" \
             --arch ascend_dav_c220 > /dev/null
           set +e
           /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.mlir" \
@@ -93,8 +93,8 @@ jobs:
           WORK="$(pwd)"
           cd /tmp
           /tmp/smoke-venv/bin/kverify --version
-          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/vadd_hivm_sync_after.mlir" \
-            --contract "${WORK}/corpus/cann91_bishengir/vadd_hivm.contract.json" \
+          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/mm_hivm_sync_after.mlir" \
+            --contract "${WORK}/corpus/cann91_bishengir/mm_hivm.contract.json" \
             --arch ascend_dav_c220 > /dev/null
       - uses: actions/upload-artifact@v4
         with:

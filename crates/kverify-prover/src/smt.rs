@@ -3011,6 +3011,21 @@ impl<'a> SmtContext<'a> {
         }
 
         let record_tr = z3.record_transcript;
+        if int_bool_bindings.is_empty() {
+            let fp_ctx = make_isolated_z3_context_with_budget(budget_units, true);
+            let fp_solver = match Solver::new_for_logic(&fp_ctx, "QF_FP") {
+                Some(s) => s,
+                None => Solver::new(&fp_ctx),
+            };
+            configure_solver_budget(&fp_solver, &fp_ctx, budget_units, true);
+            fp_solver.from_string(fp_smt2_script);
+            if fp_solver.check() == SatResult::Unsat {
+                if record_tr {
+                    z3.push_cert(sanitize_smt2_script(fp_smt2_script), true);
+                }
+                return Ok(SatOutcome::Unsat);
+            }
+        }
         let (cert_opt, out) = {
             let local_ctx = make_isolated_z3_context_with_budget(budget_units, true);
             let mut off_vars: Vec<Option<String>> = Vec::with_capacity(tensor_leaves.len());
