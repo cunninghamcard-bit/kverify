@@ -76,14 +76,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v4
-      - name: Build and delocate macOS arm64 binary wheel
+      - name: Build self-contained macOS arm64 binary wheel with maturin
         run: |
           Z3_PREFIX="$(brew --prefix z3)"
+          export MACOSX_DEPLOYMENT_TARGET="11.0"
           export Z3_SYS_Z3_HEADER="${Z3_PREFIX}/include/z3.h"
           export LIBRARY_PATH="${Z3_PREFIX}/lib"
           export DYLD_LIBRARY_PATH="${Z3_PREFIX}/lib"
-          uvx maturin build --release --out dist_raw
-          uvx --from delocate delocate-wheel -w dist -v dist_raw/*.whl
+          uvx maturin build --release --auditwheel=repair --out dist
           ls -lh dist/
       - name: Smoke-test pip wheel in clean venv without Homebrew Z3 or archs dir
         run: |
@@ -96,6 +96,13 @@ jobs:
           /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/mm_hivm_sync_after.mlir" \
             --contract "${WORK}/corpus/cann91_bishengir/mm_hivm.contract.json" \
             --arch ascend_dav_c220 > /dev/null
+          set +e
+          /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.mlir" \
+            --contract "${WORK}/corpus/cann91_bishengir/hivm_extracted_scalar_mte3_coherence.contract.json" \
+            --arch ascend_dav_c220_hivm > /dev/null
+          RC=$?
+          set -e
+          test "${RC}" -eq 1
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-macos-arm64
