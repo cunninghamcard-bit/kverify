@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::KernelContract;
+use kverify_core::report::StorageInputWitness;
 use kverify_ir::expr::{
     cancel_affine_difference, collect_bool_vars, collect_sym_vars, parse_contract_expr, BoolExpr,
-    CmpOp, SymExpr,
+    CmpOp, SymExpr, ValueExpr,
 };
 use kverify_middle::model::AnalyzedKernel;
 use z3::ast::{Ast, Bool, Int, BV};
@@ -18,11 +20,245 @@ fn load_bounds(bits: u8, signed: bool) -> Option<(i128, i128)> {
     Some((if signed { -limit } else { 0 }, limit - 1))
 }
 
-fn implicit_int_domain(name: &str) -> (i64, i64) {
+pub fn is_opaque_sym_var(name: &str) -> bool {
+    name.starts_with("__f2i_")
+        || name.starts_with("__ub_int_")
+        || name.starts_with("__bitcast_int_")
+        || name.starts_with("__while_int_")
+        || name.starts_with("__loop_sel_")
+}
+
+pub fn suffix_opaque_vars_sym(expr: &SymExpr, suffix: &str) -> SymExpr {
+    match expr {
+        SymExpr::Var(n) if is_opaque_sym_var(n) && !n.contains('@') => {
+            SymExpr::Var(format!("{n}{suffix}"))
+        }
+        SymExpr::Const(_) | SymExpr::Var(_) | SymExpr::UnknownVal(_) => expr.clone(),
+        SymExpr::TruncBits { expr: e, bits } => SymExpr::TruncBits {
+            expr: Box::new(suffix_opaque_vars_sym(e, suffix)),
+            bits: *bits,
+        },
+        SymExpr::ZeroExt { expr: e, bits } => SymExpr::ZeroExt {
+            expr: Box::new(suffix_opaque_vars_sym(e, suffix)),
+            bits: *bits,
+        },
+        SymExpr::SignExt { expr: e, bits } => SymExpr::SignExt {
+            expr: Box::new(suffix_opaque_vars_sym(e, suffix)),
+            bits: *bits,
+        },
+        SymExpr::Add(l, r) => SymExpr::Add(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::Sub(l, r) => SymExpr::Sub(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::Mul(l, r) => SymExpr::Mul(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::FloorDiv(e, d) => {
+            SymExpr::FloorDiv(Box::new(suffix_opaque_vars_sym(e, suffix)), *d)
+        }
+        SymExpr::CeilDiv(e, d) => SymExpr::CeilDiv(Box::new(suffix_opaque_vars_sym(e, suffix)), *d),
+        SymExpr::Mod(e, d) => SymExpr::Mod(Box::new(suffix_opaque_vars_sym(e, suffix)), *d),
+        SymExpr::SignedDiv(l, r) => SymExpr::SignedDiv(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::SignedRem(l, r) => SymExpr::SignedRem(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::SymDiv(l, r) => SymExpr::SymDiv(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::SymMod(l, r) => SymExpr::SymMod(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::AlignUp(e, a) => SymExpr::AlignUp(Box::new(suffix_opaque_vars_sym(e, suffix)), *a),
+        SymExpr::BitAnd(l, r) => SymExpr::BitAnd(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::BitOr(l, r) => SymExpr::BitOr(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::BitXor(l, r) => SymExpr::BitXor(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::BitShl(l, r) => SymExpr::BitShl(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::BitShr(l, r) => SymExpr::BitShr(
+            Box::new(suffix_opaque_vars_sym(l, suffix)),
+            Box::new(suffix_opaque_vars_sym(r, suffix)),
+        ),
+        SymExpr::UninterpretedLoad {
+            tensor,
+            index,
+            bits,
+            signed,
+        } => SymExpr::UninterpretedLoad {
+            tensor: tensor.clone(),
+            index: Box::new(suffix_opaque_vars_sym(index, suffix)),
+            bits: *bits,
+            signed: *signed,
+        },
+        SymExpr::Ite {
+            cond,
+            then_val,
+            else_val,
+        } => SymExpr::Ite {
+            cond: Box::new(suffix_opaque_vars_bool(cond, suffix)),
+            then_val: Box::new(suffix_opaque_vars_sym(then_val, suffix)),
+            else_val: Box::new(suffix_opaque_vars_sym(else_val, suffix)),
+        },
+    }
+}
+
+pub fn suffix_opaque_vars_bool(bexpr: &BoolExpr, suffix: &str) -> BoolExpr {
+    match bexpr {
+        BoolExpr::Lit(_) | BoolExpr::Var(_) | BoolExpr::UnknownPred(_) => bexpr.clone(),
+        BoolExpr::FpCmp { .. } => bexpr.clone(),
+        BoolExpr::Not(a) => BoolExpr::Not(Box::new(suffix_opaque_vars_bool(a, suffix))),
+        BoolExpr::And(l, r) => BoolExpr::And(
+            Box::new(suffix_opaque_vars_bool(l, suffix)),
+            Box::new(suffix_opaque_vars_bool(r, suffix)),
+        ),
+        BoolExpr::Or(l, r) => BoolExpr::Or(
+            Box::new(suffix_opaque_vars_bool(l, suffix)),
+            Box::new(suffix_opaque_vars_bool(r, suffix)),
+        ),
+        BoolExpr::Xor(l, r) => BoolExpr::Xor(
+            Box::new(suffix_opaque_vars_bool(l, suffix)),
+            Box::new(suffix_opaque_vars_bool(r, suffix)),
+        ),
+        BoolExpr::Cmp { op, lhs, rhs } => BoolExpr::Cmp {
+            op: *op,
+            lhs: Box::new(suffix_opaque_vars_sym(lhs, suffix)),
+            rhs: Box::new(suffix_opaque_vars_sym(rhs, suffix)),
+        },
+    }
+}
+
+fn implicit_int_domain_i128(name: &str) -> (i128, i128) {
     if name.starts_with("__f2i_u32_") {
-        (0, i64::from(u32::MAX))
+        (0, 4_294_967_040)
+    } else if name.starts_with("__f2i_s32_") {
+        (-2_147_483_648, 2_147_483_520)
+    } else if name.starts_with("__f2i_s64_") {
+        (-9_223_372_036_854_775_808, 9_223_371_487_098_961_920)
+    } else if name.starts_with("__f2i_u64_") {
+        (0, 18_446_742_974_197_923_840)
+    } else if name.starts_with("__loop_sel_b_")
+        || name.starts_with("__ub_int_u1_")
+        || name.starts_with("__f2i_cmpf_")
+    {
+        (0, 1)
+    } else if name.starts_with("__loop_sel_k_") {
+        (0, i128::from(i32::MAX))
+    } else if name.starts_with("__ub_int_u8_") {
+        (0, i128::from(u8::MAX))
+    } else if name.starts_with("__ub_int_s8_") {
+        (i128::from(i8::MIN), i128::from(i8::MAX))
+    } else if name.starts_with("__ub_int_u16_") {
+        (0, i128::from(u16::MAX))
+    } else if name.starts_with("__ub_int_s16_") {
+        (i128::from(i16::MIN), i128::from(i16::MAX))
+    } else if name.starts_with("__ub_int_u32_") {
+        (0, i128::from(u32::MAX))
+    } else if name.starts_with("__ub_int_s32_") {
+        (i128::from(i32::MIN), i128::from(i32::MAX))
+    } else if name.starts_with("__ub_int_u64_") {
+        (0, i128::from(u64::MAX))
+    } else if name.starts_with("__ub_int_s64_")
+        || name.starts_with("__bitcast_int_")
+        || name.starts_with("__while_int_")
+    {
+        (i128::from(i64::MIN), i128::from(i64::MAX))
     } else {
-        (i64::from(i32::MIN), i64::from(i32::MAX))
+        (i128::from(i32::MIN), i128::from(i32::MAX))
+    }
+}
+
+fn sym_const_from_i128_f2i(val: i128) -> Option<SymExpr> {
+    if let Ok(iv) = i64::try_from(val) {
+        return Some(SymExpr::Const(iv));
+    }
+    if val >= 0 && val <= i128::from(u64::MAX) {
+        let uv = val as u64;
+        let half = (uv >> 1) as i64;
+        let rem = (uv & 1) as i64;
+        return Some(SymExpr::add(
+            SymExpr::mul(SymExpr::Const(half), SymExpr::Const(2)),
+            SymExpr::Const(rem),
+        ));
+    }
+    None
+}
+
+fn f32_ulp_gap_exclusion(name: &str, raw_i64: i64) -> Option<BoolExpr> {
+    let val: i128 = if name.starts_with("__f2i_u64_") {
+        i128::from(raw_i64 as u64)
+    } else {
+        i128::from(raw_i64)
+    };
+    let (dom_lo, dom_hi) = implicit_int_domain_i128(name);
+    if val < dom_lo || val > dom_hi {
+        let target = sym_const_from_i128_f2i(val)?;
+        return Some(BoolExpr::cmp(
+            CmpOp::Ne,
+            SymExpr::Var(name.to_string()),
+            target,
+        ));
+    }
+    let abs_k: u128 = val.unsigned_abs();
+    let exact_cap: u128 = 1u128 << 24;
+    if abs_k <= exact_cap {
+        return None;
+    }
+    let bit_len = u128::BITS - abs_k.leading_zeros();
+    let shift = bit_len - 24;
+    if shift > 40 {
+        let target = sym_const_from_i128_f2i(val)?;
+        return Some(BoolExpr::cmp(
+            CmpOp::Ne,
+            SymExpr::Var(name.to_string()),
+            target,
+        ));
+    }
+    let step_u: u128 = 1u128 << shift;
+    if (abs_k & (step_u - 1)) == 0 {
+        return None;
+    }
+    let step_i64 = 1i64 << shift;
+    let v_sym = SymExpr::Var(name.to_string());
+    let aligned = BoolExpr::cmp(
+        CmpOp::Eq,
+        SymExpr::Mod(Box::new(v_sym.clone()), step_i64),
+        SymExpr::Const(0),
+    );
+    if val >= 0 {
+        let oct_lo = (1u128 << (23 + shift)) as i128;
+        let oct_lo_e = sym_const_from_i128_f2i(oct_lo)?;
+        Some(BoolExpr::or(
+            BoolExpr::cmp(CmpOp::Lt, v_sym, oct_lo_e),
+            aligned,
+        ))
+    } else {
+        let neg_oct_hi = -((1u128 << (23 + shift)) as i128);
+        let neg_oct_hi_e = sym_const_from_i128_f2i(neg_oct_hi)?;
+        Some(BoolExpr::or(
+            BoolExpr::cmp(CmpOp::Gt, v_sym, neg_oct_hi_e),
+            aligned,
+        ))
     }
 }
 
@@ -438,6 +674,8 @@ pub struct SmtContext<'a> {
     exec_constraints: Vec<BoolExpr>,
     domain_empty: bool,
     fresh_counter: usize,
+    f2i_sources: BTreeMap<String, ValueExpr>,
+    last_f2i_storage: RefCell<Vec<StorageInputWitness>>,
 }
 
 impl<'a> SmtContext<'a> {
@@ -452,6 +690,8 @@ impl<'a> SmtContext<'a> {
             exec_constraints: Vec::new(),
             domain_empty: false,
             fresh_counter: 0,
+            f2i_sources: BTreeMap::new(),
+            last_f2i_storage: RefCell::new(Vec::new()),
         };
         ctx.declare_var("__dma_row");
         ctx.declare_var("__dma_row_1");
@@ -742,6 +982,14 @@ impl<'a> SmtContext<'a> {
         name.to_string()
     }
 
+    pub fn set_f2i_sources(&mut self, sources: &BTreeMap<String, ValueExpr>) {
+        self.f2i_sources = sources.clone();
+    }
+
+    pub fn take_f2i_storage_inputs(&self) -> Vec<StorageInputWitness> {
+        std::mem::take(&mut *self.last_f2i_storage.borrow_mut())
+    }
+
     pub fn can_compile_sym(&self, expr: &SymExpr) -> bool {
         if expr.first_unknown().is_some() {
             return false;
@@ -750,7 +998,7 @@ impl<'a> SmtContext<'a> {
         collect_sym_vars(expr, &mut vars);
         vars.iter().all(|v| {
             self.allowed_symbols.contains(v)
-                || v.starts_with("__f2i_")
+                || is_opaque_sym_var(v)
                 || self.scalar_exprs.contains_key(v)
         })
     }
@@ -910,6 +1158,7 @@ impl<'a> SmtContext<'a> {
         kernel: &AnalyzedKernel,
         active_loops: &[usize],
     ) -> Result<(), String> {
+        self.f2i_sources = kernel.f2i_sources.clone();
         self.bind_launch_domain(arch)?;
         for &lp_idx in active_loops {
             {
@@ -947,9 +1196,8 @@ impl<'a> SmtContext<'a> {
                 if let Some(bv) = self.var_bounds.get(n).copied() {
                     return Some(bv);
                 }
-                if n.starts_with("__f2i_") {
-                    let (lo, hi) = implicit_int_domain(n);
-                    return Some((i128::from(lo), i128::from(hi)));
+                if is_opaque_sym_var(n) {
+                    return Some(implicit_int_domain_i128(n));
                 }
                 if let Some(se) = self.scalar_exprs.get(n) {
                     return self.infer_bounds(se);
@@ -1642,7 +1890,7 @@ impl<'a> SmtContext<'a> {
                 } else {
                     (
                         false,
-                        self.allowed_symbols.contains(n) || n.starts_with("__f2i_"),
+                        self.allowed_symbols.contains(n) || is_opaque_sym_var(n),
                     )
                 }
             }
@@ -2142,11 +2390,14 @@ impl<'a> SmtContext<'a> {
             exec_constraints: self.exec_constraints.clone(),
             domain_empty: self.domain_empty,
             fresh_counter: self.fresh_counter,
+            f2i_sources: self.f2i_sources.clone(),
+            last_f2i_storage: RefCell::new(Vec::new()),
         };
 
         let env_unconstrained = scoped_ctx.find_any_unconstrained_in_env();
         let mut constrained_bv: Vec<BatchObligation<M>> = Vec::new();
         let mut constrained_int: Vec<BatchObligation<M>> = Vec::new();
+        let mut constrained_f2i: Vec<BatchObligation<M>> = Vec::new();
         let mut unconstrained_obs: Vec<(String, BatchObligation<M>)> = Vec::new();
 
         for (ob_idx, mut ob) in obligations.into_iter().enumerate() {
@@ -2181,6 +2432,8 @@ impl<'a> SmtContext<'a> {
                 .or_else(|| scoped_ctx.find_unconstrained_bool(&ob.violation));
             if let Some(t_name) = unc {
                 unconstrained_obs.push((t_name, ob));
+            } else if !scoped_ctx.f2i_sources.is_empty() && scoped_ctx.obligation_has_f2i(&ob) {
+                constrained_f2i.push(ob);
             } else if scoped_ctx.obligation_uses_bv64(&ob) {
                 constrained_bv.push(ob);
             } else {
@@ -2312,6 +2565,51 @@ impl<'a> SmtContext<'a> {
             }
         }
 
+        let mut f2i_drain = constrained_f2i.into_iter();
+        loop {
+            let mut chunk: Vec<BatchObligation<M>> = f2i_drain.by_ref().take(24).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() >= 2 && scoped_ctx.try_discharge_int_slice_unsat(z3, &chunk, 350)? {
+                continue;
+            }
+            let halves: Vec<Vec<BatchObligation<M>>> = if chunk.len() >= 6 {
+                let right = chunk.split_off(chunk.len() / 2);
+                vec![chunk, right]
+            } else {
+                vec![chunk]
+            };
+            for sub in halves {
+                if sub.len() >= 2 && scoped_ctx.try_discharge_int_slice_unsat(z3, &sub, 250)? {
+                    continue;
+                }
+                for f2i_ob in sub {
+                    match scoped_ctx.solve_and_refine_f2i_obligation(z3, f2i_ob)? {
+                        ChunkResult::Unsat => {}
+                        ChunkResult::Hit {
+                            meta,
+                            witness,
+                            probes,
+                        } => {
+                            *self.last_f2i_storage.borrow_mut() =
+                                scoped_ctx.take_f2i_storage_inputs();
+                            return Ok(BatchOutcome::Hit {
+                                meta,
+                                witness,
+                                probes,
+                            });
+                        }
+                        ChunkResult::NeedSplit(_, r) => {
+                            if first_unknown.is_none() {
+                                first_unknown = Some(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(u_msg) = first_unknown {
             return Ok(BatchOutcome::Unknown(u_msg));
         }
@@ -2337,6 +2635,508 @@ impl<'a> SmtContext<'a> {
         }
 
         Ok(BatchOutcome::AllUnsat)
+    }
+
+    fn obligation_has_f2i<M>(&self, ob: &BatchObligation<M>) -> bool {
+        let mut vars = BTreeSet::new();
+        self.collect_expanded_bool_vars(&ob.guard, &mut vars);
+        self.collect_expanded_bool_vars(&ob.violation, &mut vars);
+        for (_, pe) in &ob.probe_exprs {
+            self.collect_expanded_sym_vars(pe, &mut vars);
+        }
+        vars.iter().any(|v| v.starts_with("__f2i_"))
+    }
+
+    fn eval_probe_with_f2i_witness(
+        &self,
+        expr: &SymExpr,
+        w: &BTreeMap<String, i64>,
+    ) -> Option<i64> {
+        let mut cur = expr.clone();
+        for (sname, se) in &self.scalar_exprs {
+            cur = kverify_ir::expr::subst_sym(&cur, sname, se);
+        }
+        for (wk, &wv) in w {
+            cur = kverify_ir::expr::subst_sym(&cur, wk, &SymExpr::Const(wv));
+            let kv_name = format!("__kv_{wk}");
+            cur = kverify_ir::expr::subst_sym(&cur, &kv_name, &SymExpr::Const(wv));
+        }
+        cur.eval_const_i64()
+    }
+
+    fn finalize_f2i_witness(
+        &self,
+        mut jw: BTreeMap<String, i64>,
+        cand_w: &BTreeMap<String, i64>,
+        targets: &[(String, i64)],
+        tensor_leaves: &[(String, String, Option<SymExpr>)],
+        source_formats: &BTreeMap<String, String>,
+        preserve_cand_extras: bool,
+    ) -> BTreeMap<String, i64> {
+        let storage_inputs = crate::verify_num::build_storage_input_witnesses(
+            tensor_leaves,
+            source_formats,
+            self.contract,
+            &jw,
+        );
+        *self.last_f2i_storage.borrow_mut() = storage_inputs;
+        if preserve_cand_extras {
+            for (ck, &cv) in cand_w {
+                if !ck.starts_with("__f2i_") && !jw.contains_key(ck) {
+                    jw.insert(ck.clone(), cv);
+                }
+            }
+        }
+        jw.retain(|k, _| !k.starts_with("__f2i_"));
+        for (fv, kv) in targets {
+            let (base_fv, inst_opt) = match fv.split_once('@') {
+                Some((b, inst)) => (b, Some(inst)),
+                None => (fv.as_str(), None),
+            };
+            let dst_label = base_fv.rsplit(':').next().map_or(base_fv, |v| v);
+            let pub_key = match inst_opt {
+                Some(inst) => format!("cvt({dst_label}@{inst})"),
+                None => format!("cvt({dst_label})"),
+            };
+            jw.insert(pub_key, *kv);
+        }
+        jw
+    }
+
+    fn try_discharge_int_slice_unsat<M>(
+        &self,
+        z3: &mut Z3Process,
+        slice: &[BatchObligation<M>],
+        budget_units: u32,
+    ) -> Result<bool, String> {
+        if slice.is_empty() {
+            return Ok(true);
+        }
+        let refs: Vec<&BatchObligation<M>> = slice.iter().collect();
+        let base = self.build_active_base_constraints(&refs, false);
+        let record_tr = z3.record_transcript;
+        let cert_opt = {
+            let local_ctx = make_isolated_z3_context_with_budget(budget_units, false);
+            let z3_ctx = &local_ctx;
+            let mut comp = IntCompiler::new(z3_ctx, self, false);
+            for bc in &base {
+                let ba = comp.compile_bool(bc)?;
+                comp.aux_assertions.push(ba);
+            }
+            if slice.len() == 1 {
+                let ga = comp.compile_bool(&slice[0].guard)?;
+                let va = comp.compile_bool(&slice[0].violation)?;
+                comp.aux_assertions.push(ga);
+                comp.aux_assertions.push(va);
+            } else {
+                let mut indicators: Vec<Bool<'_>> = Vec::with_capacity(slice.len());
+                for (idx, ob) in slice.iter().enumerate() {
+                    let ga = comp.compile_bool(&ob.guard)?;
+                    let va = comp.compile_bool(&ob.violation)?;
+                    let conj = Bool::and(z3_ctx, &[&ga, &va]);
+                    let ind = Bool::new_const(z3_ctx, format!("__int_ind_{idx}"));
+                    comp.aux_assertions.push(ind._eq(&conj));
+                    indicators.push(ind);
+                }
+                let ind_refs: Vec<&Bool<'_>> = indicators.iter().collect();
+                comp.aux_assertions.push(Bool::or(z3_ctx, &ind_refs));
+            }
+            comp.emit_shared_factor_axioms();
+            let orig_len = comp.aux_assertions.len();
+            let solver = if !comp.used_bv_bridge {
+                match Solver::new_for_logic(z3_ctx, "QF_LIA") {
+                    Some(s) => s,
+                    None => Solver::new(z3_ctx),
+                }
+            } else {
+                Solver::new(z3_ctx)
+            };
+            configure_solver_budget(&solver, z3_ctx, budget_units, comp.used_bv_bridge);
+            for a in &comp.aux_assertions {
+                solver.assert(a);
+            }
+            match solver.check() {
+                SatResult::Unsat => {
+                    let c = if record_tr {
+                        Some(format_assertions_certificate(
+                            z3_ctx,
+                            &comp.aux_assertions[..orig_len],
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+                    Some(c)
+                }
+                SatResult::Sat | SatResult::Unknown => None,
+            }
+        };
+        match cert_opt {
+            Some(Some(c_str)) => {
+                z3.push_cert(c_str, true);
+                Ok(true)
+            }
+            Some(None) => Ok(true),
+            None => Ok(false),
+        }
+    }
+
+    fn solve_and_refine_f2i_obligation<M>(
+        &self,
+        z3: &mut Z3Process,
+        ob: BatchObligation<M>,
+    ) -> Result<ChunkResult<M>, String> {
+        if self.try_discharge_int_slice_unsat(z3, std::slice::from_ref(&ob), 500)? {
+            return Ok(ChunkResult::Unsat);
+        }
+        let mut all_ob_vars = BTreeSet::new();
+        self.collect_expanded_bool_vars(&ob.guard, &mut all_ob_vars);
+        self.collect_expanded_bool_vars(&ob.violation, &mut all_ob_vars);
+        for (_, pe) in &ob.probe_exprs {
+            self.collect_expanded_sym_vars(pe, &mut all_ob_vars);
+        }
+        let f2i_vars: Vec<String> = all_ob_vars
+            .iter()
+            .filter(|v| v.starts_with("__f2i_"))
+            .cloned()
+            .collect();
+        let all_have_sources = f2i_vars.iter().all(|fv| {
+            let base = fv.split('@').next().map_or(fv.as_str(), |v| v);
+            self.f2i_sources.contains_key(base)
+        });
+        if !all_have_sources {
+            return Ok(ChunkResult::NeedSplit(
+                vec![ob],
+                "Unsupported floating-point expression in float-to-integer preimage check"
+                    .to_string(),
+            ));
+        }
+
+        let dummy_targets: Vec<(String, i64)> = f2i_vars.iter().map(|fv| (fv.clone(), 0)).collect();
+        let Some(dummy_q) = crate::verify_num::build_f2i_joint_preimage_query(
+            &dummy_targets,
+            &self.f2i_sources,
+            self.contract,
+            &all_ob_vars,
+        ) else {
+            return Ok(ChunkResult::NeedSplit(
+                vec![ob],
+                "Unsupported floating-point expression in float-to-integer preimage check"
+                    .to_string(),
+            ));
+        };
+        let dummy_leaves_ok = dummy_q
+            .tensor_leaves
+            .iter()
+            .all(|(_, _, oe)| oe.as_ref().is_some_and(|e| self.can_compile_sym(e)));
+        let dummy_binds_ok = dummy_q
+            .int_bool_bindings
+            .iter()
+            .all(|(_, be)| self.can_compile_bool(be));
+        if !dummy_leaves_ok || !dummy_binds_ok {
+            return Ok(ChunkResult::NeedSplit(
+                vec![ob],
+                "Non-closed address or predicate in float-to-integer preimage check".to_string(),
+            ));
+        }
+
+        let mut ref_ctx = Self {
+            contract: self.contract,
+            allowed_symbols: self.allowed_symbols.clone(),
+            var_bounds: self.var_bounds.clone(),
+            scalar_exprs: self.scalar_exprs.clone(),
+            dim_defaults: self.dim_defaults.clone(),
+            dim_constraints: self.dim_constraints.clone(),
+            exec_constraints: self.exec_constraints.clone(),
+            domain_empty: self.domain_empty,
+            fresh_counter: self.fresh_counter,
+            f2i_sources: self.f2i_sources.clone(),
+            last_f2i_storage: RefCell::new(Vec::new()),
+        };
+
+        let mut tried_dense_seed = false;
+        for _iter in 0..48 {
+            let use_dense = !tried_dense_seed;
+            tried_dense_seed = true;
+            let dense_guard = if use_dense {
+                let mut dg = ob.guard.clone();
+                let dense_cap: i64 = 1i64 << 24;
+                for fv in &f2i_vars {
+                    let (dlo, _) = implicit_int_domain_i128(fv);
+                    let lo_c = if dlo >= 0 { 0 } else { -dense_cap };
+                    dg = BoolExpr::and(
+                        dg,
+                        BoolExpr::cmp(CmpOp::Ge, SymExpr::Var(fv.clone()), SymExpr::Const(lo_c)),
+                    );
+                    dg = BoolExpr::and(
+                        dg,
+                        BoolExpr::cmp(
+                            CmpOp::Le,
+                            SymExpr::Var(fv.clone()),
+                            SymExpr::Const(dense_cap),
+                        ),
+                    );
+                }
+                Some(dg)
+            } else {
+                None
+            };
+            let prev_tr = z3.record_transcript;
+            z3.record_transcript = false;
+            let mut seed_hit = None;
+            if let Some(dg) = dense_guard {
+                let dense_ob = BatchObligation {
+                    guard: dg,
+                    violation: ob.violation.clone(),
+                    witness_vars: ob.witness_vars.clone(),
+                    probe_exprs: ob.probe_exprs.clone(),
+                    meta: (),
+                };
+                if let Ok(ChunkResult::Hit {
+                    witness, probes, ..
+                }) = ref_ctx.solve_int_chunk(z3, vec![dense_ob], 500, true)
+                {
+                    seed_hit = Some((witness, probes));
+                }
+            }
+            let (cand_w, cand_probes) = match seed_hit {
+                Some(pair) => {
+                    z3.record_transcript = prev_tr;
+                    pair
+                }
+                None => {
+                    let probe_ob = BatchObligation {
+                        guard: ob.guard.clone(),
+                        violation: ob.violation.clone(),
+                        witness_vars: ob.witness_vars.clone(),
+                        probe_exprs: ob.probe_exprs.clone(),
+                        meta: (),
+                    };
+                    let int_res_raw = ref_ctx.solve_int_chunk(z3, vec![probe_ob], 500, true);
+                    z3.record_transcript = prev_tr;
+                    match int_res_raw? {
+                        ChunkResult::Unsat => {
+                            return ref_ctx.solve_int_chunk(z3, vec![ob], 500, true);
+                        }
+                        ChunkResult::NeedSplit(_, reason) => {
+                            return Ok(ChunkResult::NeedSplit(vec![ob], reason));
+                        }
+                        ChunkResult::Hit {
+                            witness, probes, ..
+                        } => (witness, probes),
+                    }
+                }
+            };
+
+            let mut targets: Vec<(String, i64)> = Vec::with_capacity(f2i_vars.len());
+            let mut gap_added = false;
+            for fv in &f2i_vars {
+                let kv = match cand_w.get(fv) {
+                    Some(&v) => v,
+                    None => 0,
+                };
+                if let Some(gap_excl) = f32_ulp_gap_exclusion(fv, kv) {
+                    ref_ctx.add_constraint(gap_excl);
+                    gap_added = true;
+                }
+                targets.push((fv.clone(), kv));
+            }
+            if gap_added {
+                continue;
+            }
+
+            let Some(q) = crate::verify_num::build_f2i_joint_preimage_query(
+                &targets,
+                &self.f2i_sources,
+                self.contract,
+                &all_ob_vars,
+            ) else {
+                return Ok(ChunkResult::NeedSplit(
+                    vec![ob],
+                    "Unsupported floating-point expression in float-to-integer preimage check"
+                        .to_string(),
+                ));
+            };
+            let leaves_ok = q
+                .tensor_leaves
+                .iter()
+                .all(|(_, _, oe)| oe.as_ref().is_some_and(|e| ref_ctx.can_compile_sym(e)));
+            let binds_ok = q
+                .int_bool_bindings
+                .iter()
+                .all(|(_, be)| ref_ctx.can_compile_bool(be));
+            if !leaves_ok || !binds_ok {
+                return Ok(ChunkResult::NeedSplit(
+                    vec![ob],
+                    "Non-closed address or predicate in float-to-integer preimage check"
+                        .to_string(),
+                ));
+            }
+
+            let mut tuple_eq = BoolExpr::Lit(true);
+            for (fv, kv) in &targets {
+                let val_128 = if fv.starts_with("__f2i_u64_") {
+                    i128::from(*kv as u64)
+                } else {
+                    i128::from(*kv)
+                };
+                let Some(rhs_c) = sym_const_from_i128_f2i(val_128) else {
+                    return Ok(ChunkResult::NeedSplit(
+                        vec![ob],
+                        format!("Out-of-range integer value for {fv}"),
+                    ));
+                };
+                tuple_eq = BoolExpr::and(
+                    tuple_eq,
+                    BoolExpr::cmp(CmpOp::Eq, SymExpr::Var(fv.clone()), rhs_c),
+                );
+            }
+
+            let mut pinned_coords = BoolExpr::Lit(true);
+            for (ck, &cv) in &cand_w {
+                if ck.starts_with("__f2i_") || ck.starts_with("load(") {
+                    continue;
+                }
+                if ref_ctx.allowed_symbols.contains(ck) && all_ob_vars.contains(ck) {
+                    pinned_coords = BoolExpr::and(
+                        pinned_coords,
+                        BoolExpr::cmp(CmpOp::Eq, SymExpr::Var(ck.clone()), SymExpr::Const(cv)),
+                    );
+                } else {
+                    let kv_ck = format!("__kv_{ck}");
+                    if ref_ctx.allowed_symbols.contains(&kv_ck) && all_ob_vars.contains(&kv_ck) {
+                        pinned_coords = BoolExpr::and(
+                            pinned_coords,
+                            BoolExpr::cmp(CmpOp::Eq, SymExpr::Var(kv_ck), SymExpr::Const(cv)),
+                        );
+                    }
+                }
+            }
+
+            let base_joint = BoolExpr::and(ob.guard.clone(), ob.violation.clone());
+            let tuple_guard = BoolExpr::and(base_joint, tuple_eq.clone());
+            let pinned_guard = BoolExpr::and(tuple_guard.clone(), pinned_coords);
+            let wvars_refs: Vec<&str> = ob.witness_vars.iter().map(String::as_str).collect();
+
+            let pinned_probe = z3.probe(|pz3| {
+                ref_ctx.check_combined_int_fp(
+                    pz3,
+                    &pinned_guard,
+                    &q.tensor_leaves,
+                    &q.int_bool_bindings,
+                    &q.script,
+                    &wvars_refs,
+                    2500,
+                )
+            })?;
+            if matches!(pinned_probe, SatOutcome::Sat(_)) {
+                match ref_ctx.check_combined_int_fp(
+                    z3,
+                    &pinned_guard,
+                    &q.tensor_leaves,
+                    &q.int_bool_bindings,
+                    &q.script,
+                    &wvars_refs,
+                    2500,
+                )? {
+                    SatOutcome::Sat(jw) => {
+                        let clean_w = self.finalize_f2i_witness(
+                            jw,
+                            &cand_w,
+                            &targets,
+                            &q.tensor_leaves,
+                            &q.source_formats,
+                            true,
+                        );
+                        return Ok(ChunkResult::Hit {
+                            meta: ob.meta,
+                            witness: clean_w,
+                            probes: cand_probes,
+                        });
+                    }
+                    SatOutcome::Unsat => {}
+                    SatOutcome::Unknown(r) => {
+                        return Ok(ChunkResult::NeedSplit(vec![ob], r));
+                    }
+                }
+            }
+
+            let tuple_probe = z3.probe(|pz3| {
+                ref_ctx.check_combined_int_fp(
+                    pz3,
+                    &tuple_guard,
+                    &q.tensor_leaves,
+                    &q.int_bool_bindings,
+                    &q.script,
+                    &wvars_refs,
+                    2500,
+                )
+            })?;
+            match tuple_probe {
+                SatOutcome::Sat(_) => {
+                    match ref_ctx.check_combined_int_fp(
+                        z3,
+                        &tuple_guard,
+                        &q.tensor_leaves,
+                        &q.int_bool_bindings,
+                        &q.script,
+                        &wvars_refs,
+                        2500,
+                    )? {
+                        SatOutcome::Sat(jw) => {
+                            let mut eval_map = jw.clone();
+                            for (fv, kv) in &targets {
+                                eval_map.insert(fv.clone(), *kv);
+                            }
+                            let mut new_probes = BTreeMap::new();
+                            for (pname, pexpr) in &ob.probe_exprs {
+                                let Some(pv) = self.eval_probe_with_f2i_witness(pexpr, &eval_map)
+                                else {
+                                    let msg = format!(
+                                        "Unresolved probe '{pname}' on float-to-integer witness"
+                                    );
+                                    return Ok(ChunkResult::NeedSplit(vec![ob], msg));
+                                };
+                                new_probes.insert(pname.clone(), pv);
+                            }
+                            let clean_w = self.finalize_f2i_witness(
+                                jw,
+                                &cand_w,
+                                &targets,
+                                &q.tensor_leaves,
+                                &q.source_formats,
+                                false,
+                            );
+                            return Ok(ChunkResult::Hit {
+                                meta: ob.meta,
+                                witness: clean_w,
+                                probes: new_probes,
+                            });
+                        }
+                        SatOutcome::Unsat => {
+                            ref_ctx.add_constraint(BoolExpr::not(tuple_eq));
+                        }
+                        SatOutcome::Unknown(r) => {
+                            return Ok(ChunkResult::NeedSplit(vec![ob], r));
+                        }
+                    }
+                }
+                SatOutcome::Unsat => {
+                    ref_ctx.add_constraint(BoolExpr::not(tuple_eq));
+                }
+                SatOutcome::Unknown(r) => {
+                    return Ok(ChunkResult::NeedSplit(
+                        vec![ob],
+                        format!("Inconclusive float-to-integer preimage check: {r}"),
+                    ));
+                }
+            }
+        }
+
+        Ok(ChunkResult::NeedSplit(
+            vec![ob],
+            "Float-to-integer preimage refinement exceeded iteration budget".to_string(),
+        ))
     }
 
     fn solve_bv64_chunk<M>(
@@ -2874,7 +3674,7 @@ impl<'a> SmtContext<'a> {
             }
         }
         for (name, ast) in &comp.var_map {
-            if name.starts_with("step_") || name.starts_with("__f2i_") {
+            if name.starts_with("step_") || is_opaque_sym_var(name) {
                 if let Some(v) = eval_bv_ast_i64(model, ast) {
                     witness.insert(name.clone(), v);
                 }
@@ -2924,7 +3724,15 @@ impl<'a> SmtContext<'a> {
             }
         }
         for (name, ast) in &comp.var_map {
-            if name.starts_with("step_") || name.starts_with("__f2i_") {
+            if name.starts_with("step_") || is_opaque_sym_var(name) {
+                if name.starts_with("__f2i_u64_") || name.starts_with("__ub_int_u64_") {
+                    if let Some(v128) = eval_int_ast_i128(model, ast) {
+                        if v128 >= 0 && v128 <= i128::from(u64::MAX) {
+                            witness.insert(name.clone(), (v128 as u64) as i64);
+                            continue;
+                        }
+                    }
+                }
                 if let Some(v) = eval_int_ast_i64(model, ast) {
                     witness.insert(name.clone(), v);
                 }
@@ -3011,7 +3819,7 @@ impl<'a> SmtContext<'a> {
         }
 
         let record_tr = z3.record_transcript;
-        if int_bool_bindings.is_empty() {
+        if int_bool_bindings.is_empty() && !fp_smt2_script.contains("fp.to_real") {
             let fp_ctx = make_isolated_z3_context_with_budget(budget_units, true);
             let fp_solver = match Solver::new_for_logic(&fp_ctx, "QF_FP") {
                 Some(s) => s,
@@ -3077,6 +3885,19 @@ impl<'a> SmtContext<'a> {
                     "(declare-const __kv_fp_bits_{i} (_ BitVec 32))\n(assert (= __kv_fp_bits_{i} (fp.to_ieee_bv {name})))\n"
                 ));
             }
+            let fp16_sources: Vec<&str> = fp_smt2_script
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim().strip_prefix("(declare-const ")?;
+                    rest.strip_suffix(" (_ FloatingPoint 8 8))")
+                        .or_else(|| rest.strip_suffix(" (_ FloatingPoint 5 11))"))
+                })
+                .collect();
+            for (j, sname) in fp16_sources.iter().enumerate() {
+                alias_lines.push_str(&format!(
+                    "(declare-const __kv_fp16_bits_{j} (_ BitVec 16))\n(assert (= __kv_fp16_bits_{j} (fp.to_ieee_bv {sname})))\n"
+                ));
+            }
             let hazard_names: Vec<String> = fp_smt2_script
                 .lines()
                 .filter_map(|line| {
@@ -3100,6 +3921,11 @@ impl<'a> SmtContext<'a> {
                     "(assert (=> __kv_bridge_probe (= __kv_fp_bits_{i} #x00000000)))\n"
                 ));
             }
+            for j in 0..fp16_sources.len() {
+                probe_lines.push_str(&format!(
+                    "(assert (=> __kv_bridge_probe (= __kv_fp16_bits_{j} #x0000)))\n"
+                ));
+            }
             for hname in &hazard_names {
                 probe_lines.push_str(&format!("(assert (=> __kv_bridge_probe {hname}))\n"));
             }
@@ -3108,8 +3934,11 @@ impl<'a> SmtContext<'a> {
             let staged_script = format!("{bridge_decls}{fp_smt2_script}{alias_lines}{probe_lines}");
             fp_stage.from_string(staged_script.as_str());
             let staged_asts = fp_stage.get_assertions();
-            let probe_count =
-                int_bool_bindings.len() + active_offs.len() + fp_inputs.len() + hazard_names.len();
+            let probe_count = int_bool_bindings.len()
+                + active_offs.len()
+                + fp_inputs.len()
+                + fp16_sources.len()
+                + hazard_names.len();
             if staged_asts.len() < probe_count {
                 return Err("Incomplete staged QF_FP assertion vector".to_string());
             }
@@ -3161,6 +3990,24 @@ impl<'a> SmtContext<'a> {
                     .ok_or_else(|| "Missing RHS BV child on bridge probe".to_string())?;
                 let bv_ast = if c0.as_u64().is_none() { c0 } else { c1 };
                 parsed_fp_bits.push(bv_ast);
+                p_cursor += 1;
+            }
+
+            let mut parsed_fp16_bits = Vec::with_capacity(fp16_sources.len());
+            for _ in 0..fp16_sources.len() {
+                let eq_node = probe_slice[p_cursor]
+                    .nth_child(1)
+                    .ok_or_else(|| "Failed extracting bridged BV16 equality node".to_string())?;
+                let c0 = eq_node
+                    .nth_child(0)
+                    .and_then(|d| d.as_bv())
+                    .ok_or_else(|| "Missing LHS BV16 child on bridge probe".to_string())?;
+                let c1 = eq_node
+                    .nth_child(1)
+                    .and_then(|d| d.as_bv())
+                    .ok_or_else(|| "Missing RHS BV16 child on bridge probe".to_string())?;
+                let bv_ast = if c0.as_u64().is_none() { c0 } else { c1 };
+                parsed_fp16_bits.push(bv_ast);
                 p_cursor += 1;
             }
 
@@ -3251,6 +4098,15 @@ impl<'a> SmtContext<'a> {
                             .and_then(|a| a.as_u64())
                             .ok_or_else(|| format!("Missing bits for {name}"))?;
                         witness.insert(format!("bits({name})"), v as i64);
+                    }
+                    for (sname, bits16_ast) in fp16_sources.iter().zip(&parsed_fp16_bits) {
+                        if let Some(v16) = model.eval(bits16_ast, true).and_then(|a| a.as_u64()) {
+                            let base_sym = match sname.strip_suffix("_source") {
+                                Some(b) => b,
+                                None => sname,
+                            };
+                            witness.insert(format!("storage_bits({base_sym})"), v16 as i64);
+                        }
                     }
                     for (hname, h_ast) in hazard_names.iter().zip(&parsed_hazards) {
                         if model.eval(h_ast, true).and_then(|b| b.as_bool()) == Some(true) {
@@ -3690,23 +4546,23 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
             return v.clone();
         }
         let ast = BV::new_const(self.ctx, name, 64);
-        if name.starts_with("__f2i_") {
+        if is_opaque_sym_var(name) {
             if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
                 self.aux_assertions
                     .push(ast.bvsge(&BV::from_i64(self.ctx, lo as i64, 64)));
                 self.aux_assertions
                     .push(ast.bvsle(&BV::from_i64(self.ctx, hi as i64, 64)));
             } else {
-                self.aux_assertions.push(ast.bvsge(&BV::from_i64(
-                    self.ctx,
-                    implicit_int_domain(name).0,
-                    64,
-                )));
-                self.aux_assertions.push(ast.bvsle(&BV::from_i64(
-                    self.ctx,
-                    implicit_int_domain(name).1,
-                    64,
-                )));
+                let (ilo, ihi) = implicit_int_domain_i128(name);
+                if name.starts_with("__f2i_u64_") {
+                    self.aux_assertions
+                        .push(ast.bvule(&BV::from_u64(self.ctx, ihi as u64, 64)));
+                } else if ilo >= i128::from(i64::MIN) && ihi <= i128::from(i64::MAX) {
+                    self.aux_assertions
+                        .push(ast.bvsge(&BV::from_i64(self.ctx, ilo as i64, 64)));
+                    self.aux_assertions
+                        .push(ast.bvsle(&BV::from_i64(self.ctx, ihi as i64, 64)));
+                }
             }
         } else if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
             if lo >= BV_SAFE_LO && hi <= BV_SAFE_HI {
@@ -3779,7 +4635,7 @@ impl<'ctx, 'a> BvCompiler<'ctx, 'a> {
         let built = match expr {
             SymExpr::Const(v) => BV::from_i64(self.ctx, *v, 64),
             SymExpr::Var(n) => {
-                if n.starts_with("__f2i_") {
+                if is_opaque_sym_var(n) {
                     self.get_or_declare_var(n)
                 } else if let Some(se) = self.env.scalar_exprs.get(n) {
                     self.compile_sym(se)?
@@ -4109,19 +4965,16 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
             return v.clone();
         }
         let ast = Int::new_const(self.ctx, name);
-        if name.starts_with("__f2i_") {
-            if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
-                if let Ok(lo_a) = int_from_i128(self.ctx, lo) {
-                    self.aux_assertions.push(ast.ge(&lo_a));
-                }
-                if let Ok(hi_a) = int_from_i128(self.ctx, hi) {
-                    self.aux_assertions.push(ast.le(&hi_a));
-                }
-            } else {
-                self.aux_assertions
-                    .push(ast.ge(&Int::from_i64(self.ctx, implicit_int_domain(name).0)));
-                self.aux_assertions
-                    .push(ast.le(&Int::from_i64(self.ctx, implicit_int_domain(name).1)));
+        if is_opaque_sym_var(name) {
+            let (lo, hi) = match self.env.var_bounds.get(name).copied() {
+                Some(b) => b,
+                None => implicit_int_domain_i128(name),
+            };
+            if let Ok(lo_a) = int_from_i128(self.ctx, lo) {
+                self.aux_assertions.push(ast.ge(&lo_a));
+            }
+            if let Ok(hi_a) = int_from_i128(self.ctx, hi) {
+                self.aux_assertions.push(ast.le(&hi_a));
             }
         } else if let Some((lo, hi)) = self.env.var_bounds.get(name).copied() {
             if let Ok(lo_a) = int_from_i128(self.ctx, lo) {
@@ -4214,7 +5067,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                 }
             }
             if let SymExpr::Var(vn) = expr {
-                if !vn.starts_with("__f2i_") {
+                if !is_opaque_sym_var(vn) {
                     if let Some(se) = self.env.scalar_exprs.get(vn) {
                         expr = se;
                         depth += 1;
@@ -4721,7 +5574,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
                     .checked_mul(i128::from(*c))
                     .ok_or("Integer coefficient exceeds 128 bits")?;
             }
-            SymExpr::Var(vn) if !vn.starts_with("__f2i_") => {
+            SymExpr::Var(vn) if !is_opaque_sym_var(vn) => {
                 if let Some(se) = self.env.scalar_exprs.get(vn) {
                     return self.collect_mul_factors(se, scale, factors);
                 }
@@ -4785,7 +5638,7 @@ impl<'ctx, 'a> IntCompiler<'ctx, 'a> {
         let built = match expr {
             SymExpr::Const(v) => Int::from_i64(self.ctx, *v),
             SymExpr::Var(n) => {
-                if n.starts_with("__f2i_") {
+                if is_opaque_sym_var(n) {
                     self.get_or_declare_var(n)
                 } else if let Some(se) = self.env.scalar_exprs.get(n) {
                     self.compile_sym(se)?

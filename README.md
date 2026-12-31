@@ -22,15 +22,17 @@ Coding agents that write or optimize custom kernels typically validate candidate
 | Verdict | Exit Code | Meaning | Agent Action |
 | :--- | :---: | :--- | :--- |
 | `PROVED` | `0` | All modeled safety or equivalence obligations hold across the contract domain. | Proceed to hardware benchmarking or replay the exported `.smt2` proof script with `z3`. |
-| `REFUTED` | `1` | At least one obligation is violated on a valid contract input. | Inspect `findings[].rule_id` and `findings[].witness` (dimensions, block/thread indices, IEEE-754 input bit patterns) to repair the kernel. |
-| `UNKNOWN` | `2` | Analysis could not prove or refute an obligation (e.g., unbound scalar, unsupported IR op, or solver resource limit). | Inspect diagnostics to tighten the contract or fall back to targeted runtime testing. |
+| `REFUTED` | `1` | At least one obligation is violated on a valid contract input (`findings[].status == "violated"`). | Inspect `findings[].rule_id`, `locations` (IR line/col + source/inline stack), `contract_fields`, `witness`, and `storage_inputs` to repair the kernel. |
+| `UNKNOWN` | `2` | No violation was confirmed, and at least one obligation remained unresolved (`findings[].status == "inconclusive"`). | Inspect `findings[].locations` and `contract_fields` to tighten the contract or fall back to targeted runtime testing. |
 
 ## Features
 
 - **Memory Safety and Launch ABI Verification**: Checks global memory and on-chip SRAM bounds (including hardware DMA alignment granularities and system-reserved SRAM ranges), cross-block physical write races, output write coverage, and host launch-grid integer bit-width limits.
 - **Multi-Engine and Asynchronous Synchronization Verification**: Models CUDA SIMT barriers, `cp.async` commit/wait groups, Hopper/Blackwell `mbarrier` transaction-byte phases, `wgmma`, Tensor Memory (`tcgen05`) lifecycles, and cluster barriers, as well as Ascend DaVinci 7-pipe (`PIPE_S`, `PIPE_V`, `PIPE_M`, `PIPE_MTE1/2/3`, `PIPE_FIX`) event conservation, hardware semaphore capacities, reserved `SyncAll` flags, and scalar-DMA cache coherence.
-- **Fixed-Width Integer and IEEE-754 Floating-Point Reasoning**: Checks fixed-width integer overflow and division by zero using `QF_BV` and linear/nonlinear integer arithmetic; combines an outward-rounded IEEE-754 interval domain with bit-exact `QF_FP` solving to check `NaN`, `±Inf`, zero division, and `fp16`/`bf16` conversions.
-- **Bilateral Equivalence Checking (`verify-equiv`)**: Compares a baseline kernel IR against an optimized candidate IR under the same contract, reporting either observational equivalence (`PROVED`), well-definedness or output separation with a concrete input witness (`REFUTED`), or inconclusive status (`UNKNOWN`).
+- **Fixed-Width Integer and IEEE-754 Floating-Point Reasoning**: Checks fixed-width integer overflow and division by zero using `QF_BV` and linear/nonlinear integer arithmetic; combines an outward-rounded IEEE-754 interval domain with bit-exact `QF_FP` / `QF_FPBV` solving (including `fptosi`/`fptoui` and `cmpf` preimage refinement over stored `bf16`/`fp16`/`f32` tensor inputs) to check `NaN`, `±Inf`, zero division, and narrowing conversions.
+- **Structured Source-Mapped Diagnostics and Artifact Provenance**: Emits SHA-256 artifact digests (`artifacts`), per-finding `status` (`"violated"` vs. `"inconclusive"`), 1-based IR line/column coordinates with source-file and multi-frame inline stacks (`locations`), implicated contract paths (`contract_fields`), and stored raw bit/byte input witnesses (`storage_inputs`).
+- **Launch Trace Recording and Point-Contract Binding (`bind-launch` & `kverify.recorder`)**: Records real PyTorch and Triton kernel launches (`LaunchTraceRecorder`) with compiler `provenance` and `observed_launches`, binding observed calls to single-point contracts while enforcing `build_id` consistency, rejecting writable storage alias collisions, and keeping observed runtime values isolated from symbolic domain bounds.
+- **Bilateral Equivalence Checking (`verify-equiv`)**: Compares a baseline kernel IR against an optimized candidate IR under the same contract—exact IEEE-754 comparison by default, or optional directed-rounding per-output `output_tolerances` (`atol`, `rtol`, `symmetric`)—reporting observational equivalence (`PROVED`), concrete separation (`REFUTED`), or inconclusive status (`UNKNOWN`).
 - **Boundary Shape Synthesis (`synthesize-shapes`)**: Extracts boundary dimension tuples (tail-block remainders, loop trip thresholds, alignment boundaries) from kernel control flow and memory expressions to augment hardware test suites.
 - **Standalone SMT-LIB2 Proof Certificates (`--dump-smt2`)**: Exports self-contained SMT-LIB2 query scripts and a numbered obligation manifest where every recorded proof obligation corresponds to an executable `(check-sat)` query (`unsat` for discharged safety, inductive-invariant, numerical, and equivalence obligations; pinned `sat` models for refutations) independently verifiable by external SMT solvers such as `z3`; frontend IR lifting and declarative hardware-intrinsic range specifications define the modeling boundary.
 
@@ -48,7 +50,8 @@ Coding agents that write or optimize custom kernels typically validate candidate
 
 ### Production Evaluation Summary
 
-- **Large-Scale Huawei Ascend 910B3 Audit (`463` compiled HIVM MLIR kernels / `926` contract-interval tasks)**: Across [`vllm-ascend`](https://github.com/vllm-project/vllm-ascend), [`sgl-kernel-npu`](https://github.com/sgl-project/sgl-kernel-npu), and [`Liger-Kernel`](https://github.com/linkedin/Liger-Kernel), `kverify` completed all `926` verification tasks (`Sub2G` and `Full64G` domains) in **`42.87 s`** on 6 CPU workers, achieving a **`920 / 926 = 99.35%`** deterministic decidability rate (fraction of tasks terminating in `PROVED` or `REFUTED` rather than `UNKNOWN`, with a median latency of **`237 ms`** per task).
+- **Fixed-Corpus Reproducibility and `v0.1.2 → v0.1.3` Transition Audit (`1,047` verification tasks / `973` distinct input tuples across CUDA PTX, CANN HIVM MLIR, and BiSheng LLVM IR)**: `kverify v0.1.3` achieves `104 PROVED` (`101` distinct), `810 REFUTED` (`745` distinct), `130 UNKNOWN` (`124` distinct), and `3 INPUT_ERROR` on intentionally malformed inputs, with **`0` regressions** from `v0.1.2` (`96 / 96 PROVED → PROVED`, `773 / 773 REFUTED → REFUTED`, `8 UNKNOWN → PROVED`, `37 UNKNOWN → REFUTED`). Plain and `--dump-smt2` runs agree identically across all `1,047` tasks (`2,094` CLI invocations), and all `1,044` exported SMT-LIB2 transcripts (`221,476` `(check-sat)` queries per solver; `442,952` total queries) replay with zero discrepancies across both Z3 `4.13.3` and Z3 `5.4.1`.
+- **Large-Scale Huawei Ascend 910B3 Audit (`463` compiled HIVM MLIR kernels / `926` contract-interval tasks)**: Across [`vllm-ascend`](https://github.com/vllm-project/vllm-ascend), [`sgl-kernel-npu`](https://github.com/sgl-project/sgl-kernel-npu), and [`Liger-Kernel`](https://github.com/linkedin/Liger-Kernel), `kverify` audited `917` compiled kernel-contract tasks (`Sub2G` and `Full64G` domains, plus `9` upstream `bishengir-compile` compiler-crash tasks), resolving **`810 / 917 = 88.33%`** of compiled tasks to sound `PROVED` (`58`) or bit-exact `REFUTED` (`752`) verdicts under deterministic solver resource-step budgets while isolating `107` fail-closed `UNKNOWN` tasks (split-file cross-core peer signals, data-dependent reduction orders, and transcendental index preimages).
 - **Production Operator & Compiler Defects Found**: Surfaced previously unreported defects across production Ascend inference kernels and the Huawei `triton-ascend` / `bishengir-compile` compiler backend, including varlen cross-request state corruption and recurrence resets ([`sgl-kernel-npu#1375`](https://github.com/sgl-project/sgl-kernel-npu/pull/1375)), missing `DataCacheCleanAndInvalid` (`dcci`) scalar D-Cache flushes before cross-core barriers and DMA reads ([`sgl-kernel-npu#1376`](https://github.com/sgl-project/sgl-kernel-npu/pull/1376)), unmasked speculative-decoding out-of-bounds reads ([`vllm-ascend#29164`](https://github.com/vllm-project/vllm-ascend/pull/29164)), zero-batch LoRA host division-by-zero crashes ([`vllm-ascend#29163`](https://github.com/vllm-project/vllm-ascend/pull/29163)), `>4 GiB` paged KV-cache `int32` index overflows, and compiler backend miscompilations (`SyncAll` reserved-flag `[11, 13]` collisions, missing compiler-inserted `dcci`, static UB allocation into system-reserved SRAM, and 9 compiler assertion crashes; [`triton-ascend#4132`](https://github.com/triton-lang/triton-ascend/issues/4132)).
 
 ## Installation
@@ -154,6 +157,33 @@ kverify synthesize-shapes \
   --contract corpus/cann91_bishengir/matmul_hivm.contract.json \
   --arch ascend_dav_c220 \
   --out-shapes shapes.json
+```
+
+### 5. Record a Runtime Launch and Bind a Point Contract
+
+```python
+from kverify import LaunchTraceRecorder
+
+recorder = LaunchTraceRecorder(
+    compiler="triton-ascend",
+    compiler_version="3.2.0",
+    target_arch="ascend_dav_c220_hivm",
+    ir_format="hivm_mlir",
+    ir_sha256="<64-hex-sha256>",
+    build_id="build-001",
+    specialization_constants={"BLOCK_SIZE": 128},
+)
+recorder.record_call(
+    grid=(16, 1, 1),
+    block=(1, 1, 1),
+    tensors={"x_ptr": tensor_x, "out_ptr": tensor_out},
+    scalars={"n_elements": 2048},
+)
+recorder.write_json("launch_trace.json")
+```
+
+```bash
+kverify bind-launch launch_trace.json --out-contract point.contract.json
 ```
 
 ## Supported Targets

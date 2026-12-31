@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiBindingMode, AbiIntType, KernelContract};
-use kverify_core::report::AbiParamBinding;
+use kverify_core::report::{AbiParamBinding, IrSiteRecord, SourceLocation};
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, LaunchRequirements, MemKind, PhiNode, PtrInfo,
-    StructuredLoopHint, SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, IrLocationTable, LaunchRequirements, MemKind,
+    PhiNode, PtrInfo, StructuredLoopHint, SyncKind, Terminator,
 };
 use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, ReduceTopology, SymExpr, ValueExpr};
 
@@ -242,6 +242,48 @@ fn parse_narrow_mlir_int_bits(ty: &str) -> Option<u32> {
     }
 }
 
+fn clean_mlir_ty_token(s: &str) -> &str {
+    s.trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .split(|c: char| c.is_ascii_whitespace() || c == '{')
+        .next()
+        .map_or("", |v| v)
+}
+
+fn parse_mlir_f2i_tag(mnem: &str, sig: &str) -> Option<&'static str> {
+    let (raw_from, raw_to) = sig.split_once(" to ").or_else(|| sig.split_once("->"))?;
+    let from_ty = clean_mlir_ty_token(raw_from);
+    let to_ty = clean_mlir_ty_token(raw_to);
+    if !matches!(from_ty, "f32" | "f16" | "bf16") {
+        return None;
+    }
+    match (mnem, to_ty) {
+        ("arith.fptosi", "i32") => Some("__f2i_s32_rzi_false"),
+        ("arith.fptoui", "i32") => Some("__f2i_u32_rzi_false"),
+        ("arith.fptosi", "i64" | "index") => Some("__f2i_s64_rzi_false"),
+        ("arith.fptoui", "i64" | "index") => Some("__f2i_u64_rzi_false"),
+        _ => None,
+    }
+}
+
+fn sram_opaque_int_tag(elem_bytes: i64, dtype: &str) -> &'static str {
+    if dtype == "i1" {
+        return "u1";
+    }
+    let unsigned = dtype.starts_with('u');
+    match (elem_bytes, unsigned) {
+        (1, true) => "u8",
+        (1, false) => "s8",
+        (2, true) => "u16",
+        (2, false) => "s16",
+        (4, true) => "u32",
+        (4, false) => "s32",
+        (_, true) => "u64",
+        (_, false) => "s64",
+    }
+}
+
 struct MlirCfgBuilder<'a> {
     contract: &'a KernelContract,
     arch: &'a HardwareSpec,
@@ -258,11 +300,16 @@ struct MlirCfgBuilder<'a> {
     exp_shift23_set: BTreeSet<String>,
     narrow_int_env: BTreeMap<String, (SymExpr, u32, String)>,
     ub_origin: BTreeMap<(String, SymExpr), (String, SymExpr)>,
+    sram_scalar_env:
+        BTreeMap<(BlockId, String, i64, i64), (SymExpr, Option<BoolExpr>, Vec<String>)>,
     mem_env: BTreeMap<String, MemRefDesc>,
     abi_bindings: Vec<AbiParamBinding>,
     dcci_active: bool,
     is_part_of_mix: bool,
     op_counter: usize,
+    loc_table: IrLocationTable,
+    stamped_counts: Vec<usize>,
+    active_site: Option<IrSiteRecord>,
 }
 
 impl<'a> MlirCfgBuilder<'a> {
@@ -292,12 +339,117 @@ impl<'a> MlirCfgBuilder<'a> {
             exp_shift23_set: BTreeSet::new(),
             narrow_int_env: BTreeMap::new(),
             ub_origin: BTreeMap::new(),
+            sram_scalar_env: BTreeMap::new(),
             mem_env: BTreeMap::new(),
             abi_bindings: Vec::new(),
             dcci_active: false,
             is_part_of_mix: false,
             op_counter: 0,
+            loc_table: IrLocationTable::empty(),
+            stamped_counts: vec![0],
+            active_site: None,
         }
+    }
+
+    fn invalidate_sram_write(
+        &mut self,
+        space: &str,
+        buffer: &str,
+        byte_offset: &SymExpr,
+        byte_len: &SymExpr,
+    ) {
+        if space == "gm" {
+            return;
+        }
+        let cur_bb = self.cur_bb;
+        if let (Some(w_lo), Some(w_len)) = (byte_offset.eval_const_i64(), byte_len.eval_const_i64())
+        {
+            let w_hi = w_lo.saturating_add(w_len.max(0));
+            self.sram_scalar_env.retain(|(bb, buf, s_lo, s_len), _| {
+                if *bb != cur_bb || buf != buffer {
+                    return true;
+                }
+                let s_hi = s_lo.saturating_add(*s_len);
+                w_hi <= *s_lo || s_hi <= w_lo
+            });
+        } else {
+            self.sram_scalar_env
+                .retain(|(bb, buf, _, _), _| *bb != cur_bb || buf != buffer);
+        }
+    }
+
+    fn resolve_sram_or_scalar_int(
+        &self,
+        tok: &str,
+        expected_elem_bytes: Option<i64>,
+    ) -> Option<(SymExpr, Option<BoolExpr>, Vec<String>)> {
+        let clean = tok.trim();
+        if let Some(imv) = self.mem_env.get(clean) {
+            if imv.space == "gm" {
+                return None;
+            }
+            if let Some(exp_eb) = expected_elem_bytes {
+                if imv.elem_bytes != exp_eb {
+                    return None;
+                }
+            }
+            let c_off = imv.byte_offset.eval_const_i64()?;
+            return self
+                .sram_scalar_env
+                .get(&(self.cur_bb, imv.buffer.clone(), c_off, imv.elem_bytes))
+                .cloned();
+        }
+        if let Some(&cv) = self.const_env.get(clean) {
+            return Some((SymExpr::Const(cv), Some(BoolExpr::Lit(cv != 0)), Vec::new()));
+        }
+        if clean == "true" {
+            return Some((SymExpr::Const(1), Some(BoolExpr::Lit(true)), Vec::new()));
+        }
+        if clean == "false" {
+            return Some((SymExpr::Const(0), Some(BoolExpr::Lit(false)), Vec::new()));
+        }
+        if clean.starts_with('%') && !self.fp_const_env.contains_key(clean) {
+            if self.bool_ssa_set.contains(clean) {
+                let bv = BoolExpr::Var(clean.to_string());
+                return Some((
+                    SymExpr::Ite {
+                        cond: Box::new(bv.clone()),
+                        then_val: Box::new(SymExpr::Const(1)),
+                        else_val: Box::new(SymExpr::Const(0)),
+                    },
+                    Some(bv),
+                    vec![clean.to_string()],
+                ));
+            }
+            let mut u = Vec::new();
+            let se = self.sym_tok(clean, &mut u);
+            return Some((se, None, u));
+        }
+        None
+    }
+
+    fn flush_active_site(&mut self) {
+        while self.stamped_counts.len() < self.blocks.len() {
+            self.stamped_counts.push(0);
+        }
+        if let Some(ref site) = self.active_site {
+            for (bb_idx, blk) in self.blocks.iter().enumerate() {
+                let start = self.stamped_counts[bb_idx];
+                if start < blk.insts.len() {
+                    self.loc_table.register_insts(&blk.insts[start..], site);
+                }
+                self.stamped_counts[bb_idx] = blk.insts.len();
+            }
+        } else {
+            for (bb_idx, blk) in self.blocks.iter().enumerate() {
+                self.stamped_counts[bb_idx] = blk.insts.len();
+            }
+        }
+    }
+
+    fn set_active_site(&mut self, site: Option<IrSiteRecord>) {
+        self.flush_active_site();
+        self.active_site = site;
     }
 
     fn new_block(&mut self, label_prefix: &str) -> BlockId {
@@ -311,6 +463,7 @@ impl<'a> MlirCfgBuilder<'a> {
             preds: Vec::new(),
             succs: Vec::new(),
         });
+        self.stamped_counts.push(0);
         id
     }
 
@@ -807,11 +960,30 @@ impl<'a> MlirCfgBuilder<'a> {
         let gran = self.arch.dma_min_granularity_bytes;
         let (s_lo, s_len, s_guard) = self.effective_mem_footprint(sv);
         let (d_lo, d_len, d_guard) = self.effective_mem_footprint(dv);
+        self.invalidate_sram_write(&dv.space, &dv.buffer, &d_lo, &d_len);
         if sv.space == "gm" && dv.space != "gm" {
             self.ub_origin.insert(
                 (dv.buffer.clone(), dv.byte_offset.clone()),
                 (sv.buffer.clone(), sv.byte_offset.clone()),
             );
+        } else if sv.space != "gm" && dv.space != "gm" {
+            if let (Some(s_off), Some(d_off)) = (
+                sv.byte_offset.eval_const_i64(),
+                dv.byte_offset.eval_const_i64(),
+            ) {
+                if sv.byte_len == SymExpr::Const(sv.elem_bytes) && sv.elem_bytes == dv.elem_bytes {
+                    if let Some(entry) = self
+                        .sram_scalar_env
+                        .get(&(self.cur_bb, sv.buffer.clone(), s_off, sv.elem_bytes))
+                        .cloned()
+                    {
+                        self.sram_scalar_env.insert(
+                            (self.cur_bb, dv.buffer.clone(), d_off, dv.elem_bytes),
+                            entry,
+                        );
+                    }
+                }
+            }
         }
         let is_subgran_static_load = matches!(s_len, SymExpr::Const(b) if b > 0 && b < gran);
         let is_subgran_static_store = matches!(d_len, SymExpr::Const(b) if b > 0 && b < gran);
@@ -1140,6 +1312,151 @@ impl<'a> MlirCfgBuilder<'a> {
             };
             let short_tag = op_name.split('.').last().map_or("vop", |v| v).to_string();
             let out_is_int = is_mlir_int_dtype(&ov.elem_dtype);
+            let mut next_sram_scalar: Option<(i64, (SymExpr, Option<BoolExpr>, Vec<String>))> =
+                None;
+            if ov.space != "gm" && out_is_int && ov.byte_len == SymExpr::Const(ov.elem_bytes) {
+                if let Some(out_off) = ov.byte_offset.eval_const_i64() {
+                    if short_tag == "vsel" && in_regs.len() >= 3 {
+                        if let (
+                            Some((c_sym, c_bopt, c_u)),
+                            Some((t_sym, t_bopt, t_u)),
+                            Some((e_sym, e_bopt, e_u)),
+                        ) = (
+                            self.resolve_sram_or_scalar_int(&in_regs[0], None),
+                            self.resolve_sram_or_scalar_int(&in_regs[1], Some(ov.elem_bytes)),
+                            self.resolve_sram_or_scalar_int(&in_regs[2], Some(ov.elem_bytes)),
+                        ) {
+                            let cond_b = match c_bopt {
+                                Some(b) => b,
+                                None => BoolExpr::Cmp {
+                                    op: CmpOp::Ne,
+                                    lhs: Box::new(c_sym),
+                                    rhs: Box::new(SymExpr::Const(0)),
+                                },
+                            };
+                            let mut merged_u = c_u;
+                            for u in t_u.into_iter().chain(e_u) {
+                                if !merged_u.contains(&u) {
+                                    merged_u.push(u);
+                                }
+                            }
+                            let out_sym = SymExpr::Ite {
+                                cond: Box::new(cond_b.clone()),
+                                then_val: Box::new(t_sym.clone()),
+                                else_val: Box::new(e_sym.clone()),
+                            };
+                            let out_b = if ov.elem_dtype == "i1" {
+                                let tb = match t_bopt {
+                                    Some(b) => b,
+                                    None => BoolExpr::Cmp {
+                                        op: CmpOp::Ne,
+                                        lhs: Box::new(t_sym),
+                                        rhs: Box::new(SymExpr::Const(0)),
+                                    },
+                                };
+                                let eb = match e_bopt {
+                                    Some(b) => b,
+                                    None => BoolExpr::Cmp {
+                                        op: CmpOp::Ne,
+                                        lhs: Box::new(e_sym),
+                                        rhs: Box::new(SymExpr::Const(0)),
+                                    },
+                                };
+                                Some(BoolExpr::or(
+                                    BoolExpr::and(cond_b.clone(), tb),
+                                    BoolExpr::and(BoolExpr::not(cond_b), eb),
+                                ))
+                            } else {
+                                None
+                            };
+                            next_sram_scalar = Some((out_off, (out_sym, out_b, merged_u)));
+                        }
+                    } else if short_tag == "vbrc"
+                        && in_regs.len() == 1
+                        && !self.mem_env.contains_key(&in_regs[0])
+                    {
+                        if let Some(entry) =
+                            self.resolve_sram_or_scalar_int(&in_regs[0], Some(ov.elem_bytes))
+                        {
+                            next_sram_scalar = Some((out_off, entry));
+                        }
+                    } else if short_tag == "vnot" && in_regs.len() == 1 && ov.elem_dtype == "i1" {
+                        if let Some((in_s, in_bopt, in_u)) =
+                            self.resolve_sram_or_scalar_int(&in_regs[0], Some(ov.elem_bytes))
+                        {
+                            let ib = match in_bopt {
+                                Some(b) => b,
+                                None => BoolExpr::Cmp {
+                                    op: CmpOp::Ne,
+                                    lhs: Box::new(in_s),
+                                    rhs: Box::new(SymExpr::Const(0)),
+                                },
+                            };
+                            let nb = BoolExpr::not(ib);
+                            let ns = SymExpr::Ite {
+                                cond: Box::new(nb.clone()),
+                                then_val: Box::new(SymExpr::Const(1)),
+                                else_val: Box::new(SymExpr::Const(0)),
+                            };
+                            next_sram_scalar = Some((out_off, (ns, Some(nb), in_u)));
+                        }
+                    } else if short_tag == "vcast" && in_regs.len() == 1 {
+                        if let Some(imv) = self.mem_env.get(&in_regs[0]) {
+                            if is_mlir_int_dtype(&imv.elem_dtype) {
+                                if let Some((in_sym, _, in_u)) =
+                                    self.resolve_sram_or_scalar_int(&in_regs[0], None)
+                                {
+                                    let in_bits = if imv.elem_dtype == "i1" {
+                                        1u32
+                                    } else {
+                                        (imv.elem_bytes * 8) as u32
+                                    };
+                                    let out_bits = if ov.elem_dtype == "i1" {
+                                        1u32
+                                    } else {
+                                        (ov.elem_bytes * 8) as u32
+                                    };
+                                    let casted = if out_bits < in_bits {
+                                        SymExpr::TruncBits {
+                                            expr: Box::new(in_sym),
+                                            bits: out_bits,
+                                        }
+                                    } else if imv.elem_dtype == "i1"
+                                        || imv.elem_dtype.starts_with('u')
+                                    {
+                                        SymExpr::ZeroExt {
+                                            expr: Box::new(in_sym),
+                                            bits: in_bits,
+                                        }
+                                    } else {
+                                        SymExpr::SignExt {
+                                            expr: Box::new(in_sym),
+                                            bits: in_bits,
+                                        }
+                                    };
+                                    let cb = if ov.elem_dtype == "i1" {
+                                        Some(BoolExpr::Cmp {
+                                            op: CmpOp::Ne,
+                                            lhs: Box::new(casted.clone()),
+                                            rhs: Box::new(SymExpr::Const(0)),
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    next_sram_scalar = Some((out_off, (casted, cb, in_u)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.invalidate_sram_write(&ov.space, &ov.buffer, &ov.byte_offset, &ov.byte_len);
+            if let Some((out_off, entry)) = next_sram_scalar {
+                self.sram_scalar_env.insert(
+                    (self.cur_bb, ov.buffer.clone(), out_off, ov.elem_bytes),
+                    entry,
+                );
+            }
             let any_in_is_int = in_regs
                 .iter()
                 .filter_map(|ir| self.mem_env.get(ir))
@@ -1233,6 +1550,7 @@ impl<'a> MlirCfgBuilder<'a> {
     }
 
     fn finish(mut self) -> CfgProgram {
+        self.flush_active_site();
         let mut prog = CfgProgram {
             name: self.kernel_name,
             frontend: "hivm_mlir".to_string(),
@@ -1246,6 +1564,7 @@ impl<'a> MlirCfgBuilder<'a> {
             structured_loops: self.structured_loops,
             abi_bindings: self.abi_bindings,
             launch_reqs: LaunchRequirements::empty(),
+            locations: self.loc_table,
         };
         prog.recompute_cfg_edges();
         prog
@@ -1254,6 +1573,7 @@ impl<'a> MlirCfgBuilder<'a> {
 
 #[derive(Debug, Clone)]
 struct GenericOp {
+    start_byte: usize,
     results: Vec<String>,
     name: String,
     operands: Vec<String>,
@@ -1272,6 +1592,7 @@ struct GenericBlock {
 struct GenericParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    base_offset: usize,
 }
 
 impl<'a> GenericParser<'a> {
@@ -1290,13 +1611,18 @@ impl<'a> GenericParser<'a> {
         }
     }
 
-    fn read_balanced(&mut self, open: u8, close: u8) -> Result<String, String> {
+    fn read_balanced_with_offset(
+        &mut self,
+        open: u8,
+        close: u8,
+    ) -> Result<(usize, String), String> {
         self.skip_ws();
         if self.pos >= self.bytes.len() || self.bytes[self.pos] != open {
             return Err(format!("Expected '{}' at {}", open as char, self.pos));
         }
         self.pos += 1;
         let start = self.pos;
+        let abs_start = self.base_offset + start;
         let mut depth = 1i32;
         let mut in_str = false;
         while self.pos < self.bytes.len() {
@@ -1322,13 +1648,17 @@ impl<'a> GenericParser<'a> {
                             .map_err(|_| "Bad UTF-8".to_string())?
                             .to_string();
                         self.pos += 1;
-                        return Ok(out);
+                        return Ok((abs_start, out));
                     }
                 }
                 self.pos += 1;
             }
         }
         Err("Unbalanced delimiter in generic MLIR".to_string())
+    }
+
+    fn read_balanced(&mut self, open: u8, close: u8) -> Result<String, String> {
+        self.read_balanced_with_offset(open, close).map(|(_, s)| s)
     }
 
     fn read_quoted(&mut self) -> Result<String, String> {
@@ -1429,6 +1759,7 @@ impl<'a> GenericParser<'a> {
 
     fn parse_op(&mut self) -> Result<GenericOp, String> {
         self.skip_ws();
+        let op_start_byte = self.base_offset + self.pos;
         let mut results = Vec::new();
         if self.peek() == Some(b'%') {
             let start = self.pos;
@@ -1469,16 +1800,18 @@ impl<'a> GenericParser<'a> {
 
         let mut regions = Vec::new();
         if self.peek() == Some(b'(') {
-            let reg_blob = self.read_balanced(b'(', b')')?;
+            let (reg_off, reg_blob) = self.read_balanced_with_offset(b'(', b')')?;
             let mut sub = GenericParser {
                 bytes: reg_blob.as_bytes(),
                 pos: 0,
+                base_offset: reg_off,
             };
             while sub.peek() == Some(b'{') {
-                let blk_blob = sub.read_balanced(b'{', b'}')?;
+                let (blk_off, blk_blob) = sub.read_balanced_with_offset(b'{', b'}')?;
                 let mut b_sub = GenericParser {
                     bytes: blk_blob.as_bytes(),
                     pos: 0,
+                    base_offset: blk_off,
                 };
                 regions.push(b_sub.parse_region_block()?);
                 if sub.peek() == Some(b',') {
@@ -1494,6 +1827,7 @@ impl<'a> GenericParser<'a> {
         let sig_raw = self.read_type_signature()?;
 
         Ok(GenericOp {
+            start_byte: op_start_byte,
             results,
             name,
             operands,
@@ -1601,13 +1935,44 @@ fn extract_event_id(blob: &str) -> Result<i64, String> {
     s.parse().map_err(|_| format!("Invalid MLIR EVENT_ID{s}"))
 }
 
-fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), String> {
+fn byte_offset_to_line_col(line_starts: &[usize], offset: usize) -> (usize, usize) {
+    let idx = line_starts
+        .partition_point(|&s| s <= offset)
+        .saturating_sub(1);
+    let start = line_starts[idx];
+    (idx + 1, offset.saturating_sub(start) + 1)
+}
+
+fn lower_generic_op(
+    op: &GenericOp,
+    line_starts: &[usize],
+    b: &mut MlirCfgBuilder<'_>,
+) -> Result<(), String> {
+    let (ir_line, ir_col) = byte_offset_to_line_col(line_starts, op.start_byte);
+    let saved_site = b.active_site.clone();
+    b.set_active_site(Some(IrSiteRecord {
+        ir_line,
+        ir_col: Some(ir_col),
+        opcode: op.name.clone(),
+        source: None,
+        inlined_at: Vec::new(),
+    }));
+    let res = lower_generic_op_inner(op, line_starts, b);
+    b.set_active_site(saved_site);
+    res
+}
+
+fn lower_generic_op_inner(
+    op: &GenericOp,
+    line_starts: &[usize],
+    b: &mut MlirCfgBuilder<'_>,
+) -> Result<(), String> {
     let meta = format!("{} {} {}", op.props_raw, op.attrs_raw, op.sig_raw);
     match op.name.as_str() {
         "builtin.module" => {
             for reg in &op.regions {
                 for child in &reg.ops {
-                    lower_generic_op(child, b)?;
+                    lower_generic_op(child, line_starts, b)?;
                 }
             }
         }
@@ -1619,7 +1984,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
             if let Some(reg) = op.regions.first() {
                 b.bind_func_arguments(&reg.args)?;
                 for child in &reg.ops {
-                    lower_generic_op(child, b)?;
+                    lower_generic_op(child, line_starts, b)?;
                 }
             }
         }
@@ -1756,8 +2121,47 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     .filter(|s| s.starts_with('%'))
                     .cloned()
                     .collect();
+                let pred_opt = op
+                    .props_raw
+                    .split(',')
+                    .chain(op.attrs_raw.split(','))
+                    .filter_map(|part| part.split_once('='))
+                    .find(|(key, _)| key.trim() == "predicate")
+                    .and_then(|(_, value)| value.split(':').next()?.trim().parse::<u8>().ok())
+                    .and_then(|id| match id {
+                        0 => Some("false"),
+                        1 => Some("oeq"),
+                        2 => Some("ogt"),
+                        3 => Some("oge"),
+                        4 => Some("olt"),
+                        5 => Some("ole"),
+                        6 => Some("one"),
+                        7 => Some("ord"),
+                        8 => Some("ueq"),
+                        9 => Some("ugt"),
+                        10 => Some("uge"),
+                        11 => Some("ult"),
+                        12 => Some("ule"),
+                        13 => Some("une"),
+                        14 => Some("uno"),
+                        15 => Some("true"),
+                        _ => None,
+                    });
+                let sym_name = match (pred_opt, op.operands.len()) {
+                    (Some(pname), 2) => format!(
+                        "__f2i_cmpf_{pname}:{}:{}:{dst}",
+                        op.operands[0], op.operands[1]
+                    ),
+                    (None, 3) => format!(
+                        "__f2i_cmpf_{}:{}:{}:{dst}",
+                        op.operands[0].trim(),
+                        op.operands[1].trim(),
+                        op.operands[2].trim()
+                    ),
+                    _ => format!("__f2i_cmpf_{}", dst.trim_start_matches('%')),
+                };
                 b.bool_ssa_set.insert(dst.clone());
-                let fp_sym = SymExpr::Var(format!("__f2i_cmpf_{}", dst.trim_start_matches('%')));
+                let fp_sym = SymExpr::Var(sym_name);
                 b.emit(CfgInst::AssignBool {
                     dst: dst.clone(),
                     expr: BoolExpr::Cmp {
@@ -1846,7 +2250,10 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 } else {
                     b.emit(CfgInst::AssignSym {
                         dst: dst.clone(),
-                        expr: SymExpr::Var(format!("__f2i_bc_{}", dst.trim_start_matches('%'))),
+                        expr: SymExpr::Var(format!(
+                            "__bitcast_int_{}",
+                            dst.trim_start_matches('%')
+                        )),
                         uses,
                     });
                 }
@@ -1856,9 +2263,33 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 });
             }
         }
+        "arith.fptosi" | "arith.fptoui" => {
+            let uses: Vec<String> = op
+                .operands
+                .iter()
+                .filter(|s| s.starts_with('%'))
+                .cloned()
+                .collect();
+            if let (Some(dst), Some(src), Some(prefix)) = (
+                op.results.first(),
+                op.operands.first(),
+                parse_mlir_f2i_tag(&op.name, &op.sig_raw),
+            ) {
+                b.emit(CfgInst::AssignSym {
+                    dst: dst.clone(),
+                    expr: SymExpr::Var(format!("{prefix}:{}:{dst}", src.trim())),
+                    uses,
+                });
+            } else {
+                b.emit(CfgInst::OpaqueCompute {
+                    dst: op.results.first().cloned(),
+                    mnemonic: op.name.clone(),
+                    uses,
+                });
+            }
+        }
         "arith.addf" | "arith.subf" | "arith.mulf" | "arith.divf" | "arith.sitofp"
-        | "arith.uitofp" | "arith.fptosi" | "arith.fptoui" | "arith.extf" | "arith.truncf"
-        | "math.exp" | "math.exp2" => {
+        | "arith.uitofp" | "arith.extf" | "arith.truncf" | "math.exp" | "math.exp2" => {
             let uses: Vec<String> = op
                 .operands
                 .iter()
@@ -2304,7 +2735,7 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                     let start_blk_idx = hdr_bb;
                     b.active_loop_stack.push((hdr_bb, iv_name.clone()));
                     for child in &reg.ops {
-                        lower_generic_op(child, b)?;
+                        lower_generic_op(child, line_starts, b)?;
                     }
                     let _ = b.active_loop_stack.pop();
                     let latch_bb = b.cur_bb;
@@ -2346,14 +2777,14 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
                 b.cur_bb = then_bb;
                 if let Some(r0) = op.regions.first() {
                     for child in &r0.ops {
-                        lower_generic_op(child, b)?;
+                        lower_generic_op(child, line_starts, b)?;
                     }
                 }
                 b.blocks[b.cur_bb].term = Terminator::Jump(merge_bb);
                 if has_else {
                     b.cur_bb = else_bb;
                     for child in &op.regions[1].ops {
-                        lower_generic_op(child, b)?;
+                        lower_generic_op(child, line_starts, b)?;
                     }
                     b.blocks[b.cur_bb].term = Terminator::Jump(merge_bb);
                 }
@@ -2383,16 +2814,19 @@ fn lower_generic_op(op: &GenericOp, b: &mut MlirCfgBuilder<'_>) -> Result<(), St
 
 fn parse_generic_mlir_to_cfg(
     cleaned: &str,
+    lead_offset: usize,
+    line_starts: &[usize],
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> Result<CfgProgram, String> {
     let mut parser = GenericParser {
         bytes: cleaned.as_bytes(),
         pos: 0,
+        base_offset: lead_offset,
     };
     let root_op = parser.parse_op()?;
     let mut builder = MlirCfgBuilder::new(contract, arch);
-    lower_generic_op(&root_op, &mut builder)?;
+    lower_generic_op(&root_op, line_starts, &mut builder)?;
     Ok(builder.finish())
 }
 
@@ -2478,45 +2912,211 @@ fn line_brace_delta(ln: &str) -> i32 {
     delta
 }
 
-fn join_pretty_mlir_lines(cleaned: &str, target_kernel: &str) -> Vec<String> {
-    let raw_lines: Vec<String> = cleaned
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && !is_compiler_diagnostic_line(l))
-        .collect();
-    let mut merged = Vec::new();
+#[derive(Debug, Clone)]
+enum MlirLocDef {
+    File(SourceLocation),
+    Callsite { callee: String, caller: String },
+}
+
+fn parse_mlir_inline_file_loc(spec: &str) -> Option<SourceLocation> {
+    let inner = spec.trim().strip_prefix("loc(")?.strip_suffix(')')?.trim();
+    if !inner.starts_with('"') {
+        return None;
+    }
+    let bytes = inner.as_bytes();
+    let mut idx = 1usize;
+    let mut path = String::new();
+    let mut closed = false;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            path.push(bytes[idx + 1] as char);
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'"' {
+            idx += 1;
+            closed = true;
+            break;
+        }
+        path.push(bytes[idx] as char);
+        idx += 1;
+    }
+    if !closed {
+        return None;
+    }
+    let tail = inner[idx..].trim().strip_prefix(':')?;
+    let mut parts = tail.split(':');
+    let line = parts.next()?.trim().parse::<u32>().ok()?;
+    let col_raw = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+    let col = match col_raw {
+        Some(0) | None => None,
+        Some(c) => Some(c),
+    };
+    Some(SourceLocation {
+        file: path,
+        line,
+        col,
+        origin: "mlir_loc".to_string(),
+    })
+}
+
+fn collect_mlir_loc_defs(cleaned: &str) -> BTreeMap<String, MlirLocDef> {
+    let mut defs = BTreeMap::new();
+    for raw in cleaned.lines() {
+        let ln = raw.trim();
+        if !ln.starts_with("#loc") {
+            continue;
+        }
+        let Some((lhs, rhs)) = ln.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().to_string();
+        let val = rhs.trim();
+        if let Some(fl) = parse_mlir_inline_file_loc(val) {
+            defs.insert(key, MlirLocDef::File(fl));
+        } else if let Some(cs) = val
+            .strip_prefix("loc(callsite(")
+            .and_then(|s| s.strip_suffix("))"))
+        {
+            if let Some((callee, caller)) = cs.split_once(" at ") {
+                defs.insert(
+                    key,
+                    MlirLocDef::Callsite {
+                        callee: callee.trim().to_string(),
+                        caller: caller.trim().to_string(),
+                    },
+                );
+            }
+        }
+    }
+    defs
+}
+
+fn resolve_mlir_loc_ref(
+    key: &str,
+    defs: &BTreeMap<String, MlirLocDef>,
+    depth: usize,
+) -> (Option<SourceLocation>, Vec<SourceLocation>) {
+    if depth > 8 {
+        return (None, Vec::new());
+    }
+    if let Some(fl) = parse_mlir_inline_file_loc(key) {
+        return (Some(fl), Vec::new());
+    }
+    let clean_k = key
+        .trim()
+        .strip_prefix("loc(")
+        .and_then(|s| s.strip_suffix(')'))
+        .map_or(key.trim(), str::trim);
+    match defs.get(clean_k) {
+        Some(MlirLocDef::File(fl)) => (Some(fl.clone()), Vec::new()),
+        Some(MlirLocDef::Callsite { callee, caller }) => {
+            let (p, mut chain) = resolve_mlir_loc_ref(callee, defs, depth + 1);
+            let (cp, cchain) = resolve_mlir_loc_ref(caller, defs, depth + 1);
+            if let Some(caller_loc) = cp {
+                chain.push(caller_loc);
+            }
+            chain.extend(cchain);
+            (p, chain)
+        }
+        None => (None, Vec::new()),
+    }
+}
+
+fn strip_trailing_mlir_loc<'a>(
+    ln: &'a str,
+    defs: &BTreeMap<String, MlirLocDef>,
+) -> (&'a str, Option<SourceLocation>, Vec<SourceLocation>) {
+    if let Some(pos) = ln.rfind(" loc(") {
+        let loc_part = ln[pos + 1..].trim();
+        if loc_part.ends_with(')') {
+            let (src, inl) = resolve_mlir_loc_ref(loc_part, defs, 0);
+            return (ln[..pos].trim_end(), src, inl);
+        }
+    }
+    (ln, None, Vec::new())
+}
+
+fn extract_pretty_mlir_opcode(ln: &str) -> String {
+    let trimmed = ln.trim();
+    let rhs = if trimmed.starts_with('%') {
+        match trimmed.find('=') {
+            Some(eq) => trimmed[eq + 1..].trim_start(),
+            None => trimmed,
+        }
+    } else if let Some(after_brace) = trimmed.strip_prefix('}') {
+        let rest = after_brace.trim_start();
+        if rest.is_empty() {
+            "}"
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    };
+    let end = rhs
+        .find(|c: char| c.is_whitespace() || c == '(' || c == '<' || c == '{' || c == '[')
+        .map_or(rhs.len(), |v| v);
+    rhs[..end].to_string()
+}
+
+fn join_pretty_mlir_lines(cleaned: &str, target_kernel: &str) -> (Vec<String>, Vec<IrSiteRecord>) {
+    let loc_defs = collect_mlir_loc_defs(cleaned);
+    let mut raw_lines: Vec<(String, IrSiteRecord)> = Vec::new();
+    for (idx, raw) in cleaned.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_compiler_diagnostic_line(trimmed) || trimmed.starts_with("#loc")
+        {
+            continue;
+        }
+        let col = raw
+            .bytes()
+            .position(|b| b != b' ' && b != b'\t')
+            .map(|p| p + 1);
+        let (clean_stmt, source, inlined_at) = strip_trailing_mlir_loc(trimmed, &loc_defs);
+        let site = IrSiteRecord {
+            ir_line: idx + 1,
+            ir_col: col,
+            opcode: extract_pretty_mlir_opcode(clean_stmt),
+            source,
+            inlined_at,
+        };
+        raw_lines.push((clean_stmt.to_string(), site));
+    }
+    let mut merged: Vec<(String, IrSiteRecord)> = Vec::new();
     let mut i = 0usize;
     while i < raw_lines.len() {
-        let ln = &raw_lines[i];
+        let (ref ln, ref site) = raw_lines[i];
         if ln.starts_with("func.func ") && !ln.ends_with('{') {
             let mut buf = vec![ln.clone()];
+            let header_site = site.clone();
             i += 1;
             while i < raw_lines.len() {
-                buf.push(raw_lines[i].clone());
-                if raw_lines[i].ends_with('{') {
+                buf.push(raw_lines[i].0.clone());
+                if raw_lines[i].0.ends_with('{') {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
-            merged.push(buf.join(" "));
+            merged.push((buf.join(" "), header_site));
         } else {
-            merged.push(ln.clone());
+            merged.push((ln.clone(), site.clone()));
             i += 1;
         }
     }
 
-    let mut func_blocks: Vec<(String, bool, Vec<String>)> = Vec::new();
+    let mut func_blocks: Vec<(String, bool, Vec<(String, IrSiteRecord)>)> = Vec::new();
     let mut idx = 0usize;
     while idx < merged.len() {
-        let ln = &merged[idx];
+        let ln = &merged[idx].0;
         if let Some((fname, _)) = extract_pretty_func_header(ln) {
             let is_host = ln.contains("#hacc.function_kind<HOST>");
             let mut depth = line_brace_delta(ln);
-            let mut blk = vec![ln.clone()];
+            let mut blk = vec![merged[idx].clone()];
             idx += 1;
             while idx < merged.len() && depth > 0 {
-                depth += line_brace_delta(&merged[idx]);
+                depth += line_brace_delta(&merged[idx].0);
                 blk.push(merged[idx].clone());
                 idx += 1;
             }
@@ -2526,24 +3126,25 @@ fn join_pretty_mlir_lines(cleaned: &str, target_kernel: &str) -> Vec<String> {
         }
     }
 
-    let device_funcs: Vec<&(String, bool, Vec<String>)> = func_blocks
+    let device_funcs: Vec<&(String, bool, Vec<(String, IrSiteRecord)>)> = func_blocks
         .iter()
         .filter(|(_, is_host, _)| !*is_host)
         .collect();
-    if device_funcs.is_empty() {
-        return merged;
-    }
-    if let Some((_, _, chosen)) = device_funcs
+    let chosen_pairs = if device_funcs.is_empty() {
+        merged
+    } else if let Some((_, _, chosen)) = device_funcs
         .iter()
         .rev()
         .find(|(fname, _, _)| fname == target_kernel)
     {
-        return chosen.clone();
-    }
-    match device_funcs.last() {
-        Some((_, _, chosen)) => chosen.clone(),
-        None => merged,
-    }
+        chosen.clone()
+    } else {
+        match device_funcs.last() {
+            Some((_, _, chosen)) => chosen.clone(),
+            None => merged,
+        }
+    };
+    chosen_pairs.into_iter().unzip()
 }
 
 fn extract_pretty_func_header(ln: &str) -> Option<(String, Vec<(String, String)>)> {
@@ -3049,19 +3650,27 @@ pub fn parse_mlir_to_cfg(
     arch: &HardwareSpec,
 ) -> Result<CfgProgram, String> {
     let cleaned = strip_mlir_comments(text);
+    let mut line_starts = vec![0usize];
+    for (idx, &b_ch) in cleaned.as_bytes().iter().enumerate() {
+        if b_ch == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
     let trimmed = cleaned.trim_start();
+    let lead_offset = cleaned.len() - trimmed.len();
     if trimmed.starts_with("\"builtin.module\"") || trimmed.starts_with("\"func.func\"") {
-        return parse_generic_mlir_to_cfg(trimmed, contract, arch);
+        return parse_generic_mlir_to_cfg(trimmed, lead_offset, &line_starts, contract, arch);
     }
 
-    let mut lines = join_pretty_mlir_lines(&cleaned, &contract.kernel_name);
+    let (mut lines, line_sites) = join_pretty_mlir_lines(&cleaned, &contract.kernel_name);
     scope_region_names(&mut lines);
     let mut b = MlirCfgBuilder::new(contract, arch);
     let mut scopes: Vec<ScopeFrame> = Vec::new();
     let mut init_tmp_counter = 0usize;
     let mut in_func = false;
 
-    for ln in &lines {
+    for (ln, site) in lines.iter().zip(&line_sites) {
+        b.set_active_site(Some(site.clone()));
         if ln.starts_with("module") {
             continue;
         }
@@ -3325,26 +3934,25 @@ pub fn parse_mlir_to_cfg(
                                     }
                                 }
                             }
+                            for (r_idx, p_dst) in iter_arg_phis.iter().enumerate() {
+                                let out_i = format!("{}#{}", rb, r_idx);
+                                if b.bool_ssa_set.contains(p_dst) {
+                                    b.bool_ssa_set.insert(out_i.clone());
+                                }
+                                b.blocks[exit_bb].phis.push(PhiNode {
+                                    dst: out_i,
+                                    incoming: vec![(hdr_bb, p_dst.clone())],
+                                });
+                            }
                             if iter_arg_phis.len() == 1 {
                                 let p0 = iter_arg_phis[0].clone();
-                                b.emit(CfgInst::AssignVal {
-                                    dst: rb.clone(),
-                                    val: ValueExpr::Var(p0.clone()),
-                                    uses: vec![p0.clone()],
-                                });
-                                b.emit(CfgInst::AssignVal {
-                                    dst: format!("{}#0", rb),
-                                    val: ValueExpr::Var(p0.clone()),
-                                    uses: vec![p0],
-                                });
-                            } else {
-                                for (r_idx, p_dst) in iter_arg_phis.iter().enumerate() {
-                                    b.emit(CfgInst::AssignVal {
-                                        dst: format!("{}#{}", rb, r_idx),
-                                        val: ValueExpr::Var(p_dst.clone()),
-                                        uses: vec![p_dst.clone()],
-                                    });
+                                if b.bool_ssa_set.contains(&p0) {
+                                    b.bool_ssa_set.insert(rb.clone());
                                 }
+                                b.blocks[exit_bb].phis.push(PhiNode {
+                                    dst: rb,
+                                    incoming: vec![(hdr_bb, p0)],
+                                });
                             }
                         }
                     }
@@ -3386,7 +3994,7 @@ pub fn parse_mlir_to_cfg(
                                     }
                                 }
                                 let sym_w = SymExpr::Var(format!(
-                                    "__f2i_while_{}_{}",
+                                    "__while_int_{}_{}",
                                     rb.trim_start_matches('%'),
                                     r_idx
                                 ));
@@ -4399,7 +5007,7 @@ pub fn parse_mlir_to_cfg(
                             b.emit(CfgInst::AssignSym {
                                 dst: lhs.clone(),
                                 expr: SymExpr::Var(format!(
-                                    "__f2i_bc_{}",
+                                    "__bitcast_int_{}",
                                     lhs.trim_start_matches('%')
                                 )),
                                 uses,
@@ -4604,6 +5212,23 @@ pub fn parse_mlir_to_cfg(
                             },
                             uses,
                         });
+                    } else if matches!(mnem_f, "arith.fptosi" | "arith.fptoui")
+                        && !f_args.is_empty()
+                    {
+                        if let Some(prefix) = parse_mlir_f2i_tag(mnem_f, ty_tail) {
+                            let src_reg = f_args[0].trim();
+                            b.emit(CfgInst::AssignSym {
+                                dst: lhs.clone(),
+                                expr: SymExpr::Var(format!("{prefix}:{src_reg}:{lhs}")),
+                                uses,
+                            });
+                        } else {
+                            b.emit(CfgInst::OpaqueCompute {
+                                dst: Some(lhs),
+                                mnemonic: mnem_f.to_string(),
+                                uses,
+                            });
+                        }
                     } else {
                         b.emit(CfgInst::OpaqueCompute {
                             dst: Some(lhs),
@@ -4774,9 +5399,18 @@ pub fn parse_mlir_to_cfg(
                             }
                         }
                     }
+                    let sym_name = if parts.len() >= 3 {
+                        format!(
+                            "__f2i_cmpf_{}:{}:{}:{lhs}",
+                            parts[0].trim(),
+                            parts[1].trim(),
+                            parts[2].trim()
+                        )
+                    } else {
+                        format!("__f2i_cmpf_{}", lhs.trim_start_matches('%'))
+                    };
                     b.bool_ssa_set.insert(lhs.clone());
-                    let fp_cmp_sym =
-                        SymExpr::Var(format!("__f2i_cmpf_{}", lhs.trim_start_matches('%')));
+                    let fp_cmp_sym = SymExpr::Var(sym_name);
                     b.emit(CfgInst::AssignBool {
                         dst: lhs,
                         expr: BoolExpr::Cmp {
@@ -5245,27 +5879,63 @@ pub fn parse_mlir_to_cfg(
                                 });
                             } else {
                                 if mv.space != "gm" && is_mlir_int_dtype(loaded_dt) {
-                                    let ub_sym = SymExpr::Var(format!(
-                                        "__f2i_ub_{}",
-                                        lhs.trim_start_matches('%')
-                                    ));
-                                    if loaded_dt == "i1" {
-                                        b.bool_ssa_set.insert(lhs.clone());
-                                        b.emit(CfgInst::AssignBool {
+                                    let resolved_sram = boff.eval_const_i64().and_then(|c_off| {
+                                        b.sram_scalar_env
+                                            .get(&(b.cur_bb, m_buf.clone(), c_off, mv.elem_bytes))
+                                            .cloned()
+                                    });
+                                    if let Some((st_sym, st_bool, st_uses)) = resolved_sram {
+                                        for u in st_uses {
+                                            if u.starts_with('%') && !uses.contains(&u) {
+                                                uses.push(u);
+                                            }
+                                        }
+                                        if loaded_dt == "i1" {
+                                            b.bool_ssa_set.insert(lhs.clone());
+                                            let be = match st_bool {
+                                                Some(bval) => bval,
+                                                None => BoolExpr::Cmp {
+                                                    op: CmpOp::Ne,
+                                                    lhs: Box::new(st_sym.clone()),
+                                                    rhs: Box::new(SymExpr::Const(0)),
+                                                },
+                                            };
+                                            b.emit(CfgInst::AssignBool {
+                                                dst: lhs.clone(),
+                                                expr: be,
+                                                uses: uses.clone(),
+                                            });
+                                        }
+                                        b.emit(CfgInst::AssignSym {
                                             dst: lhs.clone(),
-                                            expr: BoolExpr::Cmp {
-                                                op: CmpOp::Ne,
-                                                lhs: Box::new(ub_sym.clone()),
-                                                rhs: Box::new(SymExpr::Const(0)),
-                                            },
+                                            expr: st_sym,
+                                            uses: uses.clone(),
+                                        });
+                                    } else {
+                                        let tag_ty = sram_opaque_int_tag(mv.elem_bytes, loaded_dt);
+                                        let ub_sym = SymExpr::Var(format!(
+                                            "__ub_int_{}_{}",
+                                            tag_ty,
+                                            lhs.trim_start_matches('%')
+                                        ));
+                                        if loaded_dt == "i1" {
+                                            b.bool_ssa_set.insert(lhs.clone());
+                                            b.emit(CfgInst::AssignBool {
+                                                dst: lhs.clone(),
+                                                expr: BoolExpr::Cmp {
+                                                    op: CmpOp::Ne,
+                                                    lhs: Box::new(ub_sym.clone()),
+                                                    rhs: Box::new(SymExpr::Const(0)),
+                                                },
+                                                uses: uses.clone(),
+                                            });
+                                        }
+                                        b.emit(CfgInst::AssignSym {
+                                            dst: lhs.clone(),
+                                            expr: ub_sym,
                                             uses: uses.clone(),
                                         });
                                     }
-                                    b.emit(CfgInst::AssignSym {
-                                        dst: lhs.clone(),
-                                        expr: ub_sym,
-                                        uses: uses.clone(),
-                                    });
                                 }
                                 b.emit(CfgInst::AssignVal {
                                     dst: lhs,
@@ -5319,6 +5989,35 @@ pub fn parse_mlir_to_cfg(
                         } else {
                             (None, Vec::new())
                         };
+                        b.invalidate_sram_write(
+                            &mv.space,
+                            &mv.buffer,
+                            &boff,
+                            &SymExpr::Const(mv.elem_bytes),
+                        );
+                        if mv.space != "gm" && is_mlir_int_dtype(&mv.elem_dtype) {
+                            if let Some(c_off) = boff.eval_const_i64() {
+                                if let Some((mut val_sym, val_bool, mut s_uses)) =
+                                    b.resolve_sram_or_scalar_int(val_part, None)
+                                {
+                                    if mv.elem_dtype == "i1" && val_bool.is_none() {
+                                        val_sym = SymExpr::TruncBits {
+                                            expr: Box::new(val_sym),
+                                            bits: 1,
+                                        };
+                                    }
+                                    for u in &uses {
+                                        if u.starts_with('%') && !s_uses.contains(u) {
+                                            s_uses.push(u.clone());
+                                        }
+                                    }
+                                    b.sram_scalar_env.insert(
+                                        (b.cur_bb, mv.buffer.clone(), c_off, mv.elem_bytes),
+                                        (val_sym, val_bool, s_uses),
+                                    );
+                                }
+                            }
+                        }
                         b.units_used.insert("PIPE_S".to_string());
                         b.op_counter += 1;
                         let op_id = b.op_counter;
@@ -5377,6 +6076,7 @@ pub fn parse_mlir_to_cfg(
                 let val_s = toks[0];
                 let dst_s = toks[3].trim_end_matches(':');
                 if let Some(dv) = b.mem_env.get(dst_s).cloned() {
+                    b.invalidate_sram_write(&dv.space, &dv.buffer, &dv.byte_offset, &dv.byte_len);
                     b.units_used.insert("PIPE_MTE3".to_string());
                     let gran = b.arch.dma_min_granularity_bytes;
                     let phys_len = if dv.space == "gm" {

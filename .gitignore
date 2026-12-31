@@ -2,3 +2,5 @@
 /.cargo/config.toml
 .DS_Store
 *.smt2
+__pycache__/
+*.py[cod]

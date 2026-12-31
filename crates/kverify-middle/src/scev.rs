@@ -1500,6 +1500,10 @@ fn solve_header_phis_for_loop(
                 Box::new(SymExpr::add(initial, SymExpr::v(&lp.iv_name))),
                 modulus,
             )
+        } else if let Some(sel_rec) =
+            try_build_selection_recurrence(&initial, &back, &phi.dst, &lp.iv_name, &forbidden)
+        {
+            sel_rec
         } else {
             unresolved.push((phi.dst.clone(), initial, back));
             unknown()
@@ -1537,6 +1541,63 @@ fn solve_header_phis_for_loop(
             }
         }
     }
+}
+
+fn try_build_selection_recurrence(
+    initial: &SymExpr,
+    back: &SymExpr,
+    phi_dst: &str,
+    iv_name: &str,
+    forbidden: &BTreeSet<String>,
+) -> Option<SymExpr> {
+    if initial.first_unknown().is_some() {
+        return None;
+    }
+    let SymExpr::Ite {
+        then_val, else_val, ..
+    } = back
+    else {
+        return None;
+    };
+    let phi_v = SymExpr::v(phi_dst);
+    let update = if else_val.as_ref() == &phi_v || else_val.as_ref() == initial {
+        then_val.as_ref()
+    } else if then_val.as_ref() == &phi_v || then_val.as_ref() == initial {
+        else_val.as_ref()
+    } else {
+        return None;
+    };
+    if update.first_unknown().is_some() {
+        return None;
+    }
+    let mut uvars = BTreeSet::new();
+    kverify_ir::expr::collect_sym_vars(update, &mut uvars);
+    if uvars.iter().any(|u| forbidden.contains(u) && u != iv_name) {
+        return None;
+    }
+    let clean: String = phi_dst
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let b_var = SymExpr::Var(format!("__loop_sel_b_{clean}"));
+    let k_var = SymExpr::Var(format!("__loop_sel_k_{clean}"));
+    let iv_sym = SymExpr::v(iv_name);
+    let iv_pos = SymExpr::Ite {
+        cond: Box::new(BoolExpr::cmp(CmpOp::Le, iv_sym.clone(), SymExpr::Const(0))),
+        then_val: Box::new(SymExpr::Const(1)),
+        else_val: Box::new(iv_sym.clone()),
+    };
+    let k_bounded = SymExpr::SymMod(Box::new(k_var), Box::new(iv_pos));
+    let sampled_update = subst_sym(update, iv_name, &k_bounded);
+    let take_init = BoolExpr::or(
+        BoolExpr::cmp(CmpOp::Le, iv_sym, SymExpr::Const(0)),
+        BoolExpr::cmp(CmpOp::Eq, b_var, SymExpr::Const(0)),
+    );
+    Some(SymExpr::Ite {
+        cond: Box::new(take_init),
+        then_val: Box::new(initial.clone()),
+        else_val: Box::new(sampled_update),
+    })
 }
 
 fn ring_period(initial: &SymExpr, back: &SymExpr, name: &str) -> Option<i64> {
@@ -3074,6 +3135,103 @@ pub fn analyze_program(
         }
     }
 
+    let mut f2i_sources: BTreeMap<String, ValueExpr> = BTreeMap::new();
+    if keep_value_exprs {
+        for blk in &prog.blocks {
+            let active_loops = match loop_forest.block_loops.get(&blk.id) {
+                Some(v) => v.as_slice(),
+                None => &[],
+            };
+            for inst in &blk.insts {
+                if let CfgInst::AssignSym {
+                    expr: SymExpr::Var(name),
+                    ..
+                } = inst
+                {
+                    if name.starts_with("__f2i_") && !name.starts_with("__f2i_cmpf_") {
+                        let mut parts = name.split(':');
+                        let _ = parts.next();
+                        if let Some(src_ssa) = parts.next() {
+                            if ssa_val.contains_key(src_ssa) {
+                                let nv = close_inactive_loop_ivs_val(
+                                    normalize_val(
+                                        &ValueExpr::Var(src_ssa.to_string()),
+                                        &ssa_sym,
+                                        &ssa_bool,
+                                        &ssa_val,
+                                        0,
+                                    ),
+                                    active_loops,
+                                    &loop_forest,
+                                    &final_trips,
+                                );
+                                let mut u_tmp = Vec::new();
+                                collect_unknowns_val(&nv, &mut u_tmp);
+                                if u_tmp.is_empty() {
+                                    f2i_sources.insert(name.clone(), nv);
+                                }
+                            }
+                        }
+                    }
+                } else if let CfgInst::AssignBool {
+                    expr: BoolExpr::Cmp { lhs, .. },
+                    ..
+                } = inst
+                {
+                    if let SymExpr::Var(name) = lhs.as_ref() {
+                        if let Some(rest) = name.strip_prefix("__f2i_cmpf_") {
+                            let mut parts = rest.split(':');
+                            if let (Some(pred), Some(a_ssa), Some(b_ssa)) =
+                                (parts.next(), parts.next(), parts.next())
+                            {
+                                if ssa_val.contains_key(a_ssa) && ssa_val.contains_key(b_ssa) {
+                                    let na = close_inactive_loop_ivs_val(
+                                        normalize_val(
+                                            &ValueExpr::Var(a_ssa.to_string()),
+                                            &ssa_sym,
+                                            &ssa_bool,
+                                            &ssa_val,
+                                            0,
+                                        ),
+                                        active_loops,
+                                        &loop_forest,
+                                        &final_trips,
+                                    );
+                                    let nb = close_inactive_loop_ivs_val(
+                                        normalize_val(
+                                            &ValueExpr::Var(b_ssa.to_string()),
+                                            &ssa_sym,
+                                            &ssa_bool,
+                                            &ssa_val,
+                                            0,
+                                        ),
+                                        active_loops,
+                                        &loop_forest,
+                                        &final_trips,
+                                    );
+                                    let mut u_tmp = Vec::new();
+                                    collect_unknowns_val(&na, &mut u_tmp);
+                                    collect_unknowns_val(&nb, &mut u_tmp);
+                                    if u_tmp.is_empty() {
+                                        f2i_sources.insert(
+                                            name.clone(),
+                                            ValueExpr::Binary {
+                                                op: format!("cmpf_{pred}"),
+                                                lhs: Box::new(na),
+                                                rhs: Box::new(nb),
+                                                commutative: false,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     AnalyzedKernel {
         name: sliced_prog.name.clone(),
         frontend: sliced_prog.frontend.clone(),
@@ -3092,5 +3250,7 @@ pub fn analyze_program(
         has_unresolved_peer_sync,
         unsupported_reasons,
         slice_stats,
+        locations: sliced_prog.locations,
+        f2i_sources,
     }
 }

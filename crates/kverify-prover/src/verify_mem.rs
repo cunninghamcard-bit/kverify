@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiIntType, KernelContract, RacePolicy};
-use kverify_core::report::Finding;
+use kverify_core::report::{Finding, IrOpLocation};
 use kverify_ir::cfg::{LifecycleKind, MemKind};
 use kverify_ir::expr::{
     cancel_affine_difference, collect_bool_vars, collect_sym_vars, parse_contract_expr,
@@ -11,6 +11,34 @@ use kverify_ir::expr::{
 use kverify_middle::model::{AnalyzedKernel, LoweredCastObligation, LoweredMemOp};
 
 use crate::smt::{BatchObligation, BatchOutcome, RangeOutcome, SatOutcome, SmtContext, Z3Process};
+
+fn mem_op_loc(kernel: &AnalyzedKernel, op_id: usize, role: &str) -> Vec<IrOpLocation> {
+    match kernel.locations.op_sites.get(&op_id) {
+        Some(sr) => vec![sr.into_location(role)],
+        None => Vec::new(),
+    }
+}
+
+fn mem_cast_loc(kernel: &AnalyzedKernel, site: &str) -> Vec<IrOpLocation> {
+    match kernel.locations.cast_sites.get(site) {
+        Some(sr) => vec![sr.into_location("primary")],
+        None => Vec::new(),
+    }
+}
+
+fn mem_pair_locs(kernel: &AnalyzedKernel, op_a: usize, op_b: usize) -> Vec<IrOpLocation> {
+    if op_a == op_b {
+        return mem_op_loc(kernel, op_a, "primary");
+    }
+    let mut out = Vec::new();
+    if let Some(sa) = kernel.locations.op_sites.get(&op_a) {
+        out.push(sa.into_location("conflicting"));
+    }
+    if let Some(sb) = kernel.locations.op_sites.get(&op_b) {
+        out.push(sb.into_location("conflicting"));
+    }
+    out
+}
 
 struct CoalescedMemFamily<'a> {
     rep: &'a LoweredMemOp,
@@ -447,7 +475,7 @@ fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) 
         "__dma_row",
         &dma_var,
     );
-    if has_nd_grid {
+    let out = if has_nd_grid {
         let cx = SymExpr::Var(format!("__kv_ctaid_x_{}", inst_idx));
         let cy = SymExpr::Var(format!("__kv_ctaid_y_{}", inst_idx));
         let cz = SymExpr::Var(format!("__kv_ctaid_z_{}", inst_idx));
@@ -470,7 +498,8 @@ fn subst_block_instance_sym(expr: &SymExpr, inst_idx: usize, has_nd_grid: bool) 
             "block_idx",
             &SymExpr::Var(format!("__kv_b{}", inst_idx)),
         )
-    }
+    };
+    crate::smt::suffix_opaque_vars_sym(&out, &format!("@blk_{inst_idx}"))
 }
 
 fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: bool) -> BoolExpr {
@@ -486,7 +515,7 @@ fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: boo
         "__dma_row",
         &dma_var,
     );
-    if has_nd_grid {
+    let out = if has_nd_grid {
         let cx = SymExpr::Var(format!("__kv_ctaid_x_{}", inst_idx));
         let cy = SymExpr::Var(format!("__kv_ctaid_y_{}", inst_idx));
         let cz = SymExpr::Var(format!("__kv_ctaid_z_{}", inst_idx));
@@ -509,7 +538,8 @@ fn subst_block_instance_bool(bexpr: &BoolExpr, inst_idx: usize, has_nd_grid: boo
             "block_idx",
             &SymExpr::Var(format!("__kv_b{}", inst_idx)),
         )
-    }
+    };
+    crate::smt::suffix_opaque_vars_bool(&out, &format!("@blk_{inst_idx}"))
 }
 
 fn active_witness_vec(
@@ -651,29 +681,35 @@ pub fn verify_memory_safety(
             None => {
                 let mut w = default_witness.clone();
                 w.insert("threads_per_block".to_string(), contract.threads_per_block);
-                findings.push(Finding {
-                    category: "abi".to_string(),
-                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
-                    message: format!(
-                        "Kernel .reqntid ({}, {}, {}) product overflows 64-bit integer",
-                        rx, ry, rz
-                    ),
-                    witness: w,
-                });
+                findings.push(
+                    Finding::violation(
+                        "abi",
+                        "LAUNCH_ABI_INVALID_THREADS",
+                        format!(
+                            "Kernel .reqntid ({}, {}, {}) product overflows 64-bit integer",
+                            rx, ry, rz
+                        ),
+                        w,
+                    )
+                    .with_contract_fields(vec!["threads_per_block".to_string()]),
+                );
             }
             Some(req_prod) if contract.threads_per_block != req_prod => {
                 let mut w = default_witness.clone();
                 w.insert("threads_per_block".to_string(), contract.threads_per_block);
                 w.insert("reqntid_product".to_string(), req_prod);
-                findings.push(Finding {
-                    category: "abi".to_string(),
-                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
-                    message: format!(
-                        "Contract threads_per_block ({}) violates kernel .reqntid product ({})",
-                        contract.threads_per_block, req_prod
-                    ),
-                    witness: w,
-                });
+                findings.push(
+                    Finding::violation(
+                        "abi",
+                        "LAUNCH_ABI_INVALID_THREADS",
+                        format!(
+                            "Contract threads_per_block ({}) violates kernel .reqntid product ({})",
+                            contract.threads_per_block, req_prod
+                        ),
+                        w,
+                    )
+                    .with_contract_fields(vec!["threads_per_block".to_string()]),
+                );
             }
             Some(_) => {
                 if let Some(lg) = &contract.launch_grid {
@@ -686,15 +722,18 @@ pub fn verify_memory_safety(
                             if dv != req_v {
                                 let mut w = default_witness.clone();
                                 w.insert(axis_lbl.to_string(), dv);
-                                findings.push(Finding {
-                                    category: "abi".to_string(),
-                                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
-                                    message: format!(
-                                        "Contract launch_grid {} ({}) violates kernel .reqntid ({}, {}, {})",
-                                        axis_lbl, dv, rx, ry, rz
-                                    ),
-                                    witness: w,
-                                });
+                                findings.push(
+                                    Finding::violation(
+                                        "abi",
+                                        "LAUNCH_ABI_INVALID_THREADS",
+                                        format!(
+                                            "Contract launch_grid {} ({}) violates kernel .reqntid ({}, {}, {})",
+                                            axis_lbl, dv, rx, ry, rz
+                                        ),
+                                        w,
+                                    )
+                                    .with_contract_fields(vec![format!("launch_grid.{axis_lbl}")]),
+                                );
                                 break;
                             }
                         }
@@ -715,15 +754,18 @@ pub fn verify_memory_safety(
                 let mut w = default_witness.clone();
                 w.insert("threads_per_block".to_string(), contract.threads_per_block);
                 w.insert("maxntid_product".to_string(), max_prod);
-                findings.push(Finding {
-                    category: "abi".to_string(),
-                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
-                    message: format!(
-                        "Contract threads_per_block ({}) exceeds kernel .maxntid ceiling ({})",
-                        contract.threads_per_block, max_prod
-                    ),
-                    witness: w,
-                });
+                findings.push(
+                    Finding::violation(
+                        "abi",
+                        "LAUNCH_ABI_INVALID_THREADS",
+                        format!(
+                            "Contract threads_per_block ({}) exceeds kernel .maxntid ceiling ({})",
+                            contract.threads_per_block, max_prod
+                        ),
+                        w,
+                    )
+                    .with_contract_fields(vec!["threads_per_block".to_string()]),
+                );
             }
             Some(_) => {
                 if let Some(lg) = &contract.launch_grid {
@@ -736,15 +778,18 @@ pub fn verify_memory_safety(
                             if dv > lim_v {
                                 let mut w = default_witness.clone();
                                 w.insert(axis_lbl.to_string(), dv);
-                                findings.push(Finding {
-                                    category: "abi".to_string(),
-                                    rule_id: "LAUNCH_ABI_INVALID_THREADS".to_string(),
-                                    message: format!(
-                                        "Contract launch_grid {} ({}) exceeds kernel .maxntid ({}, {}, {})",
-                                        axis_lbl, dv, mx, my, mz
-                                    ),
-                                    witness: w,
-                                });
+                                findings.push(
+                                    Finding::violation(
+                                        "abi",
+                                        "LAUNCH_ABI_INVALID_THREADS",
+                                        format!(
+                                            "Contract launch_grid {} ({}) exceeds kernel .maxntid ({}, {}, {})",
+                                            axis_lbl, dv, mx, my, mz
+                                        ),
+                                        w,
+                                    )
+                                    .with_contract_fields(vec![format!("launch_grid.{axis_lbl}")]),
+                                );
                                 break;
                             }
                         }
@@ -797,15 +842,18 @@ pub fn verify_memory_safety(
                         .copied()
                         .ok_or("Missing memory model probe")?;
                     witness.insert("shared_mem_bytes".to_string(), probed);
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "SRAM_BOUNDS_OR_ALIGNMENT_VIOLATION".to_string(),
-                        message: format!(
-                            "Static ({}) + dynamic ('{}') shared memory violates [0, {}]",
-                            kernel.launch_reqs.static_smem_bytes, dyn_smem_str, max_smem
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "SRAM_BOUNDS_OR_ALIGNMENT_VIOLATION",
+                            format!(
+                                "Static ({}) + dynamic ('{}') shared memory violates [0, {}]",
+                                kernel.launch_reqs.static_smem_bytes, dyn_smem_str, max_smem
+                            ),
+                            witness,
+                        )
+                        .with_contract_fields(vec!["dynamic_shared_mem_bytes_expr".to_string()]),
+                    );
                 }
             }
             Ok(())
@@ -820,15 +868,18 @@ pub fn verify_memory_safety(
             if cc > arch.max_cluster_ctas {
                 let mut witness = BTreeMap::new();
                 witness.insert("cluster_ctas".to_string(), cc);
-                findings.push(Finding {
-                    category: "abi".to_string(),
-                    rule_id: "LAUNCH_ABI_OVERFLOW".to_string(),
-                    message: format!(
-                        "Cluster CTA count {} exceeds silicon max_cluster_ctas ({})",
-                        cc, arch.max_cluster_ctas
-                    ),
-                    witness,
-                });
+                findings.push(
+                    Finding::violation(
+                        "abi",
+                        "LAUNCH_ABI_OVERFLOW",
+                        format!(
+                            "Cluster CTA count {} exceeds silicon max_cluster_ctas ({})",
+                            cc, arch.max_cluster_ctas
+                        ),
+                        witness,
+                    )
+                    .with_contract_fields(vec!["launch_grid.cluster_ctas".to_string()]),
+                );
             }
         }
         let launch_axes = [
@@ -866,15 +917,18 @@ pub fn verify_memory_safety(
                                 .copied()
                                 .ok_or("Missing memory model probe")?;
                             witness.insert(format!("launch_grid_{}", axis_name), probed);
-                            findings.push(Finding {
-                                category: "abi".to_string(),
-                                rule_id: "LAUNCH_ABI_ZERO_DIMENSION".to_string(),
-                                message: format!(
-                                    "Launch grid axis {} ('{}') admits non-positive CTA count {} <= 0",
-                                    axis_name, axis_spec.expr, probed
-                                ),
-                                witness,
-                            });
+                            findings.push(
+                                Finding::violation(
+                                    "abi",
+                                    "LAUNCH_ABI_ZERO_DIMENSION",
+                                    format!(
+                                        "Launch grid axis {} ('{}') admits non-positive CTA count {} <= 0",
+                                        axis_name, axis_spec.expr, probed
+                                    ),
+                                    witness,
+                                )
+                                .with_contract_fields(vec![format!("launch_grid.{axis_name}")]),
+                            );
                         }
                     }
                     Ok(())
@@ -912,20 +966,26 @@ pub fn verify_memory_safety(
                                 probed,
                             } => {
                                 witness.insert(format!("launch_grid_{}", axis_name), probed);
-                                findings.push(Finding {
-                                    category: "abi".to_string(),
-                                    rule_id: "LAUNCH_ABI_OVERFLOW".to_string(),
-                                    message: format!(
-                                        "Launch grid axis {} ('{}') violates {} {}-bit launch descriptor range [{}, {}]",
-                                        axis_name,
-                                        axis_spec.expr,
-                                        if abi_ty.signed { "signed" } else { "unsigned" },
-                                        abi_ty.bits,
-                                        min_v,
-                                        max_v
-                                    ),
-                                    witness,
-                                });
+                                findings.push(
+                                    Finding::violation(
+                                        "abi",
+                                        "LAUNCH_ABI_OVERFLOW",
+                                        format!(
+                                            "Launch grid axis {} ('{}') violates {} {}-bit launch descriptor range [{}, {}]",
+                                            axis_name,
+                                            axis_spec.expr,
+                                            if abi_ty.signed { "signed" } else { "unsigned" },
+                                            abi_ty.bits,
+                                            min_v,
+                                            max_v
+                                        ),
+                                        witness,
+                                    )
+                                    .with_contract_fields(vec![
+                                        format!("launch_grid.{axis_name}.expr"),
+                                        format!("launch_grid.{axis_name}.abi_type"),
+                                    ]),
+                                );
                             }
                         }
                         Ok(())
@@ -965,15 +1025,18 @@ pub fn verify_memory_safety(
                         .copied()
                         .ok_or("Missing memory model probe")?;
                     witness.insert("block_dim".to_string(), probed);
-                    findings.push(Finding {
-                        category: "abi".to_string(),
-                        rule_id: "LAUNCH_ABI_ZERO_DIMENSION".to_string(),
-                        message: format!(
-                            "Launch block_dim_expr ('{}') admits non-positive CTA count {} <= 0",
-                            contract.block_dim_expr, probed
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "abi",
+                            "LAUNCH_ABI_ZERO_DIMENSION",
+                            format!(
+                                "Launch block_dim_expr ('{}') admits non-positive CTA count {} <= 0",
+                                contract.block_dim_expr, probed
+                            ),
+                            witness,
+                        )
+                        .with_contract_fields(vec!["block_dim_expr".to_string()]),
+                    );
                 }
             }
             Ok(())
@@ -1015,20 +1078,26 @@ pub fn verify_memory_safety(
                             if witness.is_empty() {
                                 witness.insert(s_name.clone(), probed);
                             }
-                            findings.push(Finding {
-                                category: "memory".to_string(),
-                                rule_id: "NARROW_INTEGER_OVERFLOW".to_string(),
-                                message: format!(
-                                    "Host-to-device ABI scalar '{}' ('{}') overflows {} {}-bit range [{}, {}]",
-                                    s_name,
-                                    sb.expr,
-                                    if abi_ty.signed { "signed" } else { "unsigned" },
-                                    abi_ty.bits,
-                                    min_v,
-                                    max_v
-                                ),
-                                witness,
-                            });
+                            findings.push(
+                                Finding::violation(
+                                    "memory",
+                                    "NARROW_INTEGER_OVERFLOW",
+                                    format!(
+                                        "Host-to-device ABI scalar '{}' ('{}') overflows {} {}-bit range [{}, {}]",
+                                        s_name,
+                                        sb.expr,
+                                        if abi_ty.signed { "signed" } else { "unsigned" },
+                                        abi_ty.bits,
+                                        min_v,
+                                        max_v
+                                    ),
+                                    witness,
+                                )
+                                .with_contract_fields(vec![
+                                    format!("scalar_bindings.{s_name}.expr"),
+                                    format!("scalar_bindings.{s_name}.abi_type"),
+                                ]),
+                            );
                         }
                     }
                     Ok(())
@@ -1169,14 +1238,19 @@ pub fn verify_memory_safety(
                     }
                     SatOutcome::Sat(verified_witness) => {
                         found_div_zero = true;
-                        findings.push(Finding {
-                            category: "memory".to_string(),
-                            rule_id: "INTEGER_DIVIDE_BY_ZERO".to_string(),
-                            message:
-                                "Integer division by zero reached during concrete single-warp execution"
-                                    .to_string(),
-                            witness: verified_witness,
-                        });
+                        let locs = match div_cobs.first() {
+                            Some(first_cob) => mem_cast_loc(kernel, &first_cob.site),
+                            None => Vec::new(),
+                        };
+                        findings.push(
+                            Finding::violation(
+                                "memory",
+                                "INTEGER_DIVIDE_BY_ZERO",
+                                "Integer division by zero reached during concrete single-warp execution",
+                                verified_witness,
+                            )
+                            .with_locations(locs),
+                        );
                     }
                 }
                 Ok(())
@@ -1233,15 +1307,19 @@ pub fn verify_memory_safety(
                 }
                 BatchOutcome::Hit { meta, witness, .. } => {
                     found_div_zero = true;
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "INTEGER_DIVIDE_BY_ZERO".to_string(),
-                        message: format!(
-                            "Integer division/remainder at {} admits zero divisor",
-                            meta.site
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "INTEGER_DIVIDE_BY_ZERO",
+                            format!(
+                                "Integer division/remainder at {} admits zero divisor",
+                                meta.site
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_cast_loc(kernel, &meta.site))
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -1310,19 +1388,23 @@ pub fn verify_memory_safety(
                     ..
                 } => {
                     found_narrow_cast = true;
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "NARROW_INTEGER_OVERFLOW".to_string(),
-                        message: format!(
-                            "Expression at {} overflows {} {}-bit range [{}, {}]",
-                            cob.site,
-                            if cob.signed { "signed" } else { "unsigned" },
-                            cob.bits,
-                            min_v,
-                            max_v
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "NARROW_INTEGER_OVERFLOW",
+                            format!(
+                                "Expression at {} overflows {} {}-bit range [{}, {}]",
+                                cob.site,
+                                if cob.signed { "signed" } else { "unsigned" },
+                                cob.bits,
+                                min_v,
+                                max_v
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_cast_loc(kernel, &cob.site))
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -1362,19 +1444,23 @@ pub fn verify_memory_safety(
                 }
                 RangeOutcome::Sat { witness, .. } => {
                     found_narrow_cast = true;
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "NARROW_INTEGER_OVERFLOW".to_string(),
-                        message: format!(
-                            "Expression at {} overflows {} {}-bit range [{}, {}]",
-                            cob.site,
-                            if cob.signed { "signed" } else { "unsigned" },
-                            cob.bits,
-                            min_v,
-                            max_v
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "NARROW_INTEGER_OVERFLOW",
+                            format!(
+                                "Expression at {} overflows {} {}-bit range [{}, {}]",
+                                cob.site,
+                                if cob.signed { "signed" } else { "unsigned" },
+                                cob.bits,
+                                min_v,
+                                max_v
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_cast_loc(kernel, &cob.site))
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -1538,18 +1624,22 @@ pub fn verify_memory_safety(
                         )
                     };
                     seen_sram_viol.insert((space.clone(), buffer.clone()));
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "SRAM_BOUNDS_OR_ALIGNMENT_VIOLATION".to_string(),
-                        message: format!(
-                            "On-chip {} on {}:{} {}",
-                            mop.kind.as_str(),
-                            space,
-                            buffer,
-                            detail
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "SRAM_BOUNDS_OR_ALIGNMENT_VIOLATION",
+                            format!(
+                                "On-chip {} on {}:{} {}",
+                                mop.kind.as_str(),
+                                space,
+                                buffer,
+                                detail
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_op_loc(kernel, mop.op_id, "primary"))
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -1575,17 +1665,24 @@ pub fn verify_memory_safety(
                     violation: mop.guard.clone(),
                     witness_vars: wvars.clone(),
                     probe_exprs: Vec::new(),
-                    meta: (),
+                    meta: mop,
                 });
             }
-            if let BatchOutcome::Hit { witness, .. } = ctx.check_batch(z3, batch)? {
+            if let BatchOutcome::Hit {
+                meta: mop, witness, ..
+            } = ctx.check_batch(z3, batch)?
+            {
                 seen_ro_mut.insert(buffer.clone());
-                findings.push(Finding {
-                    category: "memory".to_string(),
-                    rule_id: "READ_ONLY_INPUT_MUTATION".to_string(),
-                    message: format!("Kernel mutates read_only contract tensor '{}'", buffer),
-                    witness,
-                });
+                findings.push(
+                    Finding::violation(
+                        "memory",
+                        "READ_ONLY_INPUT_MUTATION",
+                        format!("Kernel mutates read_only contract tensor '{}'", buffer),
+                        witness,
+                    )
+                    .with_locations(mem_op_loc(kernel, mop.op_id, "primary"))
+                    .with_contract_fields(vec![format!("tensors.{buffer}.access")]),
+                );
             }
             Ok(())
         })();
@@ -1644,18 +1741,26 @@ pub fn verify_memory_safety(
                     meta: mop, witness, ..
                 } => {
                     seen_gm_oob.insert(buffer.clone());
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "GM_OUT_OF_BOUNDS".to_string(),
-                        message: format!(
-                            "Physical {} footprint on gm:{} exceeds allocated [0, {} * {})",
-                            mop.kind.as_str(),
-                            buffer,
-                            t_spec.total_elements_expr,
-                            t_spec.elem_bytes
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "GM_OUT_OF_BOUNDS",
+                            format!(
+                                "Physical {} footprint on gm:{} exceeds allocated [0, {} * {})",
+                                mop.kind.as_str(),
+                                buffer,
+                                t_spec.total_elements_expr,
+                                t_spec.elem_bytes
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_op_loc(kernel, mop.op_id, "primary"))
+                        .with_contract_fields(vec![
+                            format!("tensors.{buffer}.total_elements_expr"),
+                            format!("tensors.{buffer}.elem_bytes"),
+                        ])
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -1703,17 +1808,22 @@ pub fn verify_memory_safety(
                     meta: mop, witness, ..
                 } => {
                     seen_gm_align.insert(buffer.clone());
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "GM_ALIGNMENT_VIOLATION".to_string(),
-                        message: format!(
-                            "Vectorized {} on gm:{} violates required {}B alignment",
-                            mop.kind.as_str(),
-                            buffer,
-                            mop.alignment_req
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "GM_ALIGNMENT_VIOLATION",
+                            format!(
+                                "Vectorized {} on gm:{} violates required {}B alignment",
+                                mop.kind.as_str(),
+                                buffer,
+                                mop.alignment_req
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_op_loc(kernel, mop.op_id, "primary"))
+                        .with_contract_fields(vec![format!("tensors.{buffer}.elem_bytes")])
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -1730,6 +1840,12 @@ pub fn verify_memory_safety(
         }
         let run_race: Result<(), String> = (|| {
             let mut ctx = SmtContext::new(contract)?;
+            ctx.set_f2i_sources(&kernel.f2i_sources);
+            for (fname, &(flo, fhi)) in f2i_nonzero_bounds {
+                ctx.set_var_bounds_i128(fname, flo, fhi);
+                ctx.set_var_bounds_i128(&format!("{fname}@blk_1"), flo, fhi);
+                ctx.set_var_bounds_i128(&format!("{fname}@blk_2"), flo, fhi);
+            }
             let mut race_wvars: Vec<String> = Vec::new();
             if has_nd_grid {
                 let axes = [
@@ -1973,7 +2089,7 @@ pub fn verify_memory_safety(
                         violation,
                         witness_vars: pair_vars,
                         probe_exprs: Vec::new(),
-                        meta: (),
+                        meta: (mop_a.op_id, mop_b.op_id),
                     });
                 }
             }
@@ -1986,17 +2102,26 @@ pub fn verify_memory_safety(
                         buffer, r
                     ));
                 }
-                BatchOutcome::Hit { witness, .. } => {
+                BatchOutcome::Hit {
+                    meta: (op_a, op_b),
+                    witness,
+                    ..
+                } => {
                     seen_gm_race.insert(buffer.clone());
-                    findings.push(Finding {
-                        category: "memory".to_string(),
-                        rule_id: "INTER_BLOCK_PHYSICAL_WRITE_RACE".to_string(),
-                        message: format!(
-                            "Concurrent blocks overwrite overlapping physical bytes on gm:{} (including coarse DMA/tail granularity)",
-                            buffer
-                        ),
-                        witness,
-                    });
+                    findings.push(
+                        Finding::violation(
+                            "memory",
+                            "INTER_BLOCK_PHYSICAL_WRITE_RACE",
+                            format!(
+                                "Concurrent blocks overwrite overlapping physical bytes on gm:{} (including coarse DMA/tail granularity)",
+                                buffer
+                            ),
+                            witness,
+                        )
+                        .with_locations(mem_pair_locs(kernel, op_a, op_b))
+                        .with_contract_fields(vec![format!("tensors.{buffer}")])
+                        .with_storage_inputs(ctx.take_f2i_storage_inputs()),
+                    );
                 }
             }
             Ok(())
@@ -2041,15 +2166,21 @@ pub fn verify_memory_safety(
                             }
                             SatOutcome::Sat(witness) => {
                                 seen_ro_mut.insert(lop.target.clone());
-                                findings.push(Finding {
-                                    category: "memory".to_string(),
-                                    rule_id: "READ_ONLY_INPUT_MUTATION".to_string(),
-                                    message: format!(
-                                        "TMA store mutates read_only contract tensor '{}'",
-                                        lop.target
+                                findings.push(
+                                    Finding::violation(
+                                        "memory",
+                                        "READ_ONLY_INPUT_MUTATION",
+                                        format!(
+                                            "TMA store mutates read_only contract tensor '{}'",
+                                            lop.target
+                                        ),
+                                        witness,
+                                    )
+                                    .with_locations(mem_op_loc(kernel, lop.op_id, "primary"))
+                                    .with_contract_fields(
+                                        vec![format!("tensors.{}.access", lop.target)],
                                     ),
-                                    witness,
-                                });
+                                );
                             }
                         }
                         Ok(())
@@ -2103,15 +2234,18 @@ pub fn verify_memory_safety(
                             ));
                         }
                         SatOutcome::Sat(witness) => {
-                            findings.push(Finding {
-                                category: "memory".to_string(),
-                                rule_id: "DEAD_CONTRACT_INPUT".to_string(),
-                                message: format!(
-                                    "Mandatory contract input tensor '{}' is unread across all active kernel paths",
-                                    t_name
-                                ),
-                                witness,
-                            });
+                            findings.push(
+                                Finding::violation(
+                                    "memory",
+                                    "DEAD_CONTRACT_INPUT",
+                                    format!(
+                                        "Mandatory contract input tensor '{}' is unread across all active kernel paths",
+                                        t_name
+                                    ),
+                                    witness,
+                                )
+                                .with_contract_fields(vec![format!("tensors.{t_name}.must_read")]),
+                            );
                         }
                     }
                     Ok(())
@@ -2179,15 +2313,18 @@ pub fn verify_memory_safety(
                             return Ok(());
                         }
                         SatOutcome::Sat(witness) => {
-                            findings.push(Finding {
-                                category: "memory".to_string(),
-                                rule_id: "OUTPUT_COVERAGE_GAP".to_string(),
-                                message: format!(
-                                    "Output tensor '{}' admits non-empty required slice with zero executed global writes",
-                                    t_name
-                                ),
-                                witness,
-                            });
+                            findings.push(
+                                Finding::violation(
+                                    "memory",
+                                    "OUTPUT_COVERAGE_GAP",
+                                    format!(
+                                        "Output tensor '{}' admits non-empty required slice with zero executed global writes",
+                                        t_name
+                                    ),
+                                    witness,
+                                )
+                                .with_contract_fields(vec![format!("tensors.{t_name}.access")]),
+                            );
                             return Ok(());
                         }
                     }
@@ -2298,15 +2435,25 @@ pub fn verify_memory_safety(
                                 ));
                             }
                             SatOutcome::Sat(witness) => {
-                                findings.push(Finding {
-                                    category: "memory".to_string(),
-                                    rule_id: "OUTPUT_COVERAGE_GAP".to_string(),
-                                    message: format!(
-                                        "Maximum written byte volume across all launched blocks and loop trips falls short of required slice on '{}'",
-                                        t_name
-                                    ),
-                                    witness,
-                                });
+                                let mut cfields = vec![format!("tensors.{t_name}.access")];
+                                if t_spec.updated_slice_bytes_expr.is_some() {
+                                    cfields
+                                        .push(format!("tensors.{t_name}.updated_slice_bytes_expr"));
+                                } else {
+                                    cfields.push(format!("tensors.{t_name}.total_elements_expr"));
+                                }
+                                findings.push(
+                                    Finding::violation(
+                                        "memory",
+                                        "OUTPUT_COVERAGE_GAP",
+                                        format!(
+                                            "Maximum written byte volume across all launched blocks and loop trips falls short of required slice on '{}'",
+                                            t_name
+                                        ),
+                                        witness,
+                                    )
+                                    .with_contract_fields(cfields),
+                                );
                             }
                         }
                     }

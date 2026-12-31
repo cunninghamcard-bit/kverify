@@ -2373,6 +2373,82 @@ pub(crate) fn int_to_fp_smt(e: &SymExpr, bits: u32, signed: bool) -> Option<Stri
     Some(format!("((_ {op} 8 24) RNE (_ bv{n} {bits}))"))
 }
 
+pub(crate) fn build_storage_input_witnesses(
+    tensor_leaves: &[(String, String, Option<SymExpr>)],
+    source_formats: &BTreeMap<String, String>,
+    contract: &KernelContract,
+    witness: &BTreeMap<String, i64>,
+) -> Vec<kverify_core::report::StorageInputWitness> {
+    let mut out = Vec::new();
+    for (sym, tensor, off_opt) in tensor_leaves {
+        let Some(&eval_i64) = witness.get(&format!("bits({sym})")) else {
+            continue;
+        };
+        let eval_u32 = eval_i64 as u32;
+        let byte_offset = match witness.get(&format!("offset({tensor},{sym})")) {
+            Some(&ov) => ov,
+            None => match off_opt.as_ref().and_then(SymExpr::eval_const_i64) {
+                Some(cv) => cv,
+                None => 0,
+            },
+        };
+        let elem_bytes = match contract.tensors.get(tensor) {
+            Some(tb) => tb.elem_bytes,
+            None => 4,
+        };
+        let fmt_tag = source_formats.get(sym).map(String::as_str);
+        let (storage_format, storage_bit_width, storage_bits_hex, le_hex) =
+            match (elem_bytes, fmt_tag) {
+                (2, Some("ext_bf16")) => {
+                    let raw16 = match witness.get(&format!("storage_bits({sym})")) {
+                        Some(&sv) => sv as u16,
+                        None => (eval_u32 >> 16) as u16,
+                    };
+                    let b = raw16.to_le_bytes();
+                    (
+                        "bf16".to_string(),
+                        16u32,
+                        format!("0x{:04x}", raw16),
+                        format!("{:02x} {:02x}", b[0], b[1]),
+                    )
+                }
+                (2, Some("ext_f16")) => {
+                    let raw16 = match witness.get(&format!("storage_bits({sym})")) {
+                        Some(&sv) => sv as u16,
+                        None => 0u16,
+                    };
+                    let b = raw16.to_le_bytes();
+                    (
+                        "f16".to_string(),
+                        16u32,
+                        format!("0x{:04x}", raw16),
+                        format!("{:02x} {:02x}", b[0], b[1]),
+                    )
+                }
+                _ => {
+                    let b = eval_u32.to_le_bytes();
+                    (
+                        "f32".to_string(),
+                        32u32,
+                        format!("0x{:08x}", eval_u32),
+                        format!("{:02x} {:02x} {:02x} {:02x}", b[0], b[1], b[2], b[3]),
+                    )
+                }
+            };
+        out.push(kverify_core::report::StorageInputWitness {
+            symbol: sym.clone(),
+            tensor: tensor.clone(),
+            byte_offset,
+            storage_format,
+            storage_bit_width,
+            storage_bits_hex,
+            little_endian_bytes_hex: le_hex,
+            eval_f32_bits_hex: format!("0x{:08x}", eval_u32),
+        });
+    }
+    out
+}
+
 pub(crate) fn declare_input(
     sym: &str,
     bytes: i64,
@@ -4084,9 +4160,13 @@ fn conversion_bounds(state: &EvalState<'_>) -> BTreeMap<String, (i128, i128)> {
             continue;
         };
         let (min, max) = if tag.starts_with("__f2i_u32_") {
-            (0.0, f64::from(u32::MAX))
+            (0.0, 4_294_967_040.0)
         } else if tag.starts_with("__f2i_s32_") {
-            (f64::from(i32::MIN), f64::from(i32::MAX))
+            (-2_147_483_648.0, 2_147_483_520.0)
+        } else if tag.starts_with("__f2i_s64_") {
+            (-9_223_372_036_854_775_808.0, 9_223_371_487_098_961_920.0)
+        } else if tag.starts_with("__f2i_u64_") {
+            (0.0, 18_446_742_974_197_923_840.0)
         } else {
             continue;
         };
@@ -4116,6 +4196,548 @@ fn conversion_bounds(state: &EvalState<'_>) -> BTreeMap<String, (i128, i128)> {
         }
     }
     bounds
+}
+
+fn instantiate_sym_for_f2i_instance(
+    expr: &SymExpr,
+    inst_tag: Option<&str>,
+    has_nd_grid: bool,
+    all_ob_vars: &BTreeSet<String>,
+) -> SymExpr {
+    let Some(tag) = inst_tag else {
+        return expr.clone();
+    };
+    if let Some(idx_s) = tag.strip_prefix("blk_") {
+        let mut out =
+            kverify_ir::expr::subst_sym(expr, "tid", &SymExpr::Var(format!("__kv_tid{idx_s}")));
+        out = kverify_ir::expr::subst_sym(
+            &out,
+            "sub_block_idx",
+            &SymExpr::Var(format!("__kv_sb{idx_s}")),
+        );
+        out = kverify_ir::expr::subst_sym(
+            &out,
+            "__dma_row",
+            &SymExpr::Var(format!("__dma_row_{idx_s}")),
+        );
+        if has_nd_grid {
+            out = kverify_ir::expr::subst_sym(&out, "block_idx", &SymExpr::Const(0));
+            out = kverify_ir::expr::subst_sym(
+                &out,
+                "ctaid_x",
+                &SymExpr::Var(format!("__kv_ctaid_x_{idx_s}")),
+            );
+            out = kverify_ir::expr::subst_sym(
+                &out,
+                "ctaid_y",
+                &SymExpr::Var(format!("__kv_ctaid_y_{idx_s}")),
+            );
+            out = kverify_ir::expr::subst_sym(
+                &out,
+                "ctaid_z",
+                &SymExpr::Var(format!("__kv_ctaid_z_{idx_s}")),
+            );
+        } else {
+            out = kverify_ir::expr::subst_sym(
+                &out,
+                "block_idx",
+                &SymExpr::Var(format!("__kv_b{idx_s}")),
+            );
+        }
+        let iv_pref = format!("__kv_iv{idx_s}_");
+        for v in all_ob_vars {
+            if let Some(orig_iv) = v.strip_prefix(&iv_pref) {
+                out = kverify_ir::expr::subst_sym(&out, orig_iv, &SymExpr::Var(v.clone()));
+            }
+        }
+        return crate::smt::suffix_opaque_vars_sym(&out, &format!("@{tag}"));
+    }
+    if let Some(side) = tag.strip_prefix("thr_") {
+        let mut out =
+            kverify_ir::expr::subst_sym(expr, "tid", &SymExpr::Var(format!("__kv_tid_{side}")));
+        let iv_pref = format!("__kv_iv_{side}_");
+        for v in all_ob_vars {
+            if let Some(orig_iv) = v.strip_prefix(&iv_pref) {
+                out = kverify_ir::expr::subst_sym(&out, orig_iv, &SymExpr::Var(v.clone()));
+            }
+        }
+        return crate::smt::suffix_opaque_vars_sym(&out, &format!("@{tag}"));
+    }
+    expr.clone()
+}
+
+fn instantiate_bool_for_f2i_instance(
+    bexpr: &BoolExpr,
+    inst_tag: Option<&str>,
+    has_nd_grid: bool,
+    all_ob_vars: &BTreeSet<String>,
+) -> BoolExpr {
+    let Some(tag) = inst_tag else {
+        return bexpr.clone();
+    };
+    if let Some(idx_s) = tag.strip_prefix("blk_") {
+        let mut out =
+            kverify_ir::expr::subst_bool(bexpr, "tid", &SymExpr::Var(format!("__kv_tid{idx_s}")));
+        out = kverify_ir::expr::subst_bool(
+            &out,
+            "sub_block_idx",
+            &SymExpr::Var(format!("__kv_sb{idx_s}")),
+        );
+        out = kverify_ir::expr::subst_bool(
+            &out,
+            "__dma_row",
+            &SymExpr::Var(format!("__dma_row_{idx_s}")),
+        );
+        if has_nd_grid {
+            out = kverify_ir::expr::subst_bool(&out, "block_idx", &SymExpr::Const(0));
+            out = kverify_ir::expr::subst_bool(
+                &out,
+                "ctaid_x",
+                &SymExpr::Var(format!("__kv_ctaid_x_{idx_s}")),
+            );
+            out = kverify_ir::expr::subst_bool(
+                &out,
+                "ctaid_y",
+                &SymExpr::Var(format!("__kv_ctaid_y_{idx_s}")),
+            );
+            out = kverify_ir::expr::subst_bool(
+                &out,
+                "ctaid_z",
+                &SymExpr::Var(format!("__kv_ctaid_z_{idx_s}")),
+            );
+        } else {
+            out = kverify_ir::expr::subst_bool(
+                &out,
+                "block_idx",
+                &SymExpr::Var(format!("__kv_b{idx_s}")),
+            );
+        }
+        let iv_pref = format!("__kv_iv{idx_s}_");
+        for v in all_ob_vars {
+            if let Some(orig_iv) = v.strip_prefix(&iv_pref) {
+                out = kverify_ir::expr::subst_bool(&out, orig_iv, &SymExpr::Var(v.clone()));
+            }
+        }
+        return crate::smt::suffix_opaque_vars_bool(&out, &format!("@{tag}"));
+    }
+    if let Some(side) = tag.strip_prefix("thr_") {
+        let mut out =
+            kverify_ir::expr::subst_bool(bexpr, "tid", &SymExpr::Var(format!("__kv_tid_{side}")));
+        let iv_pref = format!("__kv_iv_{side}_");
+        for v in all_ob_vars {
+            if let Some(orig_iv) = v.strip_prefix(&iv_pref) {
+                out = kverify_ir::expr::subst_bool(&out, orig_iv, &SymExpr::Var(v.clone()));
+            }
+        }
+        return crate::smt::suffix_opaque_vars_bool(&out, &format!("@{tag}"));
+    }
+    bexpr.clone()
+}
+
+fn instantiate_val_for_f2i_instance(
+    ve: &ValueExpr,
+    inst_tag: Option<&str>,
+    has_nd_grid: bool,
+    all_ob_vars: &BTreeSet<String>,
+) -> ValueExpr {
+    match ve {
+        ValueExpr::Input {
+            tensor,
+            byte_offset,
+        } => ValueExpr::Input {
+            tensor: tensor.clone(),
+            byte_offset: instantiate_sym_for_f2i_instance(
+                byte_offset,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            ),
+        },
+        ValueExpr::FromInt(se, bits, signed) => ValueExpr::FromInt(
+            instantiate_sym_for_f2i_instance(se, inst_tag, has_nd_grid, all_ob_vars),
+            *bits,
+            *signed,
+        ),
+        ValueExpr::Unary { op, arg } => ValueExpr::Unary {
+            op: op.clone(),
+            arg: Box::new(instantiate_val_for_f2i_instance(
+                arg,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            )),
+        },
+        ValueExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            commutative,
+        } => ValueExpr::Binary {
+            op: op.clone(),
+            lhs: Box::new(instantiate_val_for_f2i_instance(
+                lhs,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            )),
+            rhs: Box::new(instantiate_val_for_f2i_instance(
+                rhs,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            )),
+            commutative: *commutative,
+        },
+        ValueExpr::Select {
+            cond,
+            cond_bool,
+            then_val,
+            else_val,
+        } => ValueExpr::Select {
+            cond: cond.clone(),
+            cond_bool: cond_bool.as_ref().map(|cb| {
+                Box::new(instantiate_bool_for_f2i_instance(
+                    cb,
+                    inst_tag,
+                    has_nd_grid,
+                    all_ob_vars,
+                ))
+            }),
+            then_val: Box::new(instantiate_val_for_f2i_instance(
+                then_val,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            )),
+            else_val: Box::new(instantiate_val_for_f2i_instance(
+                else_val,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            )),
+        },
+        ValueExpr::Reduce {
+            op,
+            elem_count,
+            topology,
+            arg,
+        } => ValueExpr::Reduce {
+            op: op.clone(),
+            elem_count: *elem_count,
+            topology: *topology,
+            arg: Box::new(instantiate_val_for_f2i_instance(
+                arg,
+                inst_tag,
+                has_nd_grid,
+                all_ob_vars,
+            )),
+        },
+        other => other.clone(),
+    }
+}
+
+struct F2iFpCompiler<'a> {
+    contract: &'a KernelContract,
+    decls: String,
+    defs: String,
+    tensor_leaves: Vec<(String, String, Option<SymExpr>)>,
+    int_bool_bindings: Vec<(String, BoolExpr)>,
+    source_formats: BTreeMap<String, String>,
+    temp_counter: usize,
+}
+
+impl<'a> F2iFpCompiler<'a> {
+    fn emit_tensor_domain(&mut self, sym: &str, tensor: &str) {
+        let Some(tb) = self.contract.tensors.get(tensor) else {
+            return;
+        };
+        if let Some(dom) = tb.value_domain {
+            emit_num_domain_smt2(
+                sym,
+                dom,
+                tb.min_abs_f32_bits,
+                tb.max_abs_f32_bits,
+                &mut self.decls,
+            );
+        } else {
+            if let Some(min_b) = tb.min_abs_f32_bits {
+                self.decls.push_str(&format!(
+                    "(assert (fp.geq (fp.abs {sym}) {}))\n",
+                    f32_bits_to_smt2(min_b)
+                ));
+            }
+            if let Some(max_b) = tb.max_abs_f32_bits {
+                self.decls.push_str(&format!(
+                    "(assert (or (fp.isInfinite {sym}) (fp.leq (fp.abs {sym}) {})))\n",
+                    f32_bits_to_smt2(max_b)
+                ));
+            }
+        }
+    }
+
+    fn bind_temp(&mut self, expr_smt: String) -> String {
+        let idx = self.temp_counter;
+        self.temp_counter += 1;
+        let name = format!("__f2i_fp_t_{idx}");
+        self.defs.push_str(&format!(
+            "(define-fun {name} () (_ FloatingPoint 8 24) {expr_smt})\n"
+        ));
+        name
+    }
+
+    fn compile(&mut self, ve: &ValueExpr) -> Option<String> {
+        match ve {
+            ValueExpr::F32(s) => {
+                let f = parse_const_f32(s.trim())?;
+                Some(f32_bits_to_smt2(f.to_bits()))
+            }
+            ValueExpr::Bits {
+                width: 32, value, ..
+            } => {
+                let b = u32::try_from(*value).ok()?;
+                Some(f32_bits_to_smt2(b))
+            }
+            ValueExpr::FromInt(se, bits, signed) => int_to_fp_smt(se, *bits, *signed),
+            ValueExpr::Unary { op, arg }
+                if (op == "ext_bf16" || op == "ext_f16")
+                    && matches!(arg.as_ref(), ValueExpr::Input { .. }) =>
+            {
+                let ValueExpr::Input {
+                    tensor,
+                    byte_offset,
+                } = arg.as_ref()
+                else {
+                    return None;
+                };
+                let tb = self.contract.tensors.get(tensor)?;
+                if tb.elem_bytes != 2 {
+                    return None;
+                }
+                let idx = self.tensor_leaves.len();
+                let sym = format!("__fp_f2i_in_{idx}");
+                let fmt = if op == "ext_bf16" { "8 8" } else { "5 11" };
+                self.decls.push_str(&format!(
+                    "(declare-const {sym}_source (_ FloatingPoint {fmt}))\n(declare-const {sym} (_ FloatingPoint 8 24))\n(assert (= {sym} ((_ to_fp 8 24) RNE {sym}_source)))\n"
+                ));
+                self.emit_tensor_domain(&sym, tensor);
+                self.source_formats.insert(sym.clone(), op.clone());
+                self.tensor_leaves
+                    .push((sym.clone(), tensor.clone(), Some(byte_offset.clone())));
+                Some(sym)
+            }
+            ValueExpr::Input {
+                tensor,
+                byte_offset,
+            } => {
+                let tb = self.contract.tensors.get(tensor)?;
+                if tb.elem_bytes != 4 {
+                    return None;
+                }
+                let idx = self.tensor_leaves.len();
+                let sym = format!("__fp_f2i_in_{idx}");
+                self.decls
+                    .push_str(&format!("(declare-const {sym} (_ FloatingPoint 8 24))\n"));
+                self.emit_tensor_domain(&sym, tensor);
+                self.tensor_leaves
+                    .push((sym.clone(), tensor.clone(), Some(byte_offset.clone())));
+                Some(sym)
+            }
+            ValueExpr::Var(pk) => {
+                let sb = self.contract.scalar_bindings.get(pk)?;
+                if let Some(rb) = sb.raw_bits {
+                    let b = u32::try_from(rb).ok()?;
+                    return Some(f32_bits_to_smt2(b));
+                }
+                if sb.value_domain.is_none()
+                    && sb.min_abs_f32_bits.is_none()
+                    && sb.max_abs_f32_bits.is_none()
+                {
+                    let f = sb.expr.trim().parse::<f32>().ok()?;
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    return Some(f32_bits_to_smt2(f.to_bits()));
+                }
+                let clean: String = pk
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let sym = format!("__fp_f2i_param_{}_{}", clean, self.temp_counter);
+                self.temp_counter += 1;
+                self.decls
+                    .push_str(&format!("(declare-const {sym} (_ FloatingPoint 8 24))\n"));
+                emit_num_domain_smt2(
+                    &sym,
+                    sb.value_domain.map_or(FloatValueDomain::Finite, |d| d),
+                    sb.min_abs_f32_bits,
+                    sb.max_abs_f32_bits,
+                    &mut self.decls,
+                );
+                Some(sym)
+            }
+            ValueExpr::Unary { op, arg } => {
+                let a = self.compile(arg)?;
+                let expr = match op.as_str() {
+                    "neg" | "vneg" => format!("(fp.neg {a})"),
+                    "abs" | "vabs" => format!("(fp.abs {a})"),
+                    "sqrt" | "vsqrt" => format!("(fp.sqrt RNE {a})"),
+                    "saturate" => saturate(&a),
+                    "cvt_bf16" | "cvt_f16" => narrow_float_smt(op, &a, "RNE")?,
+                    _ => return None,
+                };
+                Some(self.bind_temp(expr))
+            }
+            ValueExpr::Binary { op, lhs, rhs, .. } => {
+                let a = self.compile(lhs)?;
+                let b = self.compile(rhs)?;
+                let expr = match op.as_str() {
+                    "add" | "vadd" => format!("(fp.add RNE {a} {b})"),
+                    "sub" | "vsub" => format!("(fp.sub RNE {a} {b})"),
+                    "mul" | "vmul" => format!("(fp.mul RNE {a} {b})"),
+                    "div" | "vdiv" => format!("(fp.div RNE {a} {b})"),
+                    "max" | "vmax" => format!("(fp.max {a} {b})"),
+                    "min" | "vmin" => format!("(fp.min {a} {b})"),
+                    _ => return None,
+                };
+                Some(self.bind_temp(expr))
+            }
+            ValueExpr::Select {
+                cond_bool: Some(cb),
+                then_val,
+                else_val,
+                ..
+            } => {
+                let t = self.compile(then_val)?;
+                let e = self.compile(else_val)?;
+                let b_idx = self.int_bool_bindings.len();
+                let bname = format!("__f2i_sel_cond_{b_idx}");
+                self.int_bool_bindings.push((bname.clone(), (**cb).clone()));
+                Some(self.bind_temp(format!("(ite {bname} {t} {e})")))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct F2iJointPreimageQuery {
+    pub script: String,
+    pub tensor_leaves: Vec<(String, String, Option<SymExpr>)>,
+    pub int_bool_bindings: Vec<(String, BoolExpr)>,
+    pub source_formats: BTreeMap<String, String>,
+}
+
+pub(crate) fn build_f2i_joint_preimage_query(
+    targets: &[(String, i64)],
+    f2i_sources: &BTreeMap<String, ValueExpr>,
+    contract: &KernelContract,
+    all_ob_vars: &BTreeSet<String>,
+) -> Option<F2iJointPreimageQuery> {
+    let mut comp = F2iFpCompiler {
+        contract,
+        decls: String::new(),
+        defs: String::new(),
+        tensor_leaves: Vec::new(),
+        int_bool_bindings: Vec::new(),
+        source_formats: BTreeMap::new(),
+        temp_counter: 0,
+    };
+    let mut assertions = String::new();
+    let has_nd_grid = contract.has_nd_grid();
+
+    for (fv, raw_k) in targets {
+        let (base_fv, inst_opt) = match fv.split_once('@') {
+            Some((b, inst)) => (b, Some(inst)),
+            None => (fv.as_str(), None),
+        };
+        let base_ve = f2i_sources.get(base_fv)?;
+        let inst_ve = instantiate_val_for_f2i_instance(base_ve, inst_opt, has_nd_grid, all_ob_vars);
+        let tag = base_fv.split(':').next()?;
+        if let Some(pred) = tag.strip_prefix("__f2i_cmpf_") {
+            let ValueExpr::Binary { lhs, rhs, .. } = &inst_ve else {
+                return None;
+            };
+            let fa = comp.compile(lhs)?;
+            let fb = comp.compile(rhs)?;
+            let cmp_smt = match pred {
+                "false" => "false".to_string(),
+                "true" => "true".to_string(),
+                "oeq" => format!("(fp.eq {fa} {fb})"),
+                "ogt" => format!("(fp.gt {fa} {fb})"),
+                "oge" => format!("(fp.geq {fa} {fb})"),
+                "olt" => format!("(fp.lt {fa} {fb})"),
+                "ole" => format!("(fp.leq {fa} {fb})"),
+                "one" => format!(
+                    "(and (not (fp.isNaN {fa})) (not (fp.isNaN {fb})) (not (fp.eq {fa} {fb})))"
+                ),
+                "ord" => format!("(and (not (fp.isNaN {fa})) (not (fp.isNaN {fb})))"),
+                "ueq" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}) (fp.eq {fa} {fb}))"),
+                "ugt" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}) (fp.gt {fa} {fb}))"),
+                "uge" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}) (fp.geq {fa} {fb}))"),
+                "ult" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}) (fp.lt {fa} {fb}))"),
+                "ule" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}) (fp.leq {fa} {fb}))"),
+                "une" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}) (not (fp.eq {fa} {fb})))"),
+                "uno" => format!("(or (fp.isNaN {fa}) (fp.isNaN {fb}))"),
+                _ => return None,
+            };
+            if *raw_k == 1 {
+                assertions.push_str(&format!("(assert {cmp_smt})\n"));
+            } else if *raw_k == 0 {
+                assertions.push_str(&format!("(assert (not {cmp_smt}))\n"));
+            } else {
+                return None;
+            }
+            continue;
+        }
+        let term = comp.compile(&inst_ve)?;
+        let rm = if tag.contains("_rzi_") {
+            "RTZ"
+        } else if tag.contains("_rpi_") {
+            "RTP"
+        } else if tag.contains("_rmi_") {
+            "RTN"
+        } else {
+            "RNE"
+        };
+        let st = if tag.ends_with("_true") {
+            comp.bind_temp(format!(
+                "(ite (fp.isSubnormal {term}) (_ +zero 8 24) {term})"
+            ))
+        } else {
+            term
+        };
+        if tag.starts_with("__f2i_s32_") {
+            let sv = i32::try_from(*raw_k).ok()?;
+            assertions.push_str(&format!(
+                "(assert (and (not (fp.isNaN {st})) (not (fp.isInfinite {st})) (fp.geq {st} ((_ to_fp 8 24) #xcf000000)) (fp.lt {st} ((_ to_fp 8 24) #x4f000000)) (= ((_ fp.to_sbv 32) {rm} {st}) #x{:08x})))\n",
+                sv as u32
+            ));
+        } else if tag.starts_with("__f2i_u32_") {
+            let uv = u32::try_from(*raw_k).ok()?;
+            assertions.push_str(&format!(
+                "(assert (and (not (fp.isNaN {st})) (not (fp.isInfinite {st})) (fp.gt {st} ((_ to_fp 8 24) #xbf800000)) (fp.lt {st} ((_ to_fp 8 24) #x4f800000)) (= ((_ fp.to_ubv 32) {rm} {st}) #x{:08x})))\n",
+                uv
+            ));
+        } else if tag.starts_with("__f2i_s64_") {
+            assertions.push_str(&format!(
+                "(assert (and (not (fp.isNaN {st})) (not (fp.isInfinite {st})) (fp.geq {st} ((_ to_fp 8 24) #xdf000000)) (fp.lt {st} ((_ to_fp 8 24) #x5f000000)) (= ((_ fp.to_sbv 64) {rm} {st}) #x{:016x})))\n",
+                *raw_k as u64
+            ));
+        } else if tag.starts_with("__f2i_u64_") {
+            assertions.push_str(&format!(
+                "(assert (and (not (fp.isNaN {st})) (not (fp.isInfinite {st})) (fp.gt {st} ((_ to_fp 8 24) #xbf800000)) (fp.lt {st} ((_ to_fp 8 24) #x5f800000)) (= ((_ fp.to_ubv 64) {rm} {st}) #x{:016x})))\n",
+                *raw_k as u64
+            ));
+        } else {
+            return None;
+        }
+    }
+
+    Some(F2iJointPreimageQuery {
+        script: format!("{}{}{}", comp.decls, comp.defs, assertions),
+        tensor_leaves: comp.tensor_leaves,
+        int_bool_bindings: comp.int_bool_bindings,
+        source_formats: comp.source_formats,
+    })
 }
 
 pub fn verify_numerical_domain(
@@ -4739,6 +5361,8 @@ pub fn verify_numerical_domain(
     struct NumCheckSite<'a> {
         buffer: String,
         site_label: String,
+        op_id: Option<usize>,
+        val_reg: Option<&'a str>,
         raw_reg: Option<&'a str>,
         ve: &'a ValueExpr,
         qf_ve: &'a ValueExpr,
@@ -4771,6 +5395,8 @@ pub fn verify_numerical_domain(
             check_sites.push(NumCheckSite {
                 buffer: vop.dst.clone(),
                 site_label: format!("val_op:{}", vop.dst),
+                op_id: None,
+                val_reg: Some(vop.dst.as_str()),
                 raw_reg: raw_r,
                 ve: &vop.value_expr,
                 qf_ve: &vop.value_expr,
@@ -4820,6 +5446,8 @@ pub fn verify_numerical_domain(
                     check_sites.push(NumCheckSite {
                         buffer: buffer.clone(),
                         site_label: format!("gm_store:{}:op{}", buffer, op_id),
+                        op_id: Some(*op_id),
+                        val_reg: None,
                         raw_reg: None,
                         ve,
                         qf_ve,
@@ -5137,17 +5765,45 @@ pub fn verify_numerical_domain(
                             let dedup_k = (rule_id.to_string(), buffer.clone());
                             if !reported_keys.contains(&dedup_k) {
                                 reported_keys.insert(dedup_k);
-                                findings.push(Finding {
-                                        category: "numerical".to_string(),
-                                        rule_id: rule_id.to_string(),
-                                        message: format!(
+                                let mut locs = Vec::new();
+                                if let Some(oid) = site_item.op_id {
+                                    if let Some(sr) = kernel.locations.op_sites.get(&oid) {
+                                        locs.push(sr.into_location("primary"));
+                                    }
+                                } else if let Some(vr) = site_item.val_reg {
+                                    if let Some(sr) = kernel.locations.val_sites.get(vr) {
+                                        locs.push(sr.into_location("primary"));
+                                    }
+                                }
+                                let storage_inputs = build_storage_input_witnesses(
+                                    &tensor_leaves,
+                                    &builder.source_formats,
+                                    contract,
+                                    &witness,
+                                );
+                                let mut cfields = Vec::new();
+                                for (_, t_n, _) in &tensor_leaves {
+                                    let fld = format!("tensors.{t_n}.value_domain");
+                                    if !cfields.contains(&fld) {
+                                        cfields.push(fld);
+                                    }
+                                }
+                                findings.push(
+                                    Finding::violation(
+                                        "numerical",
+                                        rule_id,
+                                        format!(
                                             "Global output '{}' admits IEEE-754 numerical violation {}: {}",
                                             buffer,
                                             format_bits(fv.bits | NAN_BIT),
                                             detail
                                         ),
                                         witness,
-                                    });
+                                    )
+                                    .with_locations(locs)
+                                    .with_contract_fields(cfields)
+                                    .with_storage_inputs(storage_inputs),
+                                );
                             }
                         }
                     }

@@ -368,6 +368,77 @@ impl TensorBinding {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContractProvenance {
+    pub build_id: String,
+    pub source_sha256: Option<String>,
+    pub ir_sha256: Option<String>,
+    pub compiler: Option<String>,
+    pub compile_options: Vec<String>,
+    pub signature: Vec<String>,
+    pub specialization_constants: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedTensorLayout {
+    pub dtype: String,
+    pub elem_bytes: i64,
+    pub shape: Vec<i64>,
+    pub strides: Vec<i64>,
+    pub storage_offset_elems: i64,
+    pub total_storage_elems: i64,
+    pub alias_group: Option<String>,
+    pub access: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedScalarValue {
+    pub dtype: String,
+    pub int_value: Option<i64>,
+    pub raw_bits_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedTmaDescriptor {
+    pub elem_bytes: i64,
+    pub global_dims: Vec<i64>,
+    pub global_strides_bytes: Vec<i64>,
+    pub box_dims: Vec<i64>,
+    pub elem_strides: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedLaunchRecord {
+    pub build_id: String,
+    pub grid: [i64; 3],
+    pub block: [i64; 3],
+    pub dynamic_shared_mem_bytes: Option<i64>,
+    pub tensors: BTreeMap<String, ObservedTensorLayout>,
+    pub scalars: BTreeMap<String, ObservedScalarValue>,
+    pub tma_descriptors: BTreeMap<String, ObservedTmaDescriptor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputToleranceSpec {
+    pub atol_bits: u64,
+    pub rtol_bits: u64,
+    pub symmetric: bool,
+}
+
+impl OutputToleranceSpec {
+    pub fn atol(&self) -> f64 {
+        f64::from_bits(self.atol_bits)
+    }
+
+    pub fn rtol(&self) -> f64 {
+        f64::from_bits(self.rtol_bits)
+    }
+
+    pub fn is_nonzero(&self) -> bool {
+        self.atol() > 0.0 || self.rtol() > 0.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelContract {
     pub kernel_name: String,
@@ -384,6 +455,9 @@ pub struct KernelContract {
     pub race_policy: Option<RacePolicy>,
     pub abi_mode: Option<AbiBindingMode>,
     pub dynamic_shared_mem_bytes_expr: Option<String>,
+    pub provenance: Option<ContractProvenance>,
+    pub observed_launches: Vec<ObservedLaunchRecord>,
+    pub output_tolerances: BTreeMap<String, OutputToleranceSpec>,
 }
 
 impl KernelContract {
@@ -647,6 +721,77 @@ struct RawTensorBinding {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawContractProvenance {
+    build_id: String,
+    source_sha256: Option<String>,
+    ir_sha256: Option<String>,
+    compiler: Option<String>,
+    compile_options: Option<Vec<String>>,
+    signature: Option<Vec<String>>,
+    specialization_constants: Option<OrderedEntries<serde_json::Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawObservedTensorLayout {
+    dtype: String,
+    elem_bytes: i64,
+    shape: Vec<i64>,
+    strides: Vec<i64>,
+    storage_offset_elems: i64,
+    total_storage_elems: i64,
+    alias_group: Option<String>,
+    access: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawObservedScalarValue {
+    dtype: String,
+    int_value: Option<i64>,
+    raw_bits_hex: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawObservedTmaDescriptor {
+    elem_bytes: i64,
+    global_dims: Vec<i64>,
+    global_strides_bytes: Vec<i64>,
+    box_dims: Vec<i64>,
+    elem_strides: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawObservedLaunchRecord {
+    build_id: String,
+    grid: [i64; 3],
+    block: [i64; 3],
+    dynamic_shared_mem_bytes: Option<i64>,
+    tensors: OrderedEntries<RawObservedTensorLayout>,
+    scalars: Option<OrderedEntries<RawObservedScalarValue>>,
+    tma_descriptors: Option<OrderedEntries<RawObservedTmaDescriptor>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOutputToleranceSpec {
+    atol: serde_json::Number,
+    rtol: serde_json::Number,
+    symmetric: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLaunchTraceBundle {
+    kernel_name: String,
+    provenance: RawContractProvenance,
+    observed_launches: Vec<RawObservedLaunchRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawContract {
     kernel_name: String,
     dims: OrderedEntries<RawDimBound>,
@@ -659,6 +804,217 @@ struct RawContract {
     race_policy: Option<RacePolicy>,
     abi_mode: Option<AbiBindingMode>,
     dynamic_shared_mem_bytes_expr: Option<String>,
+    provenance: Option<RawContractProvenance>,
+    observed_launches: Option<Vec<RawObservedLaunchRecord>>,
+    output_tolerances: Option<OrderedEntries<RawOutputToleranceSpec>>,
+}
+
+fn validate_sha256_opt(opt: &Option<String>, ctx: &str) -> Result<(), String> {
+    if let Some(ref s) = opt {
+        if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Invalid 64-character hex SHA-256 digest '{}' in {}",
+                s, ctx
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_provenance(raw: RawContractProvenance, ctx: &str) -> Result<ContractProvenance, String> {
+    let p_ctx = format!("{}.provenance", ctx);
+    if raw.build_id.trim().is_empty() {
+        return Err(format!("Empty provenance build_id in {}", p_ctx));
+    }
+    validate_sha256_opt(&raw.source_sha256, &format!("{}.source_sha256", p_ctx))?;
+    validate_sha256_opt(&raw.ir_sha256, &format!("{}.ir_sha256", p_ctx))?;
+    let compile_options = match raw.compile_options {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let signature = match raw.signature {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let mut specialization_constants = BTreeMap::new();
+    if let Some(sc) = raw.specialization_constants {
+        for (k, v) in sc.0 {
+            if k.trim().is_empty() {
+                return Err(format!("Empty specialization constant name in {}", p_ctx));
+            }
+            specialization_constants.insert(k, v);
+        }
+    }
+    Ok(ContractProvenance {
+        build_id: raw.build_id,
+        source_sha256: raw.source_sha256,
+        ir_sha256: raw.ir_sha256,
+        compiler: raw.compiler,
+        compile_options,
+        signature,
+        specialization_constants,
+    })
+}
+
+fn parse_observed_launch(
+    raw: RawObservedLaunchRecord,
+    expected_build_id: Option<&str>,
+    ctx: &str,
+) -> Result<ObservedLaunchRecord, String> {
+    if raw.build_id.trim().is_empty() {
+        return Err(format!("Empty build_id in {}", ctx));
+    }
+    if let Some(exp) = expected_build_id {
+        if raw.build_id != exp {
+            return Err(format!(
+                "Observed launch build_id '{}' does not match provenance build_id '{}' in {}",
+                raw.build_id, exp, ctx
+            ));
+        }
+    }
+    for (ax, &g) in ["x", "y", "z"].iter().zip(raw.grid.iter()) {
+        if g < 1 {
+            return Err(format!(
+                "Observed launch grid.{} ({}) must be >= 1 in {}",
+                ax, g, ctx
+            ));
+        }
+    }
+    for (ax, &b) in ["x", "y", "z"].iter().zip(raw.block.iter()) {
+        if b < 1 {
+            return Err(format!(
+                "Observed launch block.{} ({}) must be >= 1 in {}",
+                ax, b, ctx
+            ));
+        }
+    }
+    if let Some(smem) = raw.dynamic_shared_mem_bytes {
+        if smem < 0 {
+            return Err(format!("Negative dynamic_shared_mem_bytes in {}", ctx));
+        }
+    }
+    let mut tensors = BTreeMap::new();
+    for (tname, rt) in raw.tensors.0 {
+        let t_ctx = format!("{}.tensors.{}", ctx, tname);
+        if rt.dtype.trim().is_empty() {
+            return Err(format!("Empty dtype in {}", t_ctx));
+        }
+        if rt.elem_bytes < 1 {
+            return Err(format!("Invalid elem_bytes in {}", t_ctx));
+        }
+        if rt.shape.len() != rt.strides.len() {
+            return Err(format!(
+                "Mismatched shape rank ({}) and strides rank ({}) in {}",
+                rt.shape.len(),
+                rt.strides.len(),
+                t_ctx
+            ));
+        }
+        if rt.shape.iter().any(|&d| d < 0) {
+            return Err(format!("Negative dimension in shape of {}", t_ctx));
+        }
+        if rt.storage_offset_elems < 0 || rt.total_storage_elems < 0 {
+            return Err(format!("Negative storage extent in {}", t_ctx));
+        }
+        if let Some(ref acc) = rt.access {
+            if acc != "read_only" && acc != "write_only" && acc != "read_write" {
+                return Err(format!(
+                    "Invalid observed tensor access '{}' in {}",
+                    acc, t_ctx
+                ));
+            }
+        }
+        tensors.insert(
+            tname,
+            ObservedTensorLayout {
+                dtype: rt.dtype,
+                elem_bytes: rt.elem_bytes,
+                shape: rt.shape,
+                strides: rt.strides,
+                storage_offset_elems: rt.storage_offset_elems,
+                total_storage_elems: rt.total_storage_elems,
+                alias_group: rt.alias_group,
+                access: rt.access,
+            },
+        );
+    }
+    let mut scalars = BTreeMap::new();
+    if let Some(raw_sc) = raw.scalars {
+        for (sname, rs) in raw_sc.0 {
+            let s_ctx = format!("{}.scalars.{}", ctx, sname);
+            if rs.dtype.trim().is_empty() {
+                return Err(format!("Empty scalar dtype in {}", s_ctx));
+            }
+            if rs.int_value.is_none() && rs.raw_bits_hex.is_none() {
+                return Err(format!(
+                    "Observed scalar must record int_value or raw_bits_hex in {}",
+                    s_ctx
+                ));
+            }
+            let _ = parse_opt_raw_bits(rs.raw_bits_hex.clone(), &s_ctx)?;
+            scalars.insert(
+                sname,
+                ObservedScalarValue {
+                    dtype: rs.dtype,
+                    int_value: rs.int_value,
+                    raw_bits_hex: rs.raw_bits_hex,
+                },
+            );
+        }
+    }
+    let mut tma_descriptors = BTreeMap::new();
+    if let Some(raw_tma) = raw.tma_descriptors {
+        for (dname, rd) in raw_tma.0 {
+            let d_ctx = format!("{}.tma_descriptors.{}", ctx, dname);
+            if rd.elem_bytes < 1
+                || rd.global_dims.is_empty()
+                || rd.global_dims.len() != rd.box_dims.len()
+                || rd.global_dims.len() != rd.elem_strides.len()
+            {
+                return Err(format!(
+                    "Invalid TMA descriptor rank or elem_bytes in {}",
+                    d_ctx
+                ));
+            }
+            tma_descriptors.insert(
+                dname,
+                ObservedTmaDescriptor {
+                    elem_bytes: rd.elem_bytes,
+                    global_dims: rd.global_dims,
+                    global_strides_bytes: rd.global_strides_bytes,
+                    box_dims: rd.box_dims,
+                    elem_strides: rd.elem_strides,
+                },
+            );
+        }
+    }
+    Ok(ObservedLaunchRecord {
+        build_id: raw.build_id,
+        grid: raw.grid,
+        block: raw.block,
+        dynamic_shared_mem_bytes: raw.dynamic_shared_mem_bytes,
+        tensors,
+        scalars,
+        tma_descriptors,
+    })
+}
+
+fn parse_nonneg_finite_f64_bits(num: &serde_json::Number, ctx: &str) -> Result<u64, String> {
+    let tok = num.as_str().trim();
+    if tok.starts_with('-') {
+        return Err(format!("Tolerance '{}' must be >= 0 in {}", tok, ctx));
+    }
+    let val = tok
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid tolerance '{}' in {}", tok, ctx))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "Tolerance '{}' must be finite and >= 0 in {}",
+            tok, ctx
+        ));
+    }
+    let canonical = if val == 0.0 { 0.0f64 } else { val };
+    Ok(canonical.to_bits())
 }
 
 fn is_symbolic_ident(s: &str) -> bool {
@@ -1257,6 +1613,53 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
         );
     }
 
+    let provenance = match raw.provenance {
+        Some(rp) => Some(parse_provenance(rp, ctx)?),
+        None => None,
+    };
+    let exp_bid = provenance.as_ref().map(|p| p.build_id.as_str());
+    let mut observed_launches = Vec::new();
+    if let Some(raw_obs) = raw.observed_launches {
+        for (idx, ro) in raw_obs.into_iter().enumerate() {
+            observed_launches.push(parse_observed_launch(
+                ro,
+                exp_bid,
+                &format!("{}.observed_launches[{}]", ctx, idx),
+            )?);
+        }
+    }
+    let mut output_tolerances = BTreeMap::new();
+    if let Some(raw_tols) = raw.output_tolerances {
+        for (tname, rtol_spec) in raw_tols.0 {
+            let tol_ctx = format!("{}.output_tolerances.{}", ctx, tname);
+            let Some(tb) = tensors.get(&tname) else {
+                return Err(format!("Unknown output tensor '{}' in {}", tname, tol_ctx));
+            };
+            if tb.access == "read_only" {
+                return Err(format!(
+                    "Output tolerance specified for read_only tensor '{}' in {}",
+                    tname, tol_ctx
+                ));
+            }
+            let atol_bits =
+                parse_nonneg_finite_f64_bits(&rtol_spec.atol, &format!("{}.atol", tol_ctx))?;
+            let rtol_bits =
+                parse_nonneg_finite_f64_bits(&rtol_spec.rtol, &format!("{}.rtol", tol_ctx))?;
+            let symmetric = match rtol_spec.symmetric {
+                Some(b) => b,
+                None => false,
+            };
+            output_tolerances.insert(
+                tname,
+                OutputToleranceSpec {
+                    atol_bits,
+                    rtol_bits,
+                    symmetric,
+                },
+            );
+        }
+    }
+
     Ok(KernelContract {
         kernel_name: raw.kernel_name,
         dim_order,
@@ -1272,7 +1675,219 @@ pub fn parse_contract_str(text: &str, ctx: &str) -> Result<KernelContract, Strin
         race_policy: raw.race_policy,
         abi_mode: raw.abi_mode,
         dynamic_shared_mem_bytes_expr: raw.dynamic_shared_mem_bytes_expr,
+        provenance,
+        observed_launches,
+        output_tolerances,
     })
+}
+
+pub fn bind_observed_launch_to_point_contract_json(
+    trace_json: &str,
+    launch_index: usize,
+) -> Result<String, String> {
+    let raw: RawLaunchTraceBundle = serde_json::from_str(trace_json)
+        .map_err(|e| format!("JSON parse error in launch trace: {}", e))?;
+    if raw.kernel_name.trim().is_empty() {
+        return Err("Empty kernel_name in launch trace".to_string());
+    }
+    let prov = parse_provenance(raw.provenance, "trace")?;
+    if raw.observed_launches.is_empty() {
+        return Err("Launch trace contains zero observed_launches".to_string());
+    }
+    if launch_index >= raw.observed_launches.len() {
+        return Err(format!(
+            "Requested launch_index {} out of range (recorded {})",
+            launch_index,
+            raw.observed_launches.len()
+        ));
+    }
+    let mut parsed_launches = Vec::with_capacity(raw.observed_launches.len());
+    for (idx, rl) in raw.observed_launches.into_iter().enumerate() {
+        parsed_launches.push(parse_observed_launch(
+            rl,
+            Some(prov.build_id.as_str()),
+            &format!("trace.observed_launches[{}]", idx),
+        )?);
+    }
+    let obs = &parsed_launches[launch_index];
+    let mut alias_groups: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for (tname, tl) in &obs.tensors {
+        let acc = match tl.access.as_deref() {
+            Some(a) => a,
+            None => {
+                return Err(format!(
+                    "Observed tensor '{}' must declare explicit access ('read_only', 'write_only', or 'read_write') to synthesize point contract",
+                    tname
+                ));
+            }
+        };
+        if let Some(ref ag) = tl.alias_group {
+            alias_groups
+                .entry(ag.as_str())
+                .or_default()
+                .push((tname.as_str(), acc));
+        }
+    }
+    for (ag, members) in alias_groups {
+        if members.len() > 1 && members.iter().any(|(_, acc)| *acc != "read_only") {
+            let names: Vec<&str> = members.iter().map(|(n, _)| *n).collect();
+            return Err(format!(
+                "Observed writable storage alias group '{}' shared across tensors {:?} violates disjoint-buffer contract assumption",
+                ag, names
+            ));
+        }
+    }
+    let total_blocks = obs.grid[0]
+        .checked_mul(obs.grid[1])
+        .and_then(|v| v.checked_mul(obs.grid[2]))
+        .ok_or_else(|| "Overflow computing observed total launch blocks".to_string())?;
+    let total_threads = obs.block[0]
+        .checked_mul(obs.block[1])
+        .and_then(|v| v.checked_mul(obs.block[2]))
+        .ok_or_else(|| "Overflow computing observed threads_per_block".to_string())?;
+
+    let mut scalar_map = serde_json::Map::new();
+    for (sname, sv) in &obs.scalars {
+        let is_fp = matches!(
+            sv.dtype.as_str(),
+            "f16" | "bf16" | "f32" | "f64" | "float16" | "bfloat16" | "float32" | "float64"
+        );
+        if is_fp {
+            let Some(ref hex) = sv.raw_bits_hex else {
+                return Err(format!(
+                    "Observed floating-point scalar '{}' requires raw_bits_hex",
+                    sname
+                ));
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "expr".to_string(),
+                serde_json::Value::String("0".to_string()),
+            );
+            obj.insert(
+                "raw_bits".to_string(),
+                serde_json::Value::String(hex.clone()),
+            );
+            scalar_map.insert(sname.clone(), serde_json::Value::Object(obj));
+        } else if let Some(iv) = sv.int_value {
+            scalar_map.insert(sname.clone(), serde_json::Value::String(iv.to_string()));
+        } else if let Some(ref hex) = sv.raw_bits_hex {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "expr".to_string(),
+                serde_json::Value::String("0".to_string()),
+            );
+            obj.insert(
+                "raw_bits".to_string(),
+                serde_json::Value::String(hex.clone()),
+            );
+            scalar_map.insert(sname.clone(), serde_json::Value::Object(obj));
+        }
+    }
+
+    let mut tensors_map = serde_json::Map::new();
+    for (tname, tl) in &obs.tensors {
+        let acc = match tl.access.as_deref() {
+            Some(a) => a,
+            None => "read_write",
+        };
+        let mut tobj = serde_json::Map::new();
+        tobj.insert(
+            "access".to_string(),
+            serde_json::Value::String(acc.to_string()),
+        );
+        tobj.insert("elem_bytes".to_string(), serde_json::json!(tl.elem_bytes));
+        tobj.insert(
+            "total_elements_expr".to_string(),
+            serde_json::Value::String(tl.total_storage_elems.to_string()),
+        );
+        if let Some(td) = obs.tma_descriptors.get(tname) {
+            let mut box_elems = 1i64;
+            for &bd in &td.box_dims {
+                box_elems = box_elems
+                    .checked_mul(bd)
+                    .ok_or_else(|| format!("Overflow in TMA box volume for '{}'", tname))?;
+            }
+            let box_bytes = box_elems
+                .checked_mul(td.elem_bytes)
+                .ok_or_else(|| format!("Overflow in TMA box bytes for '{}'", tname))?;
+            tobj.insert(
+                "tma_box_bytes_expr".to_string(),
+                serde_json::Value::String(box_bytes.to_string()),
+            );
+        }
+        tensors_map.insert(tname.clone(), serde_json::Value::Object(tobj));
+    }
+
+    let mut grid_obj = serde_json::Map::new();
+    grid_obj.insert(
+        "x".to_string(),
+        serde_json::Value::String(obs.grid[0].to_string()),
+    );
+    if obs.grid[1] > 1 || obs.grid[2] > 1 {
+        grid_obj.insert(
+            "y".to_string(),
+            serde_json::Value::String(obs.grid[1].to_string()),
+        );
+    }
+    if obs.grid[2] > 1 {
+        grid_obj.insert(
+            "z".to_string(),
+            serde_json::Value::String(obs.grid[2].to_string()),
+        );
+    }
+    grid_obj.insert("ntid_x".to_string(), serde_json::json!(obs.block[0]));
+    grid_obj.insert("ntid_y".to_string(), serde_json::json!(obs.block[1]));
+    grid_obj.insert("ntid_z".to_string(), serde_json::json!(obs.block[2]));
+
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "kernel_name".to_string(),
+        serde_json::Value::String(raw.kernel_name),
+    );
+    root.insert(
+        "dims".to_string(),
+        serde_json::Value::Object(serde_json::Map::new()),
+    );
+    root.insert(
+        "scalar_bindings".to_string(),
+        serde_json::Value::Object(scalar_map),
+    );
+    root.insert(
+        "block_dim_expr".to_string(),
+        serde_json::Value::String(total_blocks.to_string()),
+    );
+    root.insert(
+        "launch_grid".to_string(),
+        serde_json::Value::Object(grid_obj),
+    );
+    root.insert(
+        "threads_per_block".to_string(),
+        serde_json::json!(total_threads),
+    );
+    if let Some(smem) = obs.dynamic_shared_mem_bytes {
+        root.insert(
+            "dynamic_shared_mem_bytes_expr".to_string(),
+            serde_json::Value::String(smem.to_string()),
+        );
+    }
+    root.insert(
+        "tensors".to_string(),
+        serde_json::Value::Object(tensors_map),
+    );
+    root.insert(
+        "provenance".to_string(),
+        serde_json::to_value(&prov).map_err(|e| e.to_string())?,
+    );
+    root.insert(
+        "observed_launches".to_string(),
+        serde_json::to_value(vec![obs.clone()]).map_err(|e| e.to_string())?,
+    );
+
+    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| e.to_string())?;
+    let _ = parse_contract_str(&out, "synthesized_point_contract")?;
+    Ok(out)
 }
 
 pub fn load_contract(path: &Path) -> Result<KernelContract, String> {

@@ -50,6 +50,7 @@ jobs:
           WORK="$(pwd)"
           cd /tmp
           /tmp/smoke-venv/bin/kverify --version
+          /tmp/smoke-venv/bin/python -c "from kverify import LaunchTraceRecorder, bind_launch_trace_to_point_contract"
           /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/mm_hivm_sync_after.mlir" \
             --contract "${WORK}/corpus/cann91_bishengir/mm_hivm.contract.json" \
             --arch ascend_dav_c220 > /dev/null
@@ -93,6 +94,7 @@ jobs:
           WORK="$(pwd)"
           cd /tmp
           /tmp/smoke-venv/bin/kverify --version
+          /tmp/smoke-venv/bin/python -c "from kverify import LaunchTraceRecorder, bind_launch_trace_to_point_contract"
           /tmp/smoke-venv/bin/kverify check "${WORK}/corpus/cann91_bishengir/mm_hivm_sync_after.mlir" \
             --contract "${WORK}/corpus/cann91_bishengir/mm_hivm.contract.json" \
             --arch ascend_dav_c220 > /dev/null

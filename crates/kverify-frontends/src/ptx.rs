@@ -3,18 +3,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiBindingMode, KernelContract, LaunchAxisSpec, LaunchGridSpec};
-use kverify_core::report::AbiParamBinding;
+use kverify_core::report::{AbiParamBinding, IrSiteRecord, SourceLocation};
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, LaunchRequirements, LifecycleKind, MemKind, PtrInfo,
-    SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, IrLocationTable, LaunchRequirements, LifecycleKind,
+    MemKind, PtrInfo, SyncKind, Terminator,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
 use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
 
 use crate::ssa_builder::{build_cytron_ssa, RawBlock, RawStmt, RawTerm};
 
-fn strip_ptx_comments_and_flatten(text: &str) -> Result<Vec<String>, String> {
-    let mut raw_lines = crate::ptx_lexer::lex_and_group_ptx_statements(text)?;
+#[derive(Debug, Clone)]
+struct PtxLineOrigin {
+    ir_line: usize,
+    ir_col: Option<usize>,
+    source: Option<SourceLocation>,
+    inlined_at: Vec<SourceLocation>,
+}
+
+fn strip_ptx_comments_and_flatten(text: &str) -> Result<Vec<(String, PtxLineOrigin)>, String> {
+    let surface = crate::ptx_lexer::parse_ptx_module_surface(text)?;
+    let mut raw_lines: Vec<String> = Vec::with_capacity(surface.len());
+    let mut origins: Vec<PtxLineOrigin> = Vec::with_capacity(surface.len());
+    for st in surface {
+        origins.push(PtxLineOrigin {
+            ir_line: st.span.line,
+            ir_col: Some(st.span.col),
+            source: st.resolved_source.clone(),
+            inlined_at: st.resolved_inlined_at.clone(),
+        });
+        raw_lines.push(st.into_canonical());
+    }
 
     let mut brace_depth = 0i32;
     let mut scope_counter = 0usize;
@@ -85,7 +104,7 @@ fn strip_ptx_comments_and_flatten(text: &str) -> Result<Vec<String>, String> {
         }
     }
 
-    Ok(raw_lines)
+    Ok(raw_lines.into_iter().zip(origins).collect())
 }
 
 fn split_ptx_operands(rest: &str) -> Vec<String> {
@@ -292,8 +311,14 @@ fn alpha_rename_func_line(
     Some(format!("{}{};", pred_prefix, out))
 }
 
-fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<String>, String> {
-    let mut func_defs: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+fn isolate_target_entry(
+    pairs: Vec<(String, PtxLineOrigin)>,
+    target_kernel: &str,
+) -> Result<Vec<(String, PtxLineOrigin)>, String> {
+    let lines: Vec<String> = pairs.iter().map(|(l, _)| l.clone()).collect();
+    let origins: Vec<PtxLineOrigin> = pairs.into_iter().map(|(_, o)| o).collect();
+    let mut func_defs: BTreeMap<String, (Vec<String>, Vec<(String, PtxLineOrigin)>)> =
+        BTreeMap::new();
     let mut shared_syms: BTreeSet<String> = BTreeSet::new();
     for ln in &lines {
         if let Some(pos) = ln.find(".shared ") {
@@ -372,7 +397,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
                         depth += opens - closes;
                         if started {
                             if cur > sig_end && !(depth <= 0 && bl == "}") {
-                                body_lines.push(bl.clone());
+                                body_lines.push((bl.clone(), origins[cur].clone()));
                             }
                             if depth <= 0 {
                                 break;
@@ -402,7 +427,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
         }
     }
     if entries.is_empty() {
-        return Ok(lines);
+        return Ok(lines.into_iter().zip(origins).collect());
     }
     let matched = entries
         .iter()
@@ -425,7 +450,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
         }
     };
 
-    let mut raw_entry = Vec::new();
+    let mut raw_entry: Vec<(String, PtxLineOrigin)> = Vec::new();
     let mut seen_open = false;
     let mut depth = 0i32;
     for (idx, ln) in lines.iter().enumerate() {
@@ -433,7 +458,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
         let closes = ln.chars().filter(|&c| c == '}').count() as i32;
         if idx < chosen_idx {
             if depth == 0 && (ln.contains(".shared ") || ln.contains(".const ")) {
-                raw_entry.push(ln.clone());
+                raw_entry.push((ln.clone(), origins[idx].clone()));
             }
             depth += opens - closes;
             continue;
@@ -445,7 +470,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
             seen_open = true;
         }
         depth += opens - closes;
-        raw_entry.push(ln.clone());
+        raw_entry.push((ln.clone(), origins[idx].clone()));
         if seen_open && depth <= 0 {
             break;
         }
@@ -458,7 +483,7 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
     let mut out = Vec::with_capacity(raw_entry.len());
     let mut call_param_vals: BTreeMap<String, String> = BTreeMap::new();
     let mut inl_counter = 0usize;
-    for ln in raw_entry {
+    for (ln, ln_orig) in raw_entry {
         let t = ln.trim();
         if t.starts_with("st.param.") {
             if let Some(pos) = t.find(char::is_whitespace) {
@@ -525,13 +550,14 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
                 inl_counter += 1;
                 let ret_lbl = format!("__inl_ret_{}", inl_counter);
                 let mut flabels = BTreeSet::new();
-                for fl in fbody {
+                for (fl, _) in fbody {
                     let ft = fl.trim();
                     if ft.ends_with(':') && !ft.contains(' ') {
                         flabels.insert(ft[..ft.len() - 1].to_string());
                     }
                 }
-                for fl in fbody {
+                let call_site_loc = ln_orig.source.clone();
+                for (fl, fl_orig) in fbody {
                     if let Some(ren) = alpha_rename_func_line(
                         fl,
                         inl_counter,
@@ -540,15 +566,26 @@ fn isolate_target_entry(lines: Vec<String>, target_kernel: &str) -> Result<Vec<S
                         &shared_syms,
                         &ret_lbl,
                     ) {
-                        out.push(ren);
+                        let mut merged_orig = fl_orig.clone();
+                        if let Some(ref csl) = call_site_loc {
+                            if !merged_orig.inlined_at.contains(csl) {
+                                merged_orig.inlined_at.push(csl.clone());
+                            }
+                        }
+                        for ia in &ln_orig.inlined_at {
+                            if !merged_orig.inlined_at.contains(ia) {
+                                merged_orig.inlined_at.push(ia.clone());
+                            }
+                        }
+                        out.push((ren, merged_orig));
                     }
                 }
-                out.push(format!("{}:", ret_lbl));
+                out.push((format!("{}:", ret_lbl), ln_orig));
                 call_param_vals.clear();
                 continue;
             }
         }
-        out.push(ln);
+        out.push((ln, ln_orig));
     }
     Ok(out)
 }
@@ -1232,6 +1269,7 @@ struct PtxParsedInst {
     mnemonic: String,
     ops: Vec<String>,
     raw_text: String,
+    site: IrSiteRecord,
 }
 
 fn type_bytes(mnemonic: &str) -> i64 {
@@ -2261,12 +2299,15 @@ enum FlatItem {
     },
 }
 
-fn parse_instructions(lines: &[String]) -> (Vec<FlatItem>, Vec<PtxParsedInst>) {
+fn parse_instructions(
+    lines: &[String],
+    origins: &[PtxLineOrigin],
+) -> (Vec<FlatItem>, Vec<PtxParsedInst>) {
     let mut payloads: Vec<PtxParsedInst> = Vec::new();
     let mut flat: Vec<FlatItem> = Vec::new();
     let mut in_body = false;
 
-    for ln in lines {
+    for (line_idx, ln) in lines.iter().enumerate() {
         if ln.contains('{') && !in_body {
             in_body = true;
             if ln == "{" {
@@ -2342,10 +2383,19 @@ fn parse_instructions(lines: &[String]) -> (Vec<FlatItem>, Vec<PtxParsedInst>) {
         }
 
         let pid = payloads.len();
+        let orig = &origins[line_idx];
+        let site = IrSiteRecord {
+            ir_line: orig.ir_line,
+            ir_col: orig.ir_col,
+            opcode: mnemonic.clone(),
+            source: orig.source.clone(),
+            inlined_at: orig.inlined_at.clone(),
+        };
         payloads.push(PtxParsedInst {
             mnemonic,
             ops,
             raw_text: clean_stmt.to_string(),
+            site,
         });
         flat.push(FlatItem::Inst {
             pred,
@@ -2378,8 +2428,9 @@ pub(crate) fn parse_ptx_with_witness(
     let &[group0, group1] = groups.as_slice() else {
         return Err("Expected two declared thread groups for PTX".into());
     };
-    let mut lines =
+    let isolated =
         isolate_target_entry(strip_ptx_comments_and_flatten(text)?, &contract.kernel_name)?;
+    let (mut lines, origins): (Vec<String>, Vec<PtxLineOrigin>) = isolated.into_iter().unzip();
     let shared_buffers = discover_shared_buffers(&lines)?;
     let launch_reqs = extract_ptx_launch_requirements(&lines, &shared_buffers)?;
     let mut layout = contract.clone();
@@ -2457,7 +2508,7 @@ pub(crate) fn parse_ptx_with_witness(
     }
 
     let param_extents: Vec<_> = abi_bindings.iter().map(|ab| ab.byte_width).collect();
-    let (flat, payloads) = parse_instructions(&lines);
+    let (flat, payloads) = parse_instructions(&lines, &origins);
     #[derive(Debug, Clone)]
     enum PendingTerm {
         Fallthrough,
@@ -2681,6 +2732,7 @@ pub(crate) fn parse_ptx_with_witness(
         .collect();
 
     let mut units_used: BTreeSet<String> = BTreeSet::new();
+    let mut loc_table = IrLocationTable::empty();
     let mut op_counter = 0usize;
     let mut fp_pred_guards: BTreeMap<String, String> = BTreeMap::new();
     let mut fp_pred_bools: BTreeMap<String, BoolExpr> = BTreeMap::new();
@@ -2888,8 +2940,15 @@ pub(crate) fn parse_ptx_with_witness(
             }
         }
         let mut scanned_inst_len = 0usize;
+        let mut stamped_inst_len = bb_insts.len();
+        let mut active_site: Option<IrSiteRecord> = None;
 
         for (stmt_idx, sst) in ssa_blocks[bb].stmts.iter().enumerate() {
+            if let Some(ref prev_site) = active_site {
+                loc_table.register_insts(&bb_insts[stamped_inst_len..], prev_site);
+            }
+            stamped_inst_len = bb_insts.len();
+            active_site = Some(payloads[sst.payload_id].site.clone());
             while scanned_inst_len < bb_insts.len() {
                 match &bb_insts[scanned_inst_len] {
                     CfgInst::AssignVal { dst, .. } => {
@@ -7282,6 +7341,10 @@ pub(crate) fn parse_ptx_with_witness(
             });
         }
 
+        if let Some(ref prev_site) = active_site {
+            loc_table.register_insts(&bb_insts[stamped_inst_len..], prev_site);
+        }
+
         while scanned_inst_len < bb_insts.len() {
             match &bb_insts[scanned_inst_len] {
                 CfgInst::AssignVal { dst, .. } => {
@@ -7312,6 +7375,7 @@ pub(crate) fn parse_ptx_with_witness(
         structured_loops: Vec::new(),
         abi_bindings,
         launch_reqs,
+        locations: loc_table,
     };
     prog.recompute_cfg_edges();
     let witness = if strict_abi_errors.is_empty() {

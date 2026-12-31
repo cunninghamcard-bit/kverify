@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use kverify_core::report::SourceLocation;
 use winnow::error::ContextError;
 use winnow::stream::{LocatingSlice, Location, Stream};
 use winnow::token::{any, literal, take_until, take_while};
@@ -20,6 +23,7 @@ pub struct PtxSourceLoc {
     pub file_id: u32,
     pub line: u32,
     pub col: u32,
+    pub inlined_at: Option<(u32, u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +54,8 @@ pub enum PtxSurfaceStmt {
 pub struct PtxLocatedStmt {
     pub span: PtxSpan,
     pub source_loc: Option<PtxSourceLoc>,
+    pub resolved_source: Option<SourceLocation>,
+    pub resolved_inlined_at: Vec<SourceLocation>,
     pub stmt: PtxSurfaceStmt,
 }
 
@@ -274,16 +280,106 @@ fn is_newline_terminated_directive(cur: &str) -> bool {
         || t.starts_with(".abi_preserve")
 }
 
+fn parse_file_directive(canonical: &str) -> Option<(u32, String)> {
+    let rest = canonical.trim_start().strip_prefix(".file")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = rest.trim_start();
+    let id_end = trimmed.find(char::is_whitespace)?;
+    let file_id = trimmed[..id_end]
+        .trim_end_matches(',')
+        .parse::<u32>()
+        .ok()?;
+    let mut scan = trimmed[id_end..].trim_start();
+    let mut quoted_parts: Vec<String> = Vec::new();
+    while scan.starts_with('"') {
+        let bytes = scan.as_bytes();
+        let mut idx = 1usize;
+        let mut val = String::new();
+        let mut closed = false;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                val.push(bytes[idx + 1] as char);
+                idx += 2;
+                continue;
+            }
+            if bytes[idx] == b'"' {
+                idx += 1;
+                closed = true;
+                break;
+            }
+            val.push(bytes[idx] as char);
+            idx += 1;
+        }
+        if !closed {
+            break;
+        }
+        quoted_parts.push(val);
+        scan = scan[idx..].trim_start();
+    }
+    match quoted_parts.as_slice() {
+        [single] => Some((file_id, single.clone())),
+        [dir, name, ..] => {
+            if dir.is_empty() || name.starts_with('/') {
+                Some((file_id, name.clone()))
+            } else {
+                Some((file_id, format!("{}/{}", dir.trim_end_matches('/'), name)))
+            }
+        }
+        [] => None,
+    }
+}
+
 fn parse_loc_directive(canonical: &str) -> Option<PtxSourceLoc> {
     let rest = canonical.trim_start().strip_prefix(".loc")?;
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let mut parts = rest.split_whitespace();
-    let file_id = parts.next()?.parse::<u32>().ok()?;
-    let line = parts.next()?.parse::<u32>().ok()?;
-    let col = parts.next()?.parse::<u32>().ok()?;
-    Some(PtxSourceLoc { file_id, line, col })
+    let tokens: Vec<&str> = rest
+        .split_whitespace()
+        .map(|t| t.trim_end_matches(','))
+        .collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    let file_id = tokens[0].parse::<u32>().ok()?;
+    let line = tokens[1].parse::<u32>().ok()?;
+    let col = tokens[2].parse::<u32>().ok()?;
+    let mut inlined_at = None;
+    let mut idx = 3usize;
+    while idx < tokens.len() {
+        if tokens[idx] == "inlined_at" && idx + 3 < tokens.len() {
+            if let (Ok(ifid), Ok(iln), Ok(icol)) = (
+                tokens[idx + 1].parse::<u32>(),
+                tokens[idx + 2].parse::<u32>(),
+                tokens[idx + 3].parse::<u32>(),
+            ) {
+                inlined_at = Some((ifid, iln, icol));
+            }
+            break;
+        }
+        idx += 1;
+    }
+    Some(PtxSourceLoc {
+        file_id,
+        line,
+        col,
+        inlined_at,
+    })
+}
+
+fn format_ptx_source_loc(triple: (u32, u32, u32), files: &BTreeMap<u32, String>) -> SourceLocation {
+    let file = match files.get(&triple.0) {
+        Some(path) => path.clone(),
+        None => format!("ptx_file_{}", triple.0),
+    };
+    SourceLocation {
+        file,
+        line: triple.1,
+        col: if triple.2 == 0 { None } else { Some(triple.2) },
+        origin: "ptx_loc".to_string(),
+    }
 }
 
 fn parse_one_operand_slice<'a>(input: &mut &'a [u8], src: &'a str) -> ModalResult<String> {
@@ -599,8 +695,9 @@ pub fn parse_ptx_module_surface(text: &str) -> Result<Vec<PtxLocatedStmt>, Strin
     let lines = LineIndex::new(text.as_bytes());
     let tokens = tokenize_ptx(text, &lines)?;
     let mut slice: &[SpannedPtxToken<'_>] = &tokens;
-    let mut out = Vec::new();
-    let mut active_loc: Option<PtxSourceLoc> = None;
+    let mut raw_items = Vec::new();
+    let mut file_table: BTreeMap<u32, String> = BTreeMap::new();
+    let mut inline_parents: BTreeMap<(u32, u32, u32), Option<(u32, u32, u32)>> = BTreeMap::new();
 
     while !slice.is_empty() {
         let Some(item) = parse_next_ptx_grouped_item(&mut slice, &lines)? else {
@@ -610,20 +707,70 @@ pub fn parse_ptx_module_surface(text: &str) -> Result<Vec<PtxLocatedStmt>, Strin
         if trimmed.is_empty() {
             continue;
         }
+        if let Some((fid, fpath)) = parse_file_directive(&trimmed) {
+            file_table.insert(fid, fpath);
+        }
+        if let Some(loc) = parse_loc_directive(&trimmed) {
+            if let Some(parent) = loc.inlined_at {
+                let child = (loc.file_id, loc.line, loc.col);
+                if child != parent {
+                    match inline_parents.get(&child).copied() {
+                        None => {
+                            inline_parents.insert(child, Some(parent));
+                        }
+                        Some(Some(prev)) if prev != parent => {
+                            inline_parents.insert(child, None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        raw_items.push((
+            item.start_byte,
+            item.end_byte,
+            item.terminated_by_semi,
+            trimmed,
+        ));
+    }
+
+    let mut out = Vec::with_capacity(raw_items.len());
+    let mut active_loc: Option<PtxSourceLoc> = None;
+
+    for (start_byte, end_byte, terminated_by_semi, trimmed) in raw_items {
         if let Some(loc) = parse_loc_directive(&trimmed) {
             active_loc = Some(loc);
         }
-        let span = lines.span(item.start_byte, item.end_byte);
+        let span = lines.span(start_byte, end_byte);
+        let (resolved_source, resolved_inlined_at) = match active_loc {
+            None => (None, Vec::new()),
+            Some(loc) => {
+                let primary = format_ptx_source_loc((loc.file_id, loc.line, loc.col), &file_table);
+                let mut chain = Vec::new();
+                let mut visited = Vec::new();
+                visited.push((loc.file_id, loc.line, loc.col));
+                let mut cur_parent = loc.inlined_at;
+                while let Some(p) = cur_parent {
+                    if visited.contains(&p) || chain.len() >= 8 {
+                        break;
+                    }
+                    visited.push(p);
+                    chain.push(format_ptx_source_loc(p, &file_table));
+                    cur_parent = inline_parents.get(&p).copied().flatten();
+                }
+                (Some(primary), chain)
+            }
+        };
         let stmt = if trimmed == "{" {
             PtxSurfaceStmt::BlockOpen
         } else if trimmed == "}" {
             PtxSurfaceStmt::BlockClose
-        } else if !item.terminated_by_semi
+        } else if !terminated_by_semi
             && trimmed.ends_with(':')
             && !trimmed.contains(char::is_whitespace)
         {
             PtxSurfaceStmt::Label(trimmed[..trimmed.len() - 1].to_string())
-        } else if item.terminated_by_semi {
+        } else if terminated_by_semi {
             classify_semi_statement(trimmed)
         } else {
             PtxSurfaceStmt::Directive { canonical: trimmed }
@@ -631,6 +778,8 @@ pub fn parse_ptx_module_surface(text: &str) -> Result<Vec<PtxLocatedStmt>, Strin
         out.push(PtxLocatedStmt {
             span,
             source_loc: active_loc,
+            resolved_source,
+            resolved_inlined_at,
             stmt,
         });
     }

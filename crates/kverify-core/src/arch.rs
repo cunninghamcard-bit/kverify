@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::report::sha256_hex;
+
 #[derive(Debug, Error)]
 pub enum ArchSpecError {
     #[error("Failed reading hardware spec '{path}': {source}")]
@@ -101,6 +103,7 @@ pub struct CoherenceRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareSpec {
     pub arch_id: String,
+    pub raw_sha256: String,
     pub vendor: String,
     pub execution_model: ExecutionModel,
     pub physical_cores: i64,
@@ -395,6 +398,7 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
 
     Ok(HardwareSpec {
         arch_id: raw.arch_id,
+        raw_sha256: sha256_hex(text.as_bytes()),
         vendor: raw.vendor,
         execution_model: raw.execution_model,
         physical_cores: raw.physical_cores,

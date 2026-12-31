@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use kverify_core::report::AbiParamBinding;
+use kverify_core::report::{AbiParamBinding, IrSiteRecord};
 
 use crate::expr::{BoolExpr, SymExpr, ValueExpr};
 
@@ -303,6 +303,66 @@ pub struct BasicBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrLocationTable {
+    pub op_sites: BTreeMap<usize, IrSiteRecord>,
+    pub cast_sites: BTreeMap<String, IrSiteRecord>,
+    pub val_sites: BTreeMap<String, IrSiteRecord>,
+    pub unsupported_sites: BTreeMap<String, IrSiteRecord>,
+}
+
+impl IrLocationTable {
+    pub fn empty() -> Self {
+        Self {
+            op_sites: BTreeMap::new(),
+            cast_sites: BTreeMap::new(),
+            val_sites: BTreeMap::new(),
+            unsupported_sites: BTreeMap::new(),
+        }
+    }
+
+    pub fn register_insts(&mut self, insts: &[CfgInst], site: &IrSiteRecord) {
+        for inst in insts {
+            match inst {
+                CfgInst::MemAccess { op_id, .. }
+                | CfgInst::SyncEvent { op_id, .. }
+                | CfgInst::LifecycleEvent { op_id, .. } => {
+                    self.op_sites.entry(*op_id).or_insert_with(|| site.clone());
+                }
+                CfgInst::CastCheck { site: csite, .. } => {
+                    self.cast_sites
+                        .entry(csite.clone())
+                        .or_insert_with(|| site.clone());
+                }
+                CfgInst::AssignVal { dst, .. } => {
+                    self.val_sites
+                        .entry(dst.clone())
+                        .or_insert_with(|| site.clone());
+                }
+                CfgInst::UnsupportedEffect { reason } => {
+                    self.unsupported_sites
+                        .entry(reason.clone())
+                        .or_insert_with(|| site.clone());
+                }
+                CfgInst::OpaqueCompute {
+                    dst: None,
+                    mnemonic,
+                    ..
+                } => {
+                    let reason = format!(
+                        "Opaque side-effecting instruction '{}' in active slice",
+                        mnemonic
+                    );
+                    self.unsupported_sites
+                        .entry(reason)
+                        .or_insert_with(|| site.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfgProgram {
     pub name: String,
     pub frontend: String,
@@ -312,6 +372,7 @@ pub struct CfgProgram {
     pub structured_loops: Vec<StructuredLoopHint>,
     pub abi_bindings: Vec<AbiParamBinding>,
     pub launch_reqs: LaunchRequirements,
+    pub locations: IrLocationTable,
 }
 
 impl CfgProgram {

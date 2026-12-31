@@ -1411,3 +1411,697 @@ fn verify_unbound_external_pointer_on_authentic_llvm_corpus_fails_closed() {
         .as_str()
         .is_some_and(|m| m.contains("Unbound external global memory access"))));
 }
+
+#[test]
+fn verify_v013_diagnostics_locations_inline_stacks_and_bf16_storage_witness() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v013_diag_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let ptx_src = r#".version 8.5
+.target sm_90a
+.address_size 64
+.file 1 "kernels/outer_entry.py"
+.file 2 "kernels/inner_cast.py"
+.visible .entry bf16_sink_k(
+    .param .u64 p_acc,
+    .param .u64 p_bf16,
+    .param .u64 p_out
+) {
+    .reg .b16 %rs<4>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<5>;
+    ld.param.u64 %rd1, [p_acc];
+    ld.param.u64 %rd2, [p_bf16];
+    ld.param.u64 %rd3, [p_out];
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+    cvta.to.global.u64 %rd6, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    ld.global.b16 %rs1, [%rd5];
+    cvt.f32.bf16 %f2, %rs1;
+    add.rn.f32 %f3, %f1, %f2;
+    .loc 2 90 16, inlined_at 1 142 9
+    cvt.rn.bf16.f32 %rs2, %f3;
+    st.global.b16 [%rd6], %rs2;
+    ret;
+}
+"#;
+    let ptx_contract = r#"{
+  "kernel_name": "bf16_sink_k",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {},
+  "scalar_bindings": {},
+  "tensors": {
+    "p_acc": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "1",
+      "value_domain": "finite"
+    },
+    "p_bf16": {
+      "access": "read_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "1",
+      "value_domain": "finite"
+    },
+    "p_out": {
+      "access": "write_only",
+      "elem_bytes": 2,
+      "total_elements_expr": "1"
+    }
+  }
+}"#;
+    let ptx_path = tmp.join("bf16_sink.ptx");
+    let ptx_cpath = tmp.join("bf16_sink.contract.json");
+    let ptx_cert = tmp.join("bf16_sink.smt2");
+    fs::write(&ptx_path, ptx_src).expect("write ptx");
+    fs::write(&ptx_cpath, ptx_contract).expect("write ptx contract");
+
+    let out = Command::new(&bin)
+        .arg("check")
+        .arg(&ptx_path)
+        .arg("--contract")
+        .arg(&ptx_cpath)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&ptx_cert)
+        .output()
+        .expect("run ptx bf16 check");
+    assert_eq!(out.status.code(), Some(1));
+    let rep: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse ptx report");
+    assert_eq!(rep["verdict"], "REFUTED");
+    assert_eq!(
+        rep["artifacts"]["ir_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+    assert!(rep["artifacts"]["baseline_ir_sha256"].is_null());
+    assert_eq!(
+        rep["artifacts"]["contract_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(
+        rep["artifacts"]["arch_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+
+    let findings = rep["findings"].as_array().expect("findings");
+    let hit = findings
+        .iter()
+        .find(|f| f["status"] == "violated")
+        .expect("violated finding");
+    let locs = hit["locations"].as_array().expect("locations");
+    assert!(!locs.is_empty());
+    assert_eq!(locs[0]["opcode"], "cvt.rn.bf16.f32");
+    assert_eq!(locs[0]["source"]["origin"], "ptx_loc");
+    assert_eq!(locs[0]["source"]["file"], "kernels/inner_cast.py");
+    assert_eq!(locs[0]["source"]["line"], 90);
+    let inl = locs[0]["inlined_at"].as_array().expect("inlined_at");
+    assert_eq!(inl.len(), 1);
+    assert_eq!(inl[0]["file"], "kernels/outer_entry.py");
+    assert_eq!(inl[0]["line"], 142);
+
+    let cfields = hit["contract_fields"].as_array().expect("contract_fields");
+    assert!(cfields.iter().any(|v| v == "tensors.p_acc.value_domain"));
+    assert!(cfields.iter().any(|v| v == "tensors.p_bf16.value_domain"));
+
+    let sinputs = hit["storage_inputs"].as_array().expect("storage_inputs");
+    let bf16_in = sinputs
+        .iter()
+        .find(|s| s["storage_format"] == "bf16")
+        .expect("bf16 storage input");
+    assert_eq!(bf16_in["tensor"], "p_bf16");
+    assert_eq!(bf16_in["storage_bit_width"], 16);
+    assert_eq!(bf16_in["storage_bits_hex"].as_str().map(str::len), Some(6));
+    assert_eq!(
+        bf16_in["little_endian_bytes_hex"].as_str().map(str::len),
+        Some(5)
+    );
+    assert_eq!(
+        bf16_in["eval_f32_bits_hex"].as_str().map(str::len),
+        Some(10)
+    );
+    let cert_txt = fs::read_to_string(&ptx_cert).expect("read ptx cert");
+    assert_manifest(&cert_txt);
+
+    let mlir_base = fs::read_to_string(
+        root.join("corpus")
+            .join("cann91_bishengir")
+            .join("vadd_unaligned_hivm_after.mlir"),
+    )
+    .expect("read base mlir");
+    let mlir_with_loc = format!(
+        "{}\n#loc_inner = loc(\"ops/vadd_tile.py\":31:8)\n#loc_outer = loc(\"ops/vadd_dispatch.py\":88:4)\n#loc_cs = loc(callsite(#loc_inner at #loc_outer))\n",
+        mlir_base.replace(
+            "hivm.hir.store ins(",
+            "hivm.hir.store ins("
+        )
+    )
+    .lines()
+    .map(|ln| {
+        if ln.trim_start().starts_with("hivm.hir.store ") {
+            format!("{ln} loc(#loc_cs)")
+        } else {
+            ln.to_string()
+        }
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    let mlir_loc_path = tmp.join("vadd_loc.mlir");
+    fs::write(&mlir_loc_path, mlir_with_loc).expect("write mlir_loc");
+    let mlir_rep = verify_ir_file(
+        &mlir_loc_path,
+        &root
+            .join("corpus")
+            .join("cann91_bishengir")
+            .join("vadd_unaligned_hivm.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("verify mlir_loc");
+    assert_eq!(mlir_rep.verdict, Verdict::Refuted);
+    assert!(mlir_rep.findings.iter().any(|f| {
+        f.locations.iter().any(|loc| {
+            loc.source
+                .as_ref()
+                .is_some_and(|s| s.origin == "mlir_loc" && s.line == 31)
+                && loc
+                    .inlined_at
+                    .first()
+                    .is_some_and(|caller| caller.line == 88)
+        })
+    }));
+
+    let llvm_base = fs::read_to_string(
+        root.join("corpus")
+            .join("cann91_bisheng_llvm")
+            .join("bisheng_cce_dcci_missing.ll"),
+    )
+    .expect("read base ll");
+    let llvm_with_dbg = llvm_base.replace(
+        "store half 0xH0000, ptr addrspace(1) %11, align 2, !tbaa !11",
+        "store half 0xH0000, ptr addrspace(1) %11, align 2, !dbg !91",
+    ) + "\n!90 = !DIFile(filename: \"cce_dcci_helper.h\", directory: \"kernels\")\n!92 = !DIFile(filename: \"cce_dcci_entry.cpp\", directory: \"kernels\")\n!93 = distinct !DISubprogram(name: \"helper\", file: !90, line: 10)\n!94 = distinct !DISubprogram(name: \"entry\", file: !92, line: 20)\n!95 = !DILocation(line: 74, column: 5, scope: !94)\n!91 = !DILocation(line: 29, column: 11, scope: !93, inlinedAt: !95)\n";
+    let llvm_dbg_path = tmp.join("dcci_dbg.ll");
+    fs::write(&llvm_dbg_path, llvm_with_dbg).expect("write llvm_dbg");
+    let llvm_rep = verify_ir_file(
+        &llvm_dbg_path,
+        &root
+            .join("corpus")
+            .join("cann91_bisheng_llvm")
+            .join("bisheng_cce_dcci.contract.json"),
+        "ascend_dav_c220",
+        Some(&archs_dir),
+        None,
+    )
+    .expect("verify llvm_dbg");
+    assert_eq!(llvm_rep.verdict, Verdict::Refuted);
+    assert!(llvm_rep.findings.iter().any(|f| {
+        f.locations.iter().any(|loc| {
+            loc.source
+                .as_ref()
+                .is_some_and(|s| s.origin == "llvm_dbg" && s.line == 29)
+                && loc
+                    .inlined_at
+                    .first()
+                    .is_some_and(|caller| caller.line == 74)
+        })
+    }));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_v013_large_event_dag_backward_bfs_semaphore_capacity_refutation() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v013_sync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let mut body = String::from(
+        r#"func.func @large_sync_dag_kernel(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>>, %arg4: memref<?xf32, #hivm.address_space<gm>>) attributes {hacc.entry, hivm.func_core_type = #hivm.func_core_type<AIV>, mix_mode = "aiv"} {
+  %c0_i64 = arith.constant 0 : i64
+  %ub0 = hivm.hir.pointer_cast(%c0_i64) : memref<64xf32, #hivm.address_space<ub>>
+  %gm_in = memref.reinterpret_cast %arg3 to offset: [0], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: 0>, #hivm.address_space<gm>>
+  %gm_out = memref.reinterpret_cast %arg4 to offset: [0], sizes: [64], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<64xf32, strided<[1], offset: 0>, #hivm.address_space<gm>>
+  hivm.hir.load ins(%gm_in : memref<64xf32, strided<[1], offset: 0>, #hivm.address_space<gm>>) outs(%ub0 : memref<64xf32, #hivm.address_space<ub>>)
+"#,
+    );
+    for _ in 0..270 {
+        body.push_str("  hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_V>, <EVENT_ID0>]\n");
+        body.push_str("  hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_V>, <EVENT_ID0>]\n");
+    }
+    for _ in 0..3 {
+        body.push_str("  hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID1>]\n");
+    }
+    for _ in 0..3 {
+        body.push_str("  hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID1>]\n");
+    }
+    body.push_str(
+        r#"  hivm.hir.store ins(%ub0 : memref<64xf32, #hivm.address_space<ub>>) outs(%gm_out : memref<64xf32, strided<[1], offset: 0>, #hivm.address_space<gm>>)
+  return
+}
+"#,
+    );
+    let contract_json = r#"{
+  "kernel_name": "large_sync_dag_kernel",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {},
+  "scalar_bindings": {},
+  "tensors": {
+    "X": { "access": "read_only", "elem_bytes": 4, "total_elements_expr": "64" },
+    "Out": { "access": "write_only", "elem_bytes": 4, "total_elements_expr": "64" }
+  }
+}"#;
+    let ir_p = tmp.join("large_sync.mlir");
+    let c_p = tmp.join("large_sync.contract.json");
+    let cert_p = tmp.join("large_sync.smt2");
+    fs::write(&ir_p, body).expect("write large_sync.mlir");
+    fs::write(&c_p, contract_json).expect("write contract");
+
+    let plain = Command::new(&bin)
+        .arg("check")
+        .arg(&ir_p)
+        .arg("--contract")
+        .arg(&c_p)
+        .args(["--arch", "ascend_dav_c220", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("plain run");
+    let dump = Command::new(&bin)
+        .arg("check")
+        .arg(&ir_p)
+        .arg("--contract")
+        .arg(&c_p)
+        .args(["--arch", "ascend_dav_c220", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&cert_p)
+        .output()
+        .expect("dump run");
+    assert_eq!(plain.status.code(), Some(1));
+    assert_eq!(dump.status.code(), Some(1));
+    let p_rep: serde_json::Value = serde_json::from_slice(&plain.stdout).expect("plain json");
+    let d_rep: serde_json::Value = serde_json::from_slice(&dump.stdout).expect("dump json");
+    assert_eq!(p_rep["verdict"], "REFUTED");
+    assert_eq!(p_rep["verdict"], d_rep["verdict"]);
+    assert_eq!(p_rep["findings"], d_rep["findings"]);
+    let f_arr = p_rep["findings"].as_array().expect("findings");
+    assert!(f_arr
+        .iter()
+        .any(|f| f["rule_id"] == "SEMAPHORE_CAPACITY_OVERFLOW" && f["status"] == "violated"));
+    let cert_txt = fs::read_to_string(&cert_p).expect("read cert");
+    assert_manifest(&cert_txt);
+    let z3_out = Command::new("z3").arg(&cert_p).output().expect("z3 replay");
+    assert!(z3_out.status.success());
+    assert!(z3_out.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_v013_fptosi_joint_preimage_refinement_and_lcssa_ub_vsel() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v013_f2i_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let f2i_mlir = r#"func.func @fptosi_index_kernel(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>>, %arg4: memref<?xf32, #hivm.address_space<gm>>) attributes {hacc.entry, hivm.func_core_type = #hivm.func_core_type<AIV>, mix_mode = "aiv"} {
+  %c0 = arith.constant 0 : index
+  %c0_i64 = arith.constant 0 : i64
+  %v = memref.load %arg3[%c0] : memref<?xf32, #hivm.address_space<gm>>
+  %idx64 = arith.fptosi %v : f32 to i64
+  %idx = arith.index_cast %idx64 : i64 to index
+  %ub0 = hivm.hir.pointer_cast(%c0_i64) : memref<16xf32, #hivm.address_space<ub>>
+  %cst = arith.constant 0.000000e+00 : f32
+  hivm.hir.vbrc ins(%cst : f32) outs(%ub0 : memref<16xf32, #hivm.address_space<ub>>)
+  hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+  hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+  %gm_dst = memref.reinterpret_cast %arg4 to offset: [%idx], sizes: [16], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<16xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.store ins(%ub0 : memref<16xf32, #hivm.address_space<ub>>) outs(%gm_dst : memref<16xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>)
+  return
+}
+"#;
+    let f2i_contract = r#"{
+  "kernel_name": "fptosi_index_kernel",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {},
+  "scalar_bindings": {},
+  "tensors": {
+    "IdxFloat": {
+      "access": "read_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "16",
+      "value_domain": "finite"
+    },
+    "Out": {
+      "access": "write_only",
+      "elem_bytes": 4,
+      "total_elements_expr": "64"
+    }
+  }
+}"#;
+    let f2i_ir_p = tmp.join("fptosi_idx.mlir");
+    let f2i_c_p = tmp.join("fptosi_idx.contract.json");
+    let f2i_cert_p = tmp.join("fptosi_idx.smt2");
+    fs::write(&f2i_ir_p, f2i_mlir).expect("write f2i mlir");
+    fs::write(&f2i_c_p, f2i_contract).expect("write f2i contract");
+
+    let f2i_out = Command::new(&bin)
+        .arg("check")
+        .arg(&f2i_ir_p)
+        .arg("--contract")
+        .arg(&f2i_c_p)
+        .args(["--arch", "ascend_dav_c220", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&f2i_cert_p)
+        .output()
+        .expect("run f2i check");
+    assert_eq!(f2i_out.status.code(), Some(1));
+    let f2i_rep: serde_json::Value = serde_json::from_slice(&f2i_out.stdout).expect("f2i json");
+    assert_eq!(f2i_rep["verdict"], "REFUTED");
+    let oob = f2i_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|f| f["rule_id"] == "GM_OUT_OF_BOUNDS" && f["status"] == "violated")
+        .expect("GM_OUT_OF_BOUNDS finding");
+    let w_obj = oob["witness"].as_object().expect("witness map");
+    assert!(!w_obj.keys().any(|k| k.starts_with("__f2i_")));
+    let si = oob["storage_inputs"].as_array().expect("storage_inputs");
+    assert_eq!(si.len(), 1);
+    assert_eq!(si[0]["tensor"], "IdxFloat");
+    assert_eq!(si[0]["storage_format"], "f32");
+    assert_eq!(si[0]["storage_bit_width"], 32);
+    let f2i_cert_txt = fs::read_to_string(&f2i_cert_p).expect("read f2i cert");
+    assert_manifest(&f2i_cert_txt);
+    let z3_f2i = Command::new("z3")
+        .arg(&f2i_cert_p)
+        .output()
+        .expect("z3 f2i");
+    assert!(z3_f2i.status.success());
+    assert!(z3_f2i.stderr.is_empty());
+
+    let lcssa_mlir = r#"func.func @lcssa_ub_vsel_kernel(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>>, %arg4: i32) attributes {hacc.entry, hivm.func_core_type = #hivm.func_core_type<AIV>, mix_mode = "aiv"} {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c0_i32 = arith.constant 0 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %c0_i64 = arith.constant 0 : i64
+  %c256_i64 = arith.constant 256 : i64
+  %c512_i64 = arith.constant 512 : i64
+  %c768_i64 = arith.constant 768 : i64
+  %c1024_i64 = arith.constant 1024 : i64
+  %acc_end = scf.for %iv = %c0 to %c4 step %c1 iter_args(%acc = %c0_i32) -> (i32) {
+    %next = arith.addi %acc, %c16_i32 : i32
+    scf.yield %next : i32
+  }
+  %cond_b = arith.cmpi sgt, %arg4, %c0_i32 : i32
+  %ub_cond = hivm.hir.pointer_cast(%c0_i64) : memref<1xi1, #hivm.address_space<ub>>
+  %ub_t = hivm.hir.pointer_cast(%c256_i64) : memref<1xi32, #hivm.address_space<ub>>
+  %ub_f = hivm.hir.pointer_cast(%c512_i64) : memref<1xi32, #hivm.address_space<ub>>
+  %ub_sel = hivm.hir.pointer_cast(%c768_i64) : memref<1xi32, #hivm.address_space<ub>>
+  memref.store %cond_b, %ub_cond[%c0] : memref<1xi1, #hivm.address_space<ub>>
+  memref.store %acc_end, %ub_t[%c0] : memref<1xi32, #hivm.address_space<ub>>
+  memref.store %c0_i32, %ub_f[%c0] : memref<1xi32, #hivm.address_space<ub>>
+  hivm.hir.pipe_barrier[<PIPE_ALL>]
+  hivm.hir.vsel ins(%ub_cond, %ub_t, %ub_f : memref<1xi1, #hivm.address_space<ub>>, memref<1xi32, #hivm.address_space<ub>>, memref<1xi32, #hivm.address_space<ub>>) outs(%ub_sel : memref<1xi32, #hivm.address_space<ub>>)
+  hivm.hir.pipe_barrier[<PIPE_ALL>]
+  %chosen = memref.load %ub_sel[%c0] : memref<1xi32, #hivm.address_space<ub>>
+  %chosen_idx = arith.index_cast %chosen : i32 to index
+  %ub_out = hivm.hir.pointer_cast(%c1024_i64) : memref<16xf32, #hivm.address_space<ub>>
+  %cst = arith.constant 0.000000e+00 : f32
+  hivm.hir.vbrc ins(%cst : f32) outs(%ub_out : memref<16xf32, #hivm.address_space<ub>>)
+  hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+  hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE3>, <EVENT_ID0>]
+  %gm_dst = memref.reinterpret_cast %arg3 to offset: [%chosen_idx], sizes: [16], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<16xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.store ins(%ub_out : memref<16xf32, #hivm.address_space<ub>>) outs(%gm_dst : memref<16xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>)
+  return
+}
+"#;
+    let lcssa_contract = r#"{
+  "kernel_name": "lcssa_ub_vsel_kernel",
+  "block_dim_expr": "1",
+  "threads_per_block": 1,
+  "dims": {
+    "FLAG": { "min": 0, "max": 1, "divisible_by": 1 }
+  },
+  "scalar_bindings": {
+    "arg4": "FLAG"
+  },
+  "tensors": {
+    "Out": {
+      "access": "read_write",
+      "elem_bytes": 4,
+      "total_elements_expr": "128"
+    }
+  }
+}"#;
+    let lcssa_ir_p = tmp.join("lcssa_vsel.mlir");
+    let lcssa_c_p = tmp.join("lcssa_vsel.contract.json");
+    let lcssa_cert_p = tmp.join("lcssa_vsel.smt2");
+    fs::write(&lcssa_ir_p, lcssa_mlir).expect("write lcssa mlir");
+    fs::write(&lcssa_c_p, lcssa_contract).expect("write lcssa contract");
+
+    let lcssa_out = Command::new(&bin)
+        .arg("check")
+        .arg(&lcssa_ir_p)
+        .arg("--contract")
+        .arg(&lcssa_c_p)
+        .args(["--arch", "ascend_dav_c220", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&lcssa_cert_p)
+        .output()
+        .expect("run lcssa check");
+    assert_eq!(lcssa_out.status.code(), Some(0));
+    let lcssa_rep: serde_json::Value =
+        serde_json::from_slice(&lcssa_out.stdout).expect("lcssa json");
+    assert_eq!(lcssa_rep["verdict"], "PROVED");
+    let lcssa_cert_txt = fs::read_to_string(&lcssa_cert_p).expect("read lcssa cert");
+    assert_manifest(&lcssa_cert_txt);
+    let z3_lcssa = Command::new("z3")
+        .arg(&lcssa_cert_p)
+        .output()
+        .expect("z3 lcssa");
+    assert!(z3_lcssa.status.success());
+    assert!(String::from_utf8(z3_lcssa.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim() == "unsat"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_v013_bind_launch_provenance_and_output_tolerances() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v013_launch_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let valid_trace = r#"{
+  "kernel_name": "scale_k",
+  "provenance": {
+    "build_id": "build_v013_001",
+    "source_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "ir_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "compiler": "nvcc 13.0",
+    "compile_options": ["-arch=sm_90a"],
+    "signature": ["p_in", "p_out"],
+    "specialization_constants": { "BLOCK_SIZE": 1 }
+  },
+  "observed_launches": [
+    {
+      "build_id": "build_v013_001",
+      "grid": [1, 1, 1],
+      "block": [1, 1, 1],
+      "dynamic_shared_mem_bytes": 0,
+      "tensors": {
+        "p_in": {
+          "dtype": "f32",
+          "elem_bytes": 4,
+          "shape": [1],
+          "strides": [1],
+          "storage_offset_elems": 0,
+          "total_storage_elems": 1,
+          "alias_group": "buf_in",
+          "access": "read_only"
+        },
+        "p_out": {
+          "dtype": "f32",
+          "elem_bytes": 4,
+          "shape": [1],
+          "strides": [1],
+          "storage_offset_elems": 0,
+          "total_storage_elems": 1,
+          "alias_group": "buf_out",
+          "access": "write_only"
+        }
+      },
+      "scalars": {},
+      "tma_descriptors": null
+    }
+  ]
+}"#;
+    let trace_p = tmp.join("trace.json");
+    let bound_p = tmp.join("bound.contract.json");
+    fs::write(&trace_p, valid_trace).expect("write trace");
+
+    let bind_ok = Command::new(&bin)
+        .arg("bind-launch")
+        .arg(&trace_p)
+        .arg("--out-contract")
+        .arg(&bound_p)
+        .output()
+        .expect("run bind-launch");
+    assert!(bind_ok.status.success());
+    let bound_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&bound_p).expect("read bound")).expect("json");
+    assert_eq!(bound_val["dims"], serde_json::json!({}));
+    assert_eq!(bound_val["provenance"]["build_id"], "build_v013_001");
+    assert_eq!(
+        bound_val["observed_launches"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let alias_trace = valid_trace.replace("\"buf_out\"", "\"buf_in\"");
+    let alias_p = tmp.join("alias.json");
+    fs::write(&alias_p, alias_trace).expect("write alias_p");
+    let bind_alias = Command::new(&bin)
+        .arg("bind-launch")
+        .arg(&alias_p)
+        .output()
+        .expect("run bind-launch alias");
+    assert!(!bind_alias.status.success());
+
+    let mismatch_trace = valid_trace.replacen("\"build_v013_001\"", "\"build_v013_header\"", 1);
+    let mismatch_p = tmp.join("mismatch.json");
+    fs::write(&mismatch_p, mismatch_trace).expect("write mismatch_p");
+    let bind_mismatch = Command::new(&bin)
+        .arg("bind-launch")
+        .arg(&mismatch_p)
+        .output()
+        .expect("run bind-launch mismatch");
+    assert!(!bind_mismatch.status.success());
+
+    let base_ptx = r#".version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry scale_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b64 %rd<5>;
+    .reg .f32 %f<3>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    cvta.to.global.u64 %rd3, %rd1;
+    cvta.to.global.u64 %rd4, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    add.rn.f32 %f2, %f1, 0f3F800000;
+    st.global.f32 [%rd4], %f2;
+    ret;
+}
+"#;
+    let cand_ptx = base_ptx.replace("0f3F800000", "0f3F800001");
+    let base_p = tmp.join("base.ptx");
+    let cand_p = tmp.join("cand.ptx");
+    fs::write(&base_p, base_ptx).expect("write base");
+    fs::write(&cand_p, cand_ptx).expect("write cand");
+
+    let mut eq_contract = bound_val;
+    eq_contract["tensors"]["p_in"]["value_domain"] = serde_json::json!("finite");
+    eq_contract["tensors"]["p_in"]["max_abs"] = serde_json::json!(10.0);
+
+    let tight_p = tmp.join("tight.contract.json");
+    let mut tight_c = eq_contract.clone();
+    tight_c["output_tolerances"] = serde_json::json!({
+        "p_out": { "atol": 1.0e-8, "rtol": 0.0, "symmetric": false }
+    });
+    fs::write(
+        &tight_p,
+        serde_json::to_string_pretty(&tight_c).expect("serialize tight"),
+    )
+    .expect("write tight");
+    let tight_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_p)
+        .arg(&cand_p)
+        .arg("--contract")
+        .arg(&tight_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run tight equiv");
+    assert_eq!(tight_out.status.code(), Some(1));
+    let tight_rep: serde_json::Value =
+        serde_json::from_slice(&tight_out.stdout).expect("tight json");
+    assert_eq!(tight_rep["verdict"], "REFUTED");
+    assert_eq!(
+        tight_rep["artifacts"]["baseline_ir_sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+    assert!(tight_rep["findings"][0]["contract_fields"]
+        .as_array()
+        .expect("cfields")
+        .iter()
+        .any(|v| v == "output_tolerances.p_out"));
+
+    let wide_p = tmp.join("wide.contract.json");
+    let wide_cert = tmp.join("wide.smt2");
+    let mut wide_c = eq_contract;
+    wide_c["output_tolerances"] = serde_json::json!({
+        "p_out": { "atol": 1.0e-5, "rtol": 1.0e-5, "symmetric": true }
+    });
+    fs::write(
+        &wide_p,
+        serde_json::to_string_pretty(&wide_c).expect("serialize wide"),
+    )
+    .expect("write wide");
+    let wide_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_p)
+        .arg(&cand_p)
+        .arg("--contract")
+        .arg(&wide_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&wide_cert)
+        .output()
+        .expect("run wide equiv");
+    assert_eq!(wide_out.status.code(), Some(0));
+    let wide_rep: serde_json::Value = serde_json::from_slice(&wide_out.stdout).expect("wide json");
+    assert_eq!(wide_rep["verdict"], "PROVED");
+    let wide_smt = fs::read_to_string(&wide_cert).expect("read wide cert");
+    assert_manifest(&wide_smt);
+    let z3_wide = Command::new("z3")
+        .arg(&wide_cert)
+        .output()
+        .expect("z3 wide");
+    assert!(z3_wide.status.success());
+    assert!(String::from_utf8(z3_wide.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim() == "unsat"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

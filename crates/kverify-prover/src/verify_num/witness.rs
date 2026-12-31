@@ -561,18 +561,34 @@ pub(super) fn find(
             }
             _ => continue,
         };
-        sites.push((v.seq_order, &v.guard, &v.active_loops, expr, pattern));
+        sites.push((
+            v.seq_order,
+            None,
+            Some(v.dst.as_str()),
+            &v.guard,
+            &v.active_loops,
+            expr,
+            pattern,
+        ));
     }
     if rule == "IEEE754_INDETERMINATE_NAN" {
         for m in &kernel.mem_ops {
             if let Some(v @ ValueExpr::Reduce { op, .. }) = &m.value_expr {
                 if matches!(op.as_str(), "sum" | "add") {
-                    sites.push((m.seq_order, &m.guard, &m.active_loops, v, Pattern::Opposite));
+                    sites.push((
+                        m.seq_order,
+                        Some(m.op_id),
+                        None,
+                        &m.guard,
+                        &m.active_loops,
+                        v,
+                        Pattern::Opposite,
+                    ));
                 }
             }
         }
     }
-    for (order, guard, loops, v, pattern) in sites {
+    for (order, op_id_opt, val_dst_opt, guard, loops, v, pattern) in sites {
         let mut ctx = SmtContext::new(contract).ok()?;
         if ctx.bind_exec_domain(arch, kernel, loops).is_err() {
             continue;
@@ -706,14 +722,40 @@ pub(super) fn find(
             Ok(SatOutcome::Sat(mut witness)) => {
                 witness.extend(exec.inputs);
                 witness.insert("seq_order".into(), order as i64);
-                return Some(Finding {
-                    category: "numerical".into(),
-                    rule_id: rule.into(),
-                    message: format!(
-                        "Floating violation at operation {order} for concrete input bits"
-                    ),
-                    witness,
-                });
+                let mut locs = Vec::new();
+                if let Some(oid) = op_id_opt {
+                    if let Some(sr) = kernel.locations.op_sites.get(&oid) {
+                        locs.push(sr.into_location("primary"));
+                    }
+                } else if let Some(vd) = val_dst_opt {
+                    if let Some(sr) = kernel.locations.val_sites.get(vd) {
+                        locs.push(sr.into_location("primary"));
+                    }
+                }
+                let storage_inputs = build_storage_input_witnesses(
+                    &leaves,
+                    &fp.source_formats,
+                    state.contract,
+                    &witness,
+                );
+                let mut cfields = Vec::new();
+                for (_, t_n, _) in &leaves {
+                    let fld = format!("tensors.{t_n}.value_domain");
+                    if !cfields.contains(&fld) {
+                        cfields.push(fld);
+                    }
+                }
+                return Some(
+                    Finding::violation(
+                        "numerical",
+                        rule,
+                        format!("Floating violation at operation {order} for concrete input bits"),
+                        witness,
+                    )
+                    .with_locations(locs)
+                    .with_contract_fields(cfields)
+                    .with_storage_inputs(storage_inputs),
+                );
             }
             Ok(SatOutcome::Unsat | SatOutcome::Unknown(_)) | Err(_) => continue,
         }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
-use kverify_core::contract::Verdict;
+use kverify_core::contract::{bind_observed_launch_to_point_contract_json, Verdict};
 use kverify_core::report::format_critical_shapes_json;
 use kverify_prover::engine::{synthesize_only_file, verify_equivalence_files, verify_ir_file};
 
@@ -59,6 +59,14 @@ enum Commands {
         out_report: Option<PathBuf>,
         #[arg(long = "dump-smt2")]
         dump_smt2: Option<PathBuf>,
+    },
+    #[command(name = "bind-launch")]
+    BindLaunch {
+        trace_path: PathBuf,
+        #[arg(long = "launch-index", default_value_t = 0)]
+        launch_index: usize,
+        #[arg(long = "out-contract")]
+        out_contract: Option<PathBuf>,
     },
 }
 
@@ -144,6 +152,28 @@ fn run_cli() -> Result<i32, String> {
             }
             println!("{}", json_str);
             Ok(rep.exit_code)
+        }
+        Commands::BindLaunch {
+            trace_path,
+            launch_index,
+            out_contract,
+        } => {
+            let trace_str = fs::read_to_string(&trace_path).map_err(|e| {
+                format!(
+                    "Failed reading launch trace '{}': {}",
+                    trace_path.display(),
+                    e
+                )
+            })?;
+            let contract_json =
+                bind_observed_launch_to_point_contract_json(&trace_str, launch_index)?;
+            if let Some(cp) = out_contract {
+                fs::write(&cp, format!("{}\n", contract_json)).map_err(|e| {
+                    format!("Failed writing point contract '{}': {}", cp.display(), e)
+                })?;
+            }
+            println!("{}", contract_json);
+            Ok(0)
         }
     }
 }

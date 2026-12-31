@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kverify_ir::cfg::{BlockId, CfgProgram};
 use kverify_ir::dom::DominatorTree;
-use kverify_ir::expr::SymExpr;
+use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr};
 
 #[derive(Debug, Clone)]
 pub struct NaturalLoop {
@@ -27,7 +27,20 @@ pub struct LoopForest {
 impl NaturalLoop {
     pub fn exit_index(&self, trip: &SymExpr) -> SymExpr {
         if self.pre_test {
-            trip.clone()
+            match trip {
+                SymExpr::Const(c) => SymExpr::Const((*c).max(0)),
+                SymExpr::ZeroExt { .. } | SymExpr::TruncBits { .. } => trip.clone(),
+                SymExpr::Mod(_, m) if *m > 0 => trip.clone(),
+                _ => SymExpr::Ite {
+                    cond: Box::new(BoolExpr::Cmp {
+                        op: CmpOp::Le,
+                        lhs: Box::new(trip.clone()),
+                        rhs: Box::new(SymExpr::Const(0)),
+                    }),
+                    then_val: Box::new(SymExpr::Const(0)),
+                    else_val: Box::new(trip.clone()),
+                },
+            }
         } else {
             SymExpr::sub(trip.clone(), SymExpr::Const(1))
         }

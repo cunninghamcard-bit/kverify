@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiBindingMode, AbiIntType, KernelContract};
-use kverify_core::report::AbiParamBinding;
+use kverify_core::report::{AbiParamBinding, IrSiteRecord, SourceLocation};
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, LaunchRequirements, MemKind, PhiNode, PtrInfo,
-    SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, IrLocationTable, LaunchRequirements, MemKind,
+    PhiNode, PtrInfo, SyncKind, Terminator,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
 use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
@@ -71,15 +71,181 @@ fn llvm_pointee_bytes(ty: &str) -> Result<i64, String> {
     }
 }
 
-fn strip_llvm_lines(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+#[derive(Debug, Clone)]
+struct LlvmDiLocation {
+    line: u32,
+    col: u32,
+    scope: Option<u32>,
+    inlined_at: Option<u32>,
+}
+
+fn extract_llvm_md_attr<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}:");
+    let pos = body.find(&needle)?;
+    let rest = body[pos + needle.len()..].trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end_q = after_q.find('"')?;
+        return Some(&after_q[..end_q]);
+    }
+    let end = rest
+        .find(|c: char| c == ',' || c == ')' || c.is_whitespace())
+        .map_or(rest.len(), |v| v);
+    Some(&rest[..end])
+}
+
+fn parse_llvm_debug_tables(
+    text: &str,
+) -> (
+    BTreeMap<u32, String>,
+    BTreeMap<u32, u32>,
+    BTreeMap<u32, LlvmDiLocation>,
+) {
+    let mut files: BTreeMap<u32, String> = BTreeMap::new();
+    let mut scope_files: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut locs: BTreeMap<u32, LlvmDiLocation> = BTreeMap::new();
+
     for raw in text.lines() {
+        let t = raw.trim();
+        let Some(after_bang) = t.strip_prefix('!') else {
+            continue;
+        };
+        let Some((id_str, rhs_raw)) = after_bang.split_once('=') else {
+            continue;
+        };
+        let Ok(md_id) = id_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let rhs = rhs_raw.trim();
+        if rhs.contains("!DIFile(") {
+            let fname = extract_llvm_md_attr(rhs, "filename");
+            let dir = extract_llvm_md_attr(rhs, "directory");
+            if let Some(f) = fname {
+                let full = match dir {
+                    Some(d) if !d.is_empty() && !f.starts_with('/') => {
+                        format!("{}/{}", d.trim_end_matches('/'), f)
+                    }
+                    _ => f.to_string(),
+                };
+                files.insert(md_id, full);
+            }
+        } else if rhs.contains("!DILocation(") {
+            let line = extract_llvm_md_attr(rhs, "line")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&l| l > 0);
+            let col = match extract_llvm_md_attr(rhs, "column").and_then(|s| s.parse::<u32>().ok())
+            {
+                Some(c) => c,
+                None => 0,
+            };
+            let scope = extract_llvm_md_attr(rhs, "scope")
+                .and_then(|s| s.strip_prefix('!'))
+                .and_then(|s| s.parse::<u32>().ok());
+            let inlined_at = extract_llvm_md_attr(rhs, "inlinedAt")
+                .and_then(|s| s.strip_prefix('!'))
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(ln_v) = line {
+                locs.insert(
+                    md_id,
+                    LlvmDiLocation {
+                        line: ln_v,
+                        col,
+                        scope,
+                        inlined_at,
+                    },
+                );
+            }
+        } else if let Some(fref) = extract_llvm_md_attr(rhs, "file")
+            .and_then(|s| s.strip_prefix('!'))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            scope_files.insert(md_id, fref);
+        }
+    }
+    (files, scope_files, locs)
+}
+
+fn resolve_llvm_dbg(
+    dbg_id: u32,
+    files: &BTreeMap<u32, String>,
+    scope_files: &BTreeMap<u32, u32>,
+    locs: &BTreeMap<u32, LlvmDiLocation>,
+) -> (Option<SourceLocation>, Vec<SourceLocation>) {
+    let mut chain = Vec::new();
+    let mut cur = Some(dbg_id);
+    let mut visited = Vec::new();
+    while let Some(id) = cur {
+        if visited.contains(&id) || visited.len() >= 8 {
+            break;
+        }
+        visited.push(id);
+        let Some(loc) = locs.get(&id) else {
+            break;
+        };
+        let file = loc
+            .scope
+            .and_then(|sc| scope_files.get(&sc).copied().or(Some(sc)))
+            .and_then(|fid| files.get(&fid))
+            .cloned();
+        if let Some(fpath) = file {
+            chain.push(SourceLocation {
+                file: fpath,
+                line: loc.line,
+                col: if loc.col == 0 { None } else { Some(loc.col) },
+                origin: "llvm_dbg".to_string(),
+            });
+        }
+        cur = loc.inlined_at;
+    }
+    if chain.is_empty() {
+        (None, Vec::new())
+    } else {
+        let primary = chain.remove(0);
+        (Some(primary), chain)
+    }
+}
+
+fn extract_llvm_opcode(line: &str) -> String {
+    let mut rhs = match line.find('=') {
+        Some(eq) if line.trim_start().starts_with('%') => line[eq + 1..].trim_start(),
+        _ => line.trim_start(),
+    };
+    for prefix in ["musttail ", "notail ", "tail "] {
+        if let Some(rest) = rhs.strip_prefix(prefix) {
+            rhs = rest.trim_start();
+            break;
+        }
+    }
+    let end = rhs
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ':')
+        .map_or(rhs.len(), |v| v);
+    rhs[..end].to_string()
+}
+
+fn strip_llvm_lines(text: &str) -> Vec<(String, IrSiteRecord)> {
+    let (files, scope_files, locs) = parse_llvm_debug_tables(text);
+    let mut out = Vec::new();
+    for (line_idx, raw) in text.lines().enumerate() {
+        let ir_line = line_idx + 1;
+        let ir_col = raw
+            .bytes()
+            .position(|b| b != b' ' && b != b'\t')
+            .map(|p| p + 1);
         let trimmed = raw.trim();
         if let Some(after_lbl) = trimmed.strip_prefix("; <label>:") {
             if let Some(colon) = after_lbl.find(':') {
                 let lbl = after_lbl[..colon].trim();
                 if !lbl.is_empty() {
-                    out.push(format!("{}:", lbl));
+                    let text_ln = format!("{}:", lbl);
+                    out.push((
+                        text_ln.clone(),
+                        IrSiteRecord {
+                            ir_line,
+                            ir_col,
+                            opcode: text_ln,
+                            source: None,
+                            inlined_at: Vec::new(),
+                        },
+                    ));
                     continue;
                 }
             }
@@ -100,6 +266,14 @@ fn strip_llvm_lines(text: &str) -> Vec<String> {
         {
             continue;
         }
+        let mut dbg_id = None;
+        if let Some(dpos) = no_comment.find("!dbg !") {
+            let after_d = &no_comment[dpos + 6..];
+            let end_d = after_d
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(after_d.len(), |v| v);
+            dbg_id = after_d[..end_d].parse::<u32>().ok();
+        }
         let mut line = no_comment.to_string();
         if let Some(bang_pos) = line.find(", !") {
             line = line[..bang_pos].trim().to_string();
@@ -113,7 +287,18 @@ fn strip_llvm_lines(text: &str) -> Vec<String> {
             }
         }
         if !line.is_empty() {
-            out.push(line);
+            let (source, inlined_at) = match dbg_id {
+                Some(id) => resolve_llvm_dbg(id, &files, &scope_files, &locs),
+                None => (None, Vec::new()),
+            };
+            let site = IrSiteRecord {
+                ir_line,
+                ir_col,
+                opcode: extract_llvm_opcode(&line),
+                source,
+                inlined_at,
+            };
+            out.push((line, site));
         }
     }
     out
@@ -362,7 +547,8 @@ pub fn parse_llvm_to_cfg(
     contract: &KernelContract,
     arch: &HardwareSpec,
 ) -> Result<CfgProgram, String> {
-    let lines = strip_llvm_lines(text);
+    let line_pairs = strip_llvm_lines(text);
+    let (lines, line_sites): (Vec<String>, Vec<IrSiteRecord>) = line_pairs.into_iter().unzip();
     let mut kernel_name = contract.kernel_name.clone();
 
     let mut ptr_env: BTreeMap<String, PtrInfo> = BTreeMap::new();
@@ -699,12 +885,12 @@ pub fn parse_llvm_to_cfg(
         }
     }
 
-    let mut raw_blocks: Vec<(String, Vec<String>)> = Vec::new();
+    let mut raw_blocks: Vec<(String, Vec<(String, IrSiteRecord)>)> = Vec::new();
     let mut cur_lbl = "entry".to_string();
-    let mut cur_stmts: Vec<String> = Vec::new();
+    let mut cur_stmts: Vec<(String, IrSiteRecord)> = Vec::new();
     let mut in_body = false;
 
-    for ln in &lines {
+    for (ln, site) in lines.iter().zip(&line_sites) {
         if ln.starts_with("define ") {
             in_body = true;
             if let Some(open_b) = ln.find('{') {
@@ -734,7 +920,7 @@ pub fn parse_llvm_to_cfg(
             }
             cur_lbl = ln[..ln.len() - 1].to_string();
         } else {
-            cur_stmts.push(ln.clone());
+            cur_stmts.push((ln.clone(), site.clone()));
         }
     }
 
@@ -761,7 +947,7 @@ pub fn parse_llvm_to_cfg(
     }
 
     for (idx, (_, stmts)) in raw_blocks.iter().enumerate() {
-        if let Some(last) = stmts.last() {
+        if let Some((last, _)) = stmts.last() {
             if last.starts_with("br label ") {
                 let tgt_str = last["br label ".len()..].trim().trim_start_matches('%');
                 let tid = *label_to_id
@@ -821,7 +1007,7 @@ pub fn parse_llvm_to_cfg(
     let dom = compute_dominators_from_adj(n_bbs, 0, &succs, &preds);
 
     for (idx, (_, stmts)) in raw_blocks.iter().enumerate() {
-        for ln in stmts {
+        for (ln, _) in stmts {
             if let Some(eq_pos) = ln.find('=') {
                 let lhs = ln[..eq_pos].trim();
                 let rhs = ln[eq_pos + 1..].trim();
@@ -856,6 +1042,7 @@ pub fn parse_llvm_to_cfg(
 
     let mut dcci_out: Vec<bool> = vec![false; n_bbs];
     let mut units_used: BTreeSet<String> = BTreeSet::new();
+    let mut loc_table = IrLocationTable::empty();
     let mut op_counter = 0usize;
 
     for &bb in &dom.rpo {
@@ -887,7 +1074,15 @@ pub fn parse_llvm_to_cfg(
             }
         }
 
-        for ln in &raw_blocks[bb].1 {
+        let mut stamped_inst_len = bb_insts.len();
+        let mut active_site: Option<IrSiteRecord> = None;
+
+        for (ln, site) in &raw_blocks[bb].1 {
+            if let Some(ref prev_site) = active_site {
+                loc_table.register_insts(&bb_insts[stamped_inst_len..], prev_site);
+            }
+            stamped_inst_len = bb_insts.len();
+            active_site = Some(site.clone());
             if ln.starts_with("ret ")
                 || ln == "ret void"
                 || ln == "unreachable"
@@ -2216,6 +2411,10 @@ pub fn parse_llvm_to_cfg(
             });
         }
 
+        if let Some(ref prev_site) = active_site {
+            loc_table.register_insts(&bb_insts[stamped_inst_len..], prev_site);
+        }
+
         dcci_out[bb] = dcci_active;
         blocks[bb].insts = bb_insts;
     }
@@ -2229,6 +2428,7 @@ pub fn parse_llvm_to_cfg(
         structured_loops: Vec::new(),
         abi_bindings,
         launch_reqs: LaunchRequirements::empty(),
+        locations: loc_table,
     };
     prog.recompute_cfg_edges();
     Ok(prog)

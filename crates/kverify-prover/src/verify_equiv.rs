@@ -1098,15 +1098,28 @@ pub fn verify_schedule_isomorphism(
                     })();
                     match query {
                         Ok(SatOutcome::Unsat) => (),
-                        Ok(SatOutcome::Sat(witness)) => findings.push(Finding {
-                            category: "equivalence".into(),
-                            rule_id: "OBSERVATIONAL_VALUE_DIVERGENCE".into(),
-                            message: format!(
-                                "{ty} output differs at {} lane {lane_idx} ({a} vs {b})",
-                                b_op.buffer
-                            ),
-                            witness,
-                        }),
+                        Ok(SatOutcome::Sat(witness)) => {
+                            let mut locs = Vec::new();
+                            if let Some(sr) = base_k.locations.op_sites.get(&b_op.op_id) {
+                                locs.push(sr.into_location("baseline"));
+                            }
+                            if let Some(sr) = cand_k.locations.op_sites.get(&c_op.op_id) {
+                                locs.push(sr.into_location("candidate"));
+                            }
+                            findings.push(
+                                Finding::violation(
+                                    "equivalence",
+                                    "OBSERVATIONAL_VALUE_DIVERGENCE",
+                                    format!(
+                                        "{ty} output differs at {} lane {lane_idx} ({a} vs {b})",
+                                        b_op.buffer
+                                    ),
+                                    witness,
+                                )
+                                .with_locations(locs)
+                                .with_contract_fields(vec![format!("tensors.{}", b_op.buffer)]),
+                            );
+                        }
                         Ok(SatOutcome::Unknown(e)) | Err(e) => unknowns.push(e),
                     }
                     continue;
@@ -1354,7 +1367,11 @@ pub fn verify_schedule_isomorphism(
                 script.push_str(ad);
             }
             script.push_str(&fp_builder.defs);
-            script.push_str(&format!("(assert (not (= {} {})))\n", b_fp, c_fp));
+            let active_tol = contract
+                .output_tolerances
+                .get(&b_op.buffer)
+                .copied()
+                .filter(|t| t.is_nonzero());
 
             let fp_res: Result<(), String> = (|| {
                 let mut ctx = SmtContext::new(contract)?;
@@ -1370,15 +1387,88 @@ pub fn verify_schedule_isomorphism(
                     ));
                     return Ok(());
                 }
-                match ctx.check_combined_int_fp(
-                    z3,
-                    &b_op.guard,
-                    &tensor_leaves,
-                    &fp_builder.int_bool_bindings,
-                    &script,
-                    &["block_idx", "tid", "step"],
-                    6000,
-                )? {
+                let outcome = match active_tol {
+                    None => {
+                        let mut exact_script = script.clone();
+                        exact_script.push_str(&format!("(assert (not (= {} {})))\n", b_fp, c_fp));
+                        ctx.check_combined_int_fp(
+                            z3,
+                            &b_op.guard,
+                            &tensor_leaves,
+                            &fp_builder.int_bool_bindings,
+                            &exact_script,
+                            &["block_idx", "tid", "step"],
+                            6000,
+                        )?
+                    }
+                    Some(tol) => {
+                        let upper_32 = build_tolerance_violation_assertion_f32(&b_fp, &c_fp, tol);
+                        let mut upper_32_script = script.clone();
+                        upper_32_script.push_str(&upper_32);
+                        let probe_32 = z3.probe(|pz3| {
+                            ctx.check_combined_int_fp(
+                                pz3,
+                                &b_op.guard,
+                                &tensor_leaves,
+                                &fp_builder.int_bool_bindings,
+                                &upper_32_script,
+                                &["block_idx", "tid", "step"],
+                                12000,
+                            )
+                        })?;
+                        match probe_32 {
+                            SatOutcome::Unsat => SatOutcome::Unsat,
+                            SatOutcome::Unknown(r) => SatOutcome::Unknown(r),
+                            SatOutcome::Sat(_) => {
+                                let lower_64 = build_tolerance_violation_assertion_f64(
+                                    &b_fp, &c_fp, tol, false,
+                                );
+                                let mut lower_64_script = script.clone();
+                                lower_64_script.push_str(&lower_64);
+                                let res_lo64 = ctx.check_combined_int_fp(
+                                    z3,
+                                    &b_op.guard,
+                                    &tensor_leaves,
+                                    &fp_builder.int_bool_bindings,
+                                    &lower_64_script,
+                                    &["block_idx", "tid", "step"],
+                                    16000,
+                                )?;
+                                match res_lo64 {
+                                    SatOutcome::Sat(w) => SatOutcome::Sat(w),
+                                    SatOutcome::Unknown(r) => SatOutcome::Unknown(r),
+                                    SatOutcome::Unsat => {
+                                        let upper_64 = build_tolerance_violation_assertion_f64(
+                                            &b_fp, &c_fp, tol, true,
+                                        );
+                                        let mut upper_64_script = script.clone();
+                                        upper_64_script.push_str(&upper_64);
+                                        let probe_64 = z3.probe(|pz3| {
+                                            ctx.check_combined_int_fp(
+                                                pz3,
+                                                &b_op.guard,
+                                                &tensor_leaves,
+                                                &fp_builder.int_bool_bindings,
+                                                &upper_64_script,
+                                                &["block_idx", "tid", "step"],
+                                                16000,
+                                            )
+                                        })?;
+                                        match probe_64 {
+                                            SatOutcome::Unsat => SatOutcome::Unsat,
+                                            SatOutcome::Unknown(r) => SatOutcome::Unknown(r),
+                                            SatOutcome::Sat(_) => SatOutcome::Unknown(
+                                                "Tolerance boundary falls within binary64 directed-rounding ulp"
+                                                    .to_string(),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                match outcome {
                     SatOutcome::Unsat => {}
                     SatOutcome::Unknown(r) => {
                         unknowns.push(format!(
@@ -1396,15 +1486,50 @@ pub fn verify_schedule_isomorphism(
                         unknowns.push("A local value difference does not establish distinct final hardware outputs".into());
                     }
                     SatOutcome::Sat(witness) => {
-                        findings.push(Finding {
-                            category: "equivalence".to_string(),
-                            rule_id: "OBSERVATIONAL_VALUE_DIVERGENCE".to_string(),
-                            message: format!(
+                        let mut locs = Vec::new();
+                        if let Some(sr) = base_k.locations.op_sites.get(&b_op.op_id) {
+                            locs.push(sr.into_location("baseline"));
+                        }
+                        if let Some(sr) = cand_k.locations.op_sites.get(&c_op.op_id) {
+                            locs.push(sr.into_location("candidate"));
+                        }
+                        let storage_inputs = crate::verify_num::build_storage_input_witnesses(
+                            &tensor_leaves,
+                            &fp_builder.source_formats,
+                            contract,
+                            &witness,
+                        );
+                        let mut cfields = vec![format!("tensors.{}", b_op.buffer)];
+                        if active_tol.is_some() {
+                            cfields.push(format!("output_tolerances.{}", b_op.buffer));
+                        }
+                        let msg = match active_tol {
+                            Some(tol) => format!(
+                                "Observational IEEE-754 output divergence exceeds tolerance (atol={:e}, rtol={:e}, symmetric={}) on '{}' lane #{}: {} vs {}",
+                                tol.atol(),
+                                tol.rtol(),
+                                tol.symmetric,
+                                b_op.buffer,
+                                lane_idx,
+                                b_rec,
+                                c_rec
+                            ),
+                            None => format!(
                                 "Observational IEEE-754 output divergence proved on '{}' lane #{}: {} != {}",
                                 b_op.buffer, lane_idx, b_rec, c_rec
                             ),
-                            witness,
-                        });
+                        };
+                        findings.push(
+                            Finding::violation(
+                                "equivalence",
+                                "OBSERVATIONAL_VALUE_DIVERGENCE",
+                                msg,
+                                witness,
+                            )
+                            .with_locations(locs)
+                            .with_contract_fields(cfields)
+                            .with_storage_inputs(storage_inputs),
+                        );
                     }
                 }
                 Ok(())
@@ -1731,4 +1856,108 @@ fn kernel_has_multiblock_float_atomic_race(
         }
     }
     false
+}
+
+fn f64_bits_to_smt2(bits: u64) -> String {
+    let sign = (bits >> 63) & 1;
+    let exp = (bits >> 52) & 0x7ff;
+    let sig = bits & 0x000f_ffff_ffff_ffff;
+    format!("(fp #b{} #b{:011b} #b{:052b})", sign, exp, sig)
+}
+
+fn nonneg_f64_bits_to_f32_rtn_bits(bits: u64) -> u32 {
+    let mag = bits & 0x7fff_ffff_ffff_ffff;
+    if mag == 0 {
+        return 0;
+    }
+    let v = f64::from_bits(mag);
+    if v > f64::from(f32::MAX) {
+        return f32::MAX.to_bits();
+    }
+    let rne = (v as f32).to_bits();
+    if f64::from(f32::from_bits(rne)) > v {
+        rne - 1
+    } else {
+        rne
+    }
+}
+
+fn build_tolerance_violation_assertion_f32(
+    b_fp: &str,
+    c_fp: &str,
+    tol: kverify_core::contract::OutputToleranceSpec,
+) -> String {
+    let b_fin = format!("(and (not (fp.isNaN {b_fp})) (not (fp.isInfinite {b_fp})))");
+    let c_fin = format!("(and (not (fp.isNaN {c_fp})) (not (fp.isInfinite {c_fp})))");
+    let special_mismatch = format!(
+        "(or (not (= (fp.isNaN {b_fp}) (fp.isNaN {c_fp}))) (and (or (fp.isInfinite {b_fp}) (fp.isInfinite {c_fp})) (not (= {b_fp} {c_fp}))))"
+    );
+    let hi32 = format!("(ite (fp.geq {c_fp} {b_fp}) {c_fp} {b_fp})");
+    let lo32 = format!("(ite (fp.geq {c_fp} {b_fp}) {b_fp} {c_fp})");
+    let diff_hi = format!("(fp.sub RTP {hi32} {lo32})");
+    let atol_nz = (tol.atol_bits & 0x7fff_ffff_ffff_ffff) != 0;
+    let rtol_nz = (tol.rtol_bits & 0x7fff_ffff_ffff_ffff) != 0;
+    let atol_smt = f32_bits_to_smt2(nonneg_f64_bits_to_f32_rtn_bits(tol.atol_bits));
+    let rtol_smt = f32_bits_to_smt2(nonneg_f64_bits_to_f32_rtn_bits(tol.rtol_bits));
+    let rhs_for = |ref_fp: &str| -> String {
+        if !rtol_nz {
+            atol_smt.clone()
+        } else if !atol_nz {
+            format!("(fp.mul RTN {rtol_smt} (fp.abs {ref_fp}))")
+        } else {
+            format!("(fp.add RTN {atol_smt} (fp.mul RTN {rtol_smt} (fp.abs {ref_fp})))")
+        }
+    };
+    let fwd_exceed = format!("(fp.gt {diff_hi} {})", rhs_for(b_fp));
+    let fin_exceed = if tol.symmetric {
+        let rev_exceed = format!("(fp.gt {diff_hi} {})", rhs_for(c_fp));
+        format!("(or {fwd_exceed} {rev_exceed})")
+    } else {
+        fwd_exceed
+    };
+    format!("(assert (or {special_mismatch} (and {b_fin} {c_fin} {fin_exceed})))\n")
+}
+
+fn build_tolerance_violation_assertion_f64(
+    b_fp: &str,
+    c_fp: &str,
+    tol: kverify_core::contract::OutputToleranceSpec,
+    over_approx_violation: bool,
+) -> String {
+    let b_fin = format!("(and (not (fp.isNaN {b_fp})) (not (fp.isInfinite {b_fp})))");
+    let c_fin = format!("(and (not (fp.isNaN {c_fp})) (not (fp.isInfinite {c_fp})))");
+    let special_mismatch = format!(
+        "(or (not (= (fp.isNaN {b_fp}) (fp.isNaN {c_fp}))) (and (or (fp.isInfinite {b_fp}) (fp.isInfinite {c_fp})) (not (= {b_fp} {c_fp}))))"
+    );
+    let b64 = format!("((_ to_fp 11 53) RNE {b_fp})");
+    let c64 = format!("((_ to_fp 11 53) RNE {c_fp})");
+    let hi64 = format!("(ite (fp.geq {c64} {b64}) {c64} {b64})");
+    let lo64 = format!("(ite (fp.geq {c64} {b64}) {b64} {c64})");
+    let (lhs_rm, rhs_rm) = if over_approx_violation {
+        ("RTP", "RTN")
+    } else {
+        ("RTN", "RTP")
+    };
+    let diff64 = format!("(fp.sub {lhs_rm} {hi64} {lo64})");
+    let atol_nz = (tol.atol_bits & 0x7fff_ffff_ffff_ffff) != 0;
+    let rtol_nz = (tol.rtol_bits & 0x7fff_ffff_ffff_ffff) != 0;
+    let atol_smt = f64_bits_to_smt2(tol.atol_bits & 0x7fff_ffff_ffff_ffff);
+    let rtol_smt = f64_bits_to_smt2(tol.rtol_bits & 0x7fff_ffff_ffff_ffff);
+    let rhs_for = |ref64: &str| -> String {
+        if !rtol_nz {
+            atol_smt.clone()
+        } else if !atol_nz {
+            format!("(fp.mul {rhs_rm} {rtol_smt} (fp.abs {ref64}))")
+        } else {
+            format!("(fp.add {rhs_rm} {atol_smt} (fp.mul {rhs_rm} {rtol_smt} (fp.abs {ref64})))")
+        }
+    };
+    let fwd_exceed = format!("(fp.gt {diff64} {})", rhs_for(&b64));
+    let fin_exceed = if tol.symmetric {
+        let rev_exceed = format!("(fp.gt {diff64} {})", rhs_for(&c64));
+        format!("(or {fwd_exceed} {rev_exceed})")
+    } else {
+        fwd_exceed
+    };
+    format!("(assert (or {special_mismatch} (and {b_fin} {c_fin} {fin_exceed})))\n")
 }

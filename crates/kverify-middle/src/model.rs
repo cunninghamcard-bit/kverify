@@ -1,7 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::report::{AbiParamBinding, SliceStats};
-use kverify_ir::cfg::{BlockId, LaunchRequirements, LifecycleKind, MemKind, SyncKind};
+use kverify_ir::cfg::{
+    BlockId, IrLocationTable, LaunchRequirements, LifecycleKind, MemKind, SyncKind,
+};
 use kverify_ir::expr::{BoolExpr, SymExpr, ValueExpr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,4 +133,6 @@ pub struct AnalyzedKernel {
     pub has_unresolved_peer_sync: bool,
     pub unsupported_reasons: Vec<String>,
     pub slice_stats: SliceStats,
+    pub locations: IrLocationTable,
+    pub f2i_sources: BTreeMap<String, ValueExpr>,
 }

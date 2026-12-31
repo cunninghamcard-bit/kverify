@@ -29,6 +29,7 @@ Issues = "https://github.com/cunninghamcard-bit/kverify/issues"
 
 [tool.maturin]
 manifest-path = "crates/kverify-cli/Cargo.toml"
+python-source = "python"
 bindings = "bin"
 strip = true
 include = ["LICENSE-MIT", "LICENSE-APACHE"]

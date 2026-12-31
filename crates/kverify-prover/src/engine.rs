@@ -6,7 +6,8 @@ use std::time::Instant;
 use kverify_core::arch::{resolve_arch_spec, HardwareSpec};
 use kverify_core::contract::{load_contract, AbiBindingMode, KernelContract, Verdict};
 use kverify_core::report::{
-    AbiParamBinding, CriticalShape, Finding, SliceStats, VerificationReport,
+    sha256_hex, AbiParamBinding, ArtifactIdentity, CriticalShape, Finding, SliceStats,
+    VerificationReport,
 };
 use kverify_frontends::lift_ir_file;
 use kverify_ir::cfg::CfgProgram;
@@ -39,6 +40,30 @@ struct PreparedSide {
     val_kernel: AnalyzedKernel,
     abi_bindings: Vec<AbiParamBinding>,
     static_failure: bool,
+}
+
+fn read_file_sha256(path: &Path) -> Result<String, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("Failed reading '{}': {}", path.display(), e))?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn infer_inconclusive_contract_fields(msg: &str) -> Vec<String> {
+    if let Some(rest) = msg.strip_prefix("Missing index_domain contract on indirect tensor '") {
+        if let Some((tname, _)) = rest.split_once('\'') {
+            return vec![format!("tensors.{tname}.index_domain")];
+        }
+    }
+    if let Some(rest) = msg.strip_prefix("Missing tile volume for ") {
+        let tname = rest.trim();
+        if !tname.is_empty() {
+            return vec![format!("tensors.{tname}.tma_box_bytes_expr")];
+        }
+    }
+    if msg.contains("dynamic_shared_mem_bytes_expr") {
+        return vec!["dynamic_shared_mem_bytes_expr".to_string()];
+    }
+    Vec::new()
 }
 
 fn analyze_with_contract(
@@ -79,12 +104,13 @@ fn prepare_side(
 
     let abi_bindings = raw_cfg.abi_bindings.clone();
     let failures = z3.failed_static;
-    let safety_kernel = analyze_with_contract(&raw_cfg, false, contract, arch, z3)?;
+    let mut safety_kernel = analyze_with_contract(&raw_cfg, false, contract, arch, z3)?;
     z3.obligation_group = "memory_versions";
     let independent =
         crate::verify_sync::independent_loop_writes(&safety_kernel, contract, arch, z3);
     kverify_middle::scev::version_global_reads(&mut raw_cfg, contract, &independent);
     let val_kernel = analyze_with_contract(&raw_cfg, true, contract, arch, z3)?;
+    safety_kernel.f2i_sources = val_kernel.f2i_sources.clone();
     Ok(PreparedSide {
         static_failure: z3.failed_static != failures,
         division_witness,
@@ -104,6 +130,29 @@ fn is_non_monotone_completeness_rule(rule_id: &str) -> bool {
             | "POOL_LIFETIME_VIOLATION"
             | "BARRIER_PHASE_IMBALANCE"
     )
+}
+
+fn unverified_opaque_witness_reason(
+    witness: &BTreeMap<String, i64>,
+    rule_id: &str,
+) -> Option<String> {
+    for key in witness.keys() {
+        if key.starts_with("__f2i_") {
+            return Some(format!("Unverified floating conversion in {rule_id}"));
+        }
+        if key.starts_with("__ub_int_") {
+            return Some(format!("Unverified on-chip integer load in {rule_id}"));
+        }
+        if key.starts_with("__loop_sel_") {
+            return Some(format!(
+                "Unverified data-dependent loop selection in {rule_id}"
+            ));
+        }
+        if key.starts_with("__bitcast_int_") || key.starts_with("__while_int_") {
+            return Some(format!("Unverified opaque integer value in {rule_id}"));
+        }
+    }
+    None
 }
 
 fn is_mandatory_deterministic_violation(rule_id: &str) -> bool {
@@ -175,8 +224,8 @@ fn run_safety_prover(
         .chain(sync_findings.into_iter())
         .chain(num_findings.into_iter())
     {
-        if f.witness.keys().any(|key| key.starts_with("__f2i_")) {
-            mem_unknowns.push(format!("Unverified floating conversion in {}", f.rule_id));
+        if let Some(opaque_reason) = unverified_opaque_witness_reason(&f.witness, &f.rule_id) {
+            mem_unknowns.push(opaque_reason);
             continue;
         }
         if (has_unsupported || side.safety_kernel.has_unresolved_peer_sync)
@@ -207,12 +256,18 @@ fn run_safety_prover(
         .chain(&side.val_kernel.unsupported_reasons)
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let f = Finding {
-            category: "unsupported".to_string(),
-            rule_id: "UNSUPPORTED_IR_CONSTRUCT".to_string(),
-            message: r.clone(),
-            witness: BTreeMap::new(),
-        };
+        let mut locs = Vec::new();
+        if let Some(sr) = side
+            .safety_kernel
+            .locations
+            .unsupported_sites
+            .get(r.as_str())
+            .or_else(|| side.val_kernel.locations.unsupported_sites.get(r.as_str()))
+        {
+            locs.push(sr.into_location("primary"));
+        }
+        let f = Finding::inconclusive("unsupported", "UNSUPPORTED_IR_CONSTRUCT", r.clone())
+            .with_locations(locs);
         report_findings.push(f.clone());
         inc_findings.push(f);
     }
@@ -229,12 +284,9 @@ fn run_safety_prover(
             }
         }
         for ur in dedup_unknowns {
-            let f = Finding {
-                category: "solver".to_string(),
-                rule_id: "SOLVER_INCONCLUSIVE".to_string(),
-                message: ur,
-                witness: BTreeMap::new(),
-            };
+            let cfields = infer_inconclusive_contract_fields(&ur);
+            let f = Finding::inconclusive("solver", "SOLVER_INCONCLUSIVE", ur)
+                .with_contract_fields(cfields);
             report_findings.push(f.clone());
             inc_findings.push(f);
         }
@@ -270,6 +322,8 @@ pub fn verify_ir_file(
     dump_smt2: Option<&Path>,
 ) -> Result<VerificationReport, String> {
     let t0 = Instant::now();
+    let ir_sha256 = read_file_sha256(ir_path)?;
+    let contract_sha256 = read_file_sha256(contract_path)?;
     let contract = load_contract(contract_path)?;
     let _ = SmtContext::new(&contract)?;
     let arch = resolve_arch_spec(arch_or_path, archs_dir)?;
@@ -306,10 +360,17 @@ pub fn verify_ir_file(
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let artifacts = ArtifactIdentity {
+        ir_sha256,
+        baseline_ir_sha256: None,
+        contract_sha256,
+        arch_sha256: arch.raw_sha256,
+    };
     Ok(VerificationReport {
         kernel_name: side.safety_kernel.name,
         arch_id: arch.arch_id,
         frontend: side.safety_kernel.frontend,
+        artifacts,
         verdict,
         exit_code: verdict.exit_code(),
         elapsed_ms,
@@ -377,6 +438,9 @@ pub fn verify_equivalence_files(
     dump_smt2: Option<&Path>,
 ) -> Result<VerificationReport, String> {
     let t0 = Instant::now();
+    let baseline_ir_sha256 = read_file_sha256(baseline_ir)?;
+    let ir_sha256 = read_file_sha256(candidate_ir)?;
+    let contract_sha256 = read_file_sha256(contract_path)?;
     let contract = load_contract(contract_path)?;
     let _ = SmtContext::new(&contract)?;
     let arch = resolve_arch_spec(arch_or_path, archs_dir)?;
@@ -392,12 +456,12 @@ pub fn verify_equivalence_files(
         &cand_side.abi_bindings,
         contract.abi_mode,
     ) {
-        Outcome::Inconclusive(vec![Finding {
-            category: "equivalence".to_string(),
-            rule_id: "EQUIVALENCE_ABI_TYPE_MISMATCH".to_string(),
-            message: abi_msg,
-            witness: BTreeMap::new(),
-        }])
+        Outcome::Inconclusive(vec![Finding::inconclusive(
+            "equivalence",
+            "EQUIVALENCE_ABI_TYPE_MISMATCH",
+            abi_msg,
+        )
+        .with_contract_fields(vec!["abi_mode".to_string()])])
     } else {
         z3.record("baseline");
         let (base_safety, _) = run_safety_prover(&base_side, &contract, &arch, &mut z3);
@@ -421,11 +485,8 @@ pub fn verify_equivalence_files(
                     Outcome::Inconclusive(
                         iso_unknowns
                             .into_iter()
-                            .map(|ur| Finding {
-                                category: "equivalence".to_string(),
-                                rule_id: "EQUIVALENCE_INCONCLUSIVE".to_string(),
-                                message: ur,
-                                witness: BTreeMap::new(),
+                            .map(|ur| {
+                                Finding::inconclusive("equivalence", "EQUIVALENCE_INCONCLUSIVE", ur)
                             })
                             .collect(),
                     )
@@ -434,61 +495,70 @@ pub fn verify_equivalence_files(
                 }
             }
             (Outcome::Proved, Outcome::Refuted(cand_v)) => {
-                let mandatory = cand_v
-                    .into_iter()
-                    .find(|v| is_mandatory_deterministic_violation(&v.0.rule_id) && !v.0.witness.keys().any(|k|k.starts_with("__f2i_")));
+                let mandatory = cand_v.into_iter().find(|v| {
+                    is_mandatory_deterministic_violation(&v.0.rule_id)
+                        && unverified_opaque_witness_reason(&v.0.witness, &v.0.rule_id).is_none()
+                });
                 if let Some(mv) = mandatory {
                     let mut w = mv.0.witness.clone();
                     w.insert("failing_side".to_string(), 1);
-                    Outcome::Refuted(vec![CheckedSeparation(Finding {
-                        category: "equivalence".to_string(),
-                        rule_id: "WELL_DEFINEDNESS_SEPARATION".to_string(),
-                        message: format!(
-                            "Baseline is defined throughout the contract domain. Definedness differs at the witness because the candidate violates {}: {}",
-                            mv.0.rule_id, mv.0.message
-                        ),
-                        witness: w,
-                    })])
+                    Outcome::Refuted(vec![CheckedSeparation(
+                        Finding::violation(
+                            "equivalence",
+                            "WELL_DEFINEDNESS_SEPARATION",
+                            format!(
+                                "Baseline is defined throughout the contract domain. Definedness differs at the witness because the candidate violates {}: {}",
+                                mv.0.rule_id, mv.0.message
+                            ),
+                            w,
+                        )
+                        .with_locations(mv.0.locations)
+                        .with_contract_fields(mv.0.contract_fields)
+                        .with_storage_inputs(mv.0.storage_inputs),
+                    )])
                 } else {
-                    Outcome::Inconclusive(vec![Finding {
-                        category: "equivalence".to_string(),
-                        rule_id: "EQUIVALENCE_INCONCLUSIVE".to_string(),
-                        message: "Candidate admits schedule-dependent hazard without proved universal failure".to_string(),
-                        witness: BTreeMap::new(),
-                    }])
+                    Outcome::Inconclusive(vec![Finding::inconclusive(
+                        "equivalence",
+                        "EQUIVALENCE_INCONCLUSIVE",
+                        "Candidate admits schedule-dependent hazard without proved universal failure",
+                    )])
                 }
             }
             (Outcome::Refuted(base_v), Outcome::Proved) => {
-                let mandatory = base_v
-                    .into_iter()
-                    .find(|v| is_mandatory_deterministic_violation(&v.0.rule_id) && !v.0.witness.keys().any(|k|k.starts_with("__f2i_")));
+                let mandatory = base_v.into_iter().find(|v| {
+                    is_mandatory_deterministic_violation(&v.0.rule_id)
+                        && unverified_opaque_witness_reason(&v.0.witness, &v.0.rule_id).is_none()
+                });
                 if let Some(mv) = mandatory {
                     let mut w = mv.0.witness.clone();
                     w.insert("failing_side".to_string(), 0);
-                    Outcome::Refuted(vec![CheckedSeparation(Finding {
-                        category: "equivalence".to_string(),
-                        rule_id: "WELL_DEFINEDNESS_SEPARATION".to_string(),
-                        message: format!(
-                            "Candidate is defined throughout the contract domain. Definedness differs at the witness because the baseline violates {}: {}",
-                            mv.0.rule_id, mv.0.message
-                        ),
-                        witness: w,
-                    })])
+                    Outcome::Refuted(vec![CheckedSeparation(
+                        Finding::violation(
+                            "equivalence",
+                            "WELL_DEFINEDNESS_SEPARATION",
+                            format!(
+                                "Candidate is defined throughout the contract domain. Definedness differs at the witness because the baseline violates {}: {}",
+                                mv.0.rule_id, mv.0.message
+                            ),
+                            w,
+                        )
+                        .with_locations(mv.0.locations)
+                        .with_contract_fields(mv.0.contract_fields)
+                        .with_storage_inputs(mv.0.storage_inputs),
+                    )])
                 } else {
-                    Outcome::Inconclusive(vec![Finding {
-                        category: "equivalence".to_string(),
-                        rule_id: "EQUIVALENCE_INCONCLUSIVE".to_string(),
-                        message: "Baseline admits schedule-dependent hazard without proved universal failure".to_string(),
-                        witness: BTreeMap::new(),
-                    }])
+                    Outcome::Inconclusive(vec![Finding::inconclusive(
+                        "equivalence",
+                        "EQUIVALENCE_INCONCLUSIVE",
+                        "Baseline admits schedule-dependent hazard without proved universal failure",
+                    )])
                 }
             }
-            _ => Outcome::Inconclusive(vec![Finding {
-                category: "equivalence".to_string(),
-                rule_id: "EQUIVALENCE_INCONCLUSIVE".to_string(),
-                message: "Neither side is proved universally well-defined; bilateral equivalence inconclusive".to_string(),
-                witness: BTreeMap::new(),
-            }]),
+            _ => Outcome::Inconclusive(vec![Finding::inconclusive(
+                "equivalence",
+                "EQUIVALENCE_INCONCLUSIVE",
+                "Neither side is proved universally well-defined; bilateral equivalence inconclusive",
+            )]),
         }
     };
 
@@ -535,10 +605,17 @@ pub fn verify_equivalence_files(
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let artifacts = ArtifactIdentity {
+        ir_sha256,
+        baseline_ir_sha256: Some(baseline_ir_sha256),
+        contract_sha256,
+        arch_sha256: arch.raw_sha256,
+    };
     Ok(VerificationReport {
         kernel_name: cand_side.safety_kernel.name,
         arch_id: arch.arch_id,
         frontend: cand_side.safety_kernel.frontend,
+        artifacts,
         verdict,
         exit_code: verdict.exit_code(),
         elapsed_ms,
