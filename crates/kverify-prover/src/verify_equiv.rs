@@ -1275,7 +1275,7 @@ pub fn verify_schedule_isomorphism(
                                 &b16.int_bool_bindings,
                                 &s16,
                                 &["block_idx", "tid", "step"],
-                                2500,
+                                6000,
                             )?,
                             SatOutcome::Unsat
                         ))
@@ -1377,7 +1377,7 @@ pub fn verify_schedule_isomorphism(
                     &fp_builder.int_bool_bindings,
                     &script,
                     &["block_idx", "tid", "step"],
-                    2500,
+                    6000,
                 )? {
                     SatOutcome::Unsat => {}
                     SatOutcome::Unknown(r) => {

@@ -68,11 +68,11 @@ jobs:
   build-macos-wheel:
     name: Build Wheel (macos-arm64)
     if: github.event_name != 'workflow_dispatch' || inputs.publish_release_tag == ''
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Z3
-        run: brew install z3
+        run: brew list z3 &>/dev/null || brew install z3
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v4
