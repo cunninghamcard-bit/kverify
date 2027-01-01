@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kverify_core::report::{AbiParamBinding, SliceStats};
 use kverify_ir::cfg::{
-    BlockId, IrLocationTable, LaunchRequirements, LifecycleKind, MemKind, SyncKind,
+    BlockId, CoreRole, IrLocationTable, LaunchRequirements, LifecycleKind, MemKind, SyncKind,
 };
 use kverify_ir::expr::{BoolExpr, SymExpr, ValueExpr};
 
@@ -115,9 +115,25 @@ pub struct LoweredValOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredTmaTransfer {
+    pub op_id: usize,
+    pub block_id: BlockId,
+    pub phase: PhaseTag,
+    pub active_loops: Vec<usize>,
+    pub guard: BoolExpr,
+    pub tensor: String,
+    pub is_write: bool,
+    pub rank: usize,
+    pub coords: Vec<SymExpr>,
+    pub smem_buffer: Option<String>,
+    pub smem_offset: Option<SymExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyzedKernel {
     pub name: String,
     pub frontend: String,
+    pub core_role: CoreRole,
     pub units_used: BTreeSet<String>,
     pub abi_bindings: Vec<AbiParamBinding>,
     pub launch_reqs: LaunchRequirements,
@@ -126,7 +142,9 @@ pub struct AnalyzedKernel {
     pub epilogue_drain_depth: i64,
     pub mem_ops: Vec<LoweredMemOp>,
     pub sync_ops: Vec<LoweredSyncOp>,
+    pub sync_parities: BTreeMap<usize, SymExpr>,
     pub lifecycle_ops: Vec<LoweredLifecycleOp>,
+    pub tma_transfers: Vec<LoweredTmaTransfer>,
     pub cast_obligations: Vec<LoweredCastObligation>,
     pub val_ops: Vec<LoweredValOp>,
     pub uses_global_barrier: bool,

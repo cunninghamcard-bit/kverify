@@ -15,7 +15,7 @@ use crate::egraph::simplify_sym_via_egraph;
 use crate::loops::{analyze_loops, LoopForest, NaturalLoop};
 use crate::model::{
     AnalyzedKernel, LoopDimension, LoweredCastObligation, LoweredLifecycleOp, LoweredMemOp,
-    LoweredSyncOp, LoweredValOp, PhaseTag,
+    LoweredSyncOp, LoweredTmaTransfer, LoweredValOp, PhaseTag,
 };
 use crate::slice::slice_cone_of_influence;
 
@@ -2677,9 +2677,16 @@ pub fn analyze_program(
         }
     }
 
+    let tma_by_op: BTreeMap<usize, &_> = sliced_prog
+        .tma_transfers
+        .iter()
+        .map(|tr| (tr.op_id, tr))
+        .collect();
     let mut mem_ops: Vec<LoweredMemOp> = Vec::new();
     let mut sync_ops: Vec<LoweredSyncOp> = Vec::new();
+    let mut lowered_sync_parities: BTreeMap<usize, SymExpr> = BTreeMap::new();
     let mut lifecycle_ops: Vec<LoweredLifecycleOp> = Vec::new();
+    let mut lowered_tma_transfers: Vec<LoweredTmaTransfer> = Vec::new();
     let mut cast_obligations: Vec<LoweredCastObligation> = Vec::new();
     let mut val_ops: Vec<LoweredValOp> = Vec::new();
     let mut uses_global_barrier = false;
@@ -2946,6 +2953,15 @@ pub fn analyze_program(
                         ),
                         pre_peer_wait_guard,
                     });
+                    if let Some(par_raw) = sliced_prog.sync_parities.get(op_id) {
+                        let n_par = close_inactive_loop_ivs_sym(
+                            normalize_sym(par_raw, &ssa_sym, &ssa_bool, 0),
+                            &active_loops,
+                            &loop_forest,
+                            &final_trips,
+                        );
+                        lowered_sync_parities.insert(*op_id, n_par);
+                    }
                 }
                 CfgInst::LifecycleEvent {
                     op_id,
@@ -2996,9 +3012,44 @@ pub fn analyze_program(
                         slot_index: n_slot,
                         byte_len: n_len,
                         mode_id: *mode_id,
-                        guard: full_g,
+                        guard: full_g.clone(),
                         pre_peer_wait_guard,
                     });
+                    if let Some(tr) = tma_by_op.get(op_id) {
+                        let n_coords = tr
+                            .coords
+                            .iter()
+                            .map(|ce| {
+                                close_inactive_loop_ivs_sym(
+                                    normalize_sym(ce, &ssa_sym, &ssa_bool, 0),
+                                    &active_loops,
+                                    &loop_forest,
+                                    &final_trips,
+                                )
+                            })
+                            .collect();
+                        let n_smem_off = tr.smem_offset.as_ref().map(|so| {
+                            close_inactive_loop_ivs_sym(
+                                normalize_sym(so, &ssa_sym, &ssa_bool, 0),
+                                &active_loops,
+                                &loop_forest,
+                                &final_trips,
+                            )
+                        });
+                        lowered_tma_transfers.push(LoweredTmaTransfer {
+                            op_id: *op_id,
+                            block_id: bb,
+                            phase,
+                            active_loops: active_loops.clone(),
+                            guard: full_g,
+                            tensor: tr.tensor.clone(),
+                            is_write: tr.is_write,
+                            rank: tr.rank,
+                            coords: n_coords,
+                            smem_buffer: tr.smem_buffer.clone(),
+                            smem_offset: n_smem_off,
+                        });
+                    }
                 }
                 CfgInst::GlobalBarrier => {
                     collect_unknowns_bool(&bb_guard, &mut unsupported_reasons);
@@ -3235,6 +3286,7 @@ pub fn analyze_program(
     AnalyzedKernel {
         name: sliced_prog.name.clone(),
         frontend: sliced_prog.frontend.clone(),
+        core_role: sliced_prog.core_role,
         units_used: sliced_prog.units_used.clone(),
         abi_bindings: sliced_prog.abi_bindings.clone(),
         launch_reqs: sliced_prog.launch_reqs.clone(),
@@ -3243,7 +3295,9 @@ pub fn analyze_program(
         epilogue_drain_depth: epilogue_waits,
         mem_ops,
         sync_ops,
+        sync_parities: lowered_sync_parities,
         lifecycle_ops,
+        tma_transfers: lowered_tma_transfers,
         cast_obligations,
         val_ops,
         uses_global_barrier,

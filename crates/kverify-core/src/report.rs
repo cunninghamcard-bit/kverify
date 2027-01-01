@@ -13,6 +13,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub struct ArtifactIdentity {
     pub ir_sha256: String,
     pub baseline_ir_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_ir_sha256: Option<String>,
     pub contract_sha256: String,
     pub arch_sha256: String,
 }
@@ -46,6 +48,19 @@ impl IrSiteRecord {
     pub fn into_location(&self, role: &str) -> IrOpLocation {
         IrOpLocation {
             role: role.to_string(),
+            module: None,
+            ir_line: self.ir_line,
+            ir_col: self.ir_col,
+            opcode: self.opcode.clone(),
+            source: self.source.clone(),
+            inlined_at: self.inlined_at.clone(),
+        }
+    }
+
+    pub fn into_module_location(&self, role: &str, module: &str) -> IrOpLocation {
+        IrOpLocation {
+            role: role.to_string(),
+            module: Some(module.to_string()),
             ir_line: self.ir_line,
             ir_col: self.ir_col,
             opcode: self.opcode.clone(),
@@ -58,6 +73,8 @@ impl IrSiteRecord {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct IrOpLocation {
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub ir_line: usize,
     pub ir_col: Option<usize>,
     pub opcode: String,

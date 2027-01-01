@@ -86,6 +86,29 @@ fn enforce_zero_comments_in_rust_sources() {
             rf.display()
         );
     }
+
+    let mut py_files = Vec::new();
+    collect_files_with_ext(&root.join("python"), "py", &mut py_files);
+    assert!(py_files.len() >= 2);
+    let triple_dquote = String::from_utf8(vec![b'"', b'"', b'"']).expect("utf8");
+    let triple_squote = String::from_utf8(vec![b'\'', b'\'', b'\'']).expect("utf8");
+    for pf in &py_files {
+        let text = fs::read_to_string(pf).expect("read py");
+        assert!(
+            !text.contains(&triple_dquote) && !text.contains(&triple_squote),
+            "Docstring or triple-quoted block forbidden in Python file: {}",
+            pf.display()
+        );
+        for (ln_idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            assert!(
+                !trimmed.starts_with('#'),
+                "Line comment forbidden in Python file {}:{}",
+                pf.display(),
+                ln_idx + 1
+            );
+        }
+    }
 }
 
 #[test]

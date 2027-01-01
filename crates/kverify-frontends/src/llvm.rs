@@ -4,8 +4,8 @@ use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiBindingMode, AbiIntType, KernelContract};
 use kverify_core::report::{AbiParamBinding, IrSiteRecord, SourceLocation};
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, IrLocationTable, LaunchRequirements, MemKind,
-    PhiNode, PtrInfo, SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, CoreRole, IrLocationTable, LaunchRequirements,
+    MemKind, PhiNode, PtrInfo, SyncKind, Terminator,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
 use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
@@ -2419,9 +2419,17 @@ pub fn parse_llvm_to_cfg(
         blocks[bb].insts = bb_insts;
     }
 
+    let core_role = if kernel_name.ends_with("_mix_aic") {
+        CoreRole::MixAic
+    } else if kernel_name.ends_with("_mix_aiv") {
+        CoreRole::MixAiv
+    } else {
+        CoreRole::Single
+    };
     let mut prog = CfgProgram {
         name: kernel_name,
         frontend: "ascend_llvm".to_string(),
+        core_role,
         entry: 0,
         blocks,
         units_used,
@@ -2429,6 +2437,8 @@ pub fn parse_llvm_to_cfg(
         abi_bindings,
         launch_reqs: LaunchRequirements::empty(),
         locations: loc_table,
+        sync_parities: BTreeMap::new(),
+        tma_transfers: Vec::new(),
     };
     prog.recompute_cfg_edges();
     Ok(prog)

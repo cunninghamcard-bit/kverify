@@ -362,10 +362,39 @@ impl IrLocationTable {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreRole {
+    Single,
+    MixAic,
+    MixAiv,
+}
+
+impl CoreRole {
+    pub fn as_module_tag(&self) -> Option<&'static str> {
+        match self {
+            CoreRole::Single => None,
+            CoreRole::MixAic => Some("aic"),
+            CoreRole::MixAiv => Some("aiv"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmaTransferRecord {
+    pub op_id: usize,
+    pub tensor: String,
+    pub is_write: bool,
+    pub rank: usize,
+    pub coords: Vec<SymExpr>,
+    pub smem_buffer: Option<String>,
+    pub smem_offset: Option<SymExpr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfgProgram {
     pub name: String,
     pub frontend: String,
+    pub core_role: CoreRole,
     pub entry: BlockId,
     pub blocks: Vec<BasicBlock>,
     pub units_used: BTreeSet<String>,
@@ -373,6 +402,8 @@ pub struct CfgProgram {
     pub abi_bindings: Vec<AbiParamBinding>,
     pub launch_reqs: LaunchRequirements,
     pub locations: IrLocationTable,
+    pub sync_parities: BTreeMap<usize, SymExpr>,
+    pub tma_transfers: Vec<TmaTransferRecord>,
 }
 
 impl CfgProgram {

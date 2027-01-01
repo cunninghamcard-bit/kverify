@@ -49,3 +49,17 @@ space = "smem"
 unit_a = "WARP_GROUP_0"
 unit_b = "TMA_ENGINE"
 required_primitive = "proxy_fence"
+
+[tensor_map]
+max_rank = 5
+max_box_dim = 256
+max_elem_stride = 8
+global_align_bytes = 16
+box_align_bytes = 128
+
+[approx_f32_rel_ppb]
+rsqrt = 128
+rcp = 128
+ex2 = 256
+lg2 = 256
+div = 256

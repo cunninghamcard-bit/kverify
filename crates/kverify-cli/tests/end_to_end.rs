@@ -2105,3 +2105,855 @@ fn verify_v013_bind_launch_provenance_and_output_tolerances() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn verify_v014_coordinate_bounded_rmsnorm_same_tree_and_reordered() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cuda_dir = root.join("corpus/cuda13_nvcc");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v014_rmsnorm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let base_same = cuda_dir.join("real_flashinfer_rmsnorm.ptx");
+    let cand_same = cuda_dir.join("real_flashinfer_rmsnorm_fixed64.ptx");
+    let same_base_contract = serde_json::json!({
+        "kernel_name": "flashinfer_rmsnorm_f32x4",
+        "block_dim_expr": "num_tokens",
+        "threads_per_block": 128,
+        "dims": {
+            "num_tokens": { "min": 262144, "max": 262144, "divisible_by": 1 },
+            "d": { "min": 8192, "max": 8192, "divisible_by": 128 }
+        },
+        "scalar_bindings": {
+            "flashinfer_rmsnorm_f32x4_param_3": "d",
+            "flashinfer_rmsnorm_f32x4_param_4": "d",
+            "flashinfer_rmsnorm_f32x4_param_5": "d",
+            "flashinfer_rmsnorm_f32x4_param_6": {
+                "expr": "0",
+                "value_domain": "finite",
+                "max_abs": 65504.0
+            },
+            "flashinfer_rmsnorm_f32x4_param_7": {
+                "expr": "1",
+                "value_domain": "positive_finite",
+                "max_abs": 1.0
+            }
+        },
+        "tensors": {
+            "Input": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "num_tokens * d",
+                "max_abs": 65504.0
+            },
+            "Weight": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "d",
+                "max_abs": 65504.0
+            },
+            "Output": {
+                "access": "read_write",
+                "elem_bytes": 4,
+                "total_elements_expr": "num_tokens * d"
+            }
+        },
+        "launch_grid": {
+            "x": "num_tokens",
+            "ntid_x": 32,
+            "ntid_y": 4,
+            "ntid_z": 1
+        }
+    });
+
+    let same_default_p = tmp.join("same_default.contract.json");
+    fs::write(
+        &same_default_p,
+        serde_json::to_string_pretty(&same_base_contract).expect("json"),
+    )
+    .expect("write same_default");
+    let same_default_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_same)
+        .arg(&cand_same)
+        .arg("--contract")
+        .arg(&same_default_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run same_default");
+    assert_eq!(same_default_out.status.code(), Some(2));
+    let same_default_rep: serde_json::Value =
+        serde_json::from_slice(&same_default_out.stdout).expect("json");
+    assert_eq!(same_default_rep["verdict"], "UNKNOWN");
+
+    let mut same_ok_c = same_base_contract.clone();
+    same_ok_c["output_tolerances"] = serde_json::json!({
+        "Output": { "rtol": 5.0e-7, "atol": 1.0e-40 }
+    });
+    let same_ok_p = tmp.join("same_ok.contract.json");
+    let same_ok_smt = tmp.join("same_ok.smt2");
+    fs::write(
+        &same_ok_p,
+        serde_json::to_string_pretty(&same_ok_c).expect("json"),
+    )
+    .expect("write same_ok");
+    let same_ok_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_same)
+        .arg(&cand_same)
+        .arg("--contract")
+        .arg(&same_ok_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&same_ok_smt)
+        .output()
+        .expect("run same_ok");
+    assert_eq!(same_ok_out.status.code(), Some(0));
+    let same_ok_rep: serde_json::Value = serde_json::from_slice(&same_ok_out.stdout).expect("json");
+    assert_eq!(same_ok_rep["verdict"], "PROVED");
+    let same_smt_txt = fs::read_to_string(&same_ok_smt).expect("read same smt");
+    assert_manifest(&same_smt_txt);
+    let z3_same = Command::new("z3")
+        .arg(&same_ok_smt)
+        .output()
+        .expect("z3 same");
+    assert!(z3_same.status.success());
+    assert!(String::from_utf8(z3_same.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim() == "unsat"));
+
+    let mut same_tight_c = same_base_contract;
+    same_tight_c["output_tolerances"] = serde_json::json!({
+        "Output": { "rtol": 4.0e-7, "atol": 1.0e-40 }
+    });
+    let same_tight_p = tmp.join("same_tight.contract.json");
+    fs::write(
+        &same_tight_p,
+        serde_json::to_string_pretty(&same_tight_c).expect("json"),
+    )
+    .expect("write same_tight");
+    let same_tight_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_same)
+        .arg(&cand_same)
+        .arg("--contract")
+        .arg(&same_tight_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run same_tight");
+    assert_eq!(same_tight_out.status.code(), Some(2));
+    let same_tight_rep: serde_json::Value =
+        serde_json::from_slice(&same_tight_out.stdout).expect("json");
+    assert_eq!(same_tight_rep["verdict"], "UNKNOWN");
+
+    let base_reord = cuda_dir.join("real_flashinfer_rmsnorm_width2.ptx");
+    let cand_reord = cuda_dir.join("real_flashinfer_rmsnorm_width4.ptx");
+    let reord_base_contract = serde_json::json!({
+        "kernel_name": "RMSNormKernel",
+        "block_dim_expr": "num_tokens",
+        "threads_per_block": 128,
+        "dynamic_shared_mem_bytes_expr": "16",
+        "dims": {
+            "num_tokens": { "min": 262144, "max": 262144, "divisible_by": 1 },
+            "d": { "min": 8192, "max": 8192, "divisible_by": 128 }
+        },
+        "scalar_bindings": {
+            "param_3": "d",
+            "param_4": "d",
+            "param_5": "d",
+            "param_6": {
+                "expr": "0",
+                "value_domain": "finite",
+                "max_abs": 65504.0
+            },
+            "param_7": {
+                "expr": "1",
+                "value_domain": "positive_finite",
+                "max_abs": 1.0
+            }
+        },
+        "tensors": {
+            "Input": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "num_tokens * d",
+                "max_abs": 65504.0
+            },
+            "Weight": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "d",
+                "max_abs": 65504.0
+            },
+            "Output": {
+                "access": "read_write",
+                "elem_bytes": 4,
+                "total_elements_expr": "num_tokens * d"
+            }
+        },
+        "launch_grid": {
+            "x": "num_tokens",
+            "ntid_x": 32,
+            "ntid_y": 4,
+            "ntid_z": 1
+        }
+    });
+
+    let mut reord_ok_c = reord_base_contract.clone();
+    reord_ok_c["output_tolerances"] = serde_json::json!({
+        "Output": { "rtol": 6.0e-6, "atol": 1.0e-40 }
+    });
+    let reord_ok_p = tmp.join("reord_ok.contract.json");
+    let reord_ok_smt = tmp.join("reord_ok.smt2");
+    fs::write(
+        &reord_ok_p,
+        serde_json::to_string_pretty(&reord_ok_c).expect("json"),
+    )
+    .expect("write reord_ok");
+    let reord_ok_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_reord)
+        .arg(&cand_reord)
+        .arg("--contract")
+        .arg(&reord_ok_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&reord_ok_smt)
+        .output()
+        .expect("run reord_ok");
+    assert_eq!(reord_ok_out.status.code(), Some(0));
+    let reord_ok_rep: serde_json::Value =
+        serde_json::from_slice(&reord_ok_out.stdout).expect("json");
+    assert_eq!(reord_ok_rep["verdict"], "PROVED");
+    let reord_smt_txt = fs::read_to_string(&reord_ok_smt).expect("read reord smt");
+    assert_manifest(&reord_smt_txt);
+    let z3_reord = Command::new("z3")
+        .arg(&reord_ok_smt)
+        .output()
+        .expect("z3 reord");
+    assert!(z3_reord.status.success());
+    assert!(String::from_utf8(z3_reord.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim() == "unsat"));
+
+    let mut reord_tight_c = reord_base_contract;
+    reord_tight_c["output_tolerances"] = serde_json::json!({
+        "Output": { "rtol": 5.0e-7, "atol": 1.0e-40 }
+    });
+    let reord_tight_p = tmp.join("reord_tight.contract.json");
+    fs::write(
+        &reord_tight_p,
+        serde_json::to_string_pretty(&reord_tight_c).expect("json"),
+    )
+    .expect("write reord_tight");
+    let reord_tight_out = Command::new(&bin)
+        .arg("verify-equiv")
+        .arg(&base_reord)
+        .arg(&cand_reord)
+        .arg("--contract")
+        .arg(&reord_tight_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run reord_tight");
+    assert_eq!(reord_tight_out.status.code(), Some(2));
+    let reord_tight_rep: serde_json::Value =
+        serde_json::from_slice(&reord_tight_out.stdout).expect("json");
+    assert_eq!(reord_tight_rep["verdict"], "UNKNOWN");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_v014_hopper_tma_descriptor_phases_and_proxy_visibility() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let cuda_dir = root.join("corpus/cuda13_nvcc");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v014_tma_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let tma_clean = cuda_dir.join("real_hopper_tma_clean.ptx");
+    let tma_nofence = cuda_dir.join("real_hopper_tma.ptx");
+    let valid_contract = serde_json::json!({
+        "kernel_name": "nvcc13_hopper_tma_2stage_clean",
+        "block_dim_expr": "grid_x",
+        "threads_per_block": 256,
+        "dims": {
+            "grid_x": { "min": 1, "max": 2048, "divisible_by": 1 },
+            "num_steps": { "min": 1, "max": 64, "divisible_by": 1 }
+        },
+        "scalar_bindings": {
+            "nvcc13_hopper_tma_2stage_clean_param_2": "num_steps"
+        },
+        "tensors": {
+            "TmaDesc": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "grid_x * num_steps * 256",
+                "tma_descriptor": {
+                    "elem_bytes": 4,
+                    "global_dims": ["grid_x * num_steps * 256"],
+                    "global_strides_bytes": [],
+                    "box_dims": [256],
+                    "elem_strides": [1],
+                    "oob_fill": "zero"
+                }
+            },
+            "Out": {
+                "access": "read_write",
+                "elem_bytes": 4,
+                "total_elements_expr": "grid_x * num_steps * 256"
+            }
+        }
+    });
+    let valid_p = tmp.join("tma_valid.contract.json");
+    let valid_smt = tmp.join("tma_valid.smt2");
+    fs::write(
+        &valid_p,
+        serde_json::to_string_pretty(&valid_contract).expect("json"),
+    )
+    .expect("write valid_p");
+    let valid_out = Command::new(&bin)
+        .arg("check")
+        .arg(&tma_clean)
+        .arg("--contract")
+        .arg(&valid_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&valid_smt)
+        .output()
+        .expect("run tma_clean");
+    assert_eq!(valid_out.status.code(), Some(0));
+    let valid_rep: serde_json::Value = serde_json::from_slice(&valid_out.stdout).expect("json");
+    assert_eq!(valid_rep["verdict"], "PROVED");
+    let valid_smt_txt = fs::read_to_string(&valid_smt).expect("read tma smt");
+    assert_manifest(&valid_smt_txt);
+    let z3_tma = Command::new("z3").arg(&valid_smt).output().expect("z3 tma");
+    assert!(z3_tma.status.success());
+    assert!(String::from_utf8(z3_tma.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim() == "unsat"));
+
+    let mut nofence_c = valid_contract.clone();
+    nofence_c["kernel_name"] = serde_json::json!("nvcc13_hopper_tma_2stage");
+    nofence_c["scalar_bindings"] = serde_json::json!({
+        "nvcc13_hopper_tma_2stage_param_2": "num_steps"
+    });
+    let nofence_p = tmp.join("tma_nofence.contract.json");
+    fs::write(
+        &nofence_p,
+        serde_json::to_string_pretty(&nofence_c).expect("json"),
+    )
+    .expect("write nofence_p");
+    let nofence_out = Command::new(&bin)
+        .arg("check")
+        .arg(&tma_nofence)
+        .arg("--contract")
+        .arg(&nofence_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run tma_nofence");
+    assert_eq!(nofence_out.status.code(), Some(1));
+    let nofence_rep: serde_json::Value = serde_json::from_slice(&nofence_out.stdout).expect("json");
+    assert_eq!(nofence_rep["verdict"], "REFUTED");
+    assert!(nofence_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["rule_id"] == "MISSING_DATAPATH_COHERENCE"));
+
+    let mut stride_c = valid_contract.clone();
+    stride_c["tensors"]["TmaDesc"]["tma_descriptor"]["elem_strides"] = serde_json::json!([2]);
+    let stride_p = tmp.join("tma_stride.contract.json");
+    fs::write(
+        &stride_p,
+        serde_json::to_string_pretty(&stride_c).expect("json"),
+    )
+    .expect("write stride_p");
+    let stride_out = Command::new(&bin)
+        .arg("check")
+        .arg(&tma_clean)
+        .arg("--contract")
+        .arg(&stride_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run tma_stride");
+    assert_eq!(stride_out.status.code(), Some(1));
+    let stride_rep: serde_json::Value = serde_json::from_slice(&stride_out.stdout).expect("json");
+    assert_eq!(stride_rep["verdict"], "REFUTED");
+    assert!(stride_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["rule_id"] == "BARRIER_PHASE_IMBALANCE"));
+
+    let mut bad_desc_c = valid_contract;
+    bad_desc_c["tensors"]["TmaDesc"]["tma_descriptor"]["box_dims"] = serde_json::json!([512]);
+    let bad_desc_p = tmp.join("tma_bad_desc.contract.json");
+    fs::write(
+        &bad_desc_p,
+        serde_json::to_string_pretty(&bad_desc_c).expect("json"),
+    )
+    .expect("write bad_desc_p");
+    let bad_desc_out = Command::new(&bin)
+        .arg("check")
+        .arg(&tma_clean)
+        .arg("--contract")
+        .arg(&bad_desc_p)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run tma_bad_desc");
+    assert_eq!(bad_desc_out.status.code(), Some(1));
+    let bad_desc_rep: serde_json::Value =
+        serde_json::from_slice(&bad_desc_out.stdout).expect("json");
+    assert_eq!(bad_desc_rep["verdict"], "REFUTED");
+    assert!(bad_desc_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["rule_id"] == "TMA_DESCRIPTOR_VIOLATION"));
+
+    let tmap_mod_ptx = r#".version 9.0
+.target sm_90a
+.address_size 64
+.visible .entry tmap_mod_k(.param .u64 p_desc, .param .u64 p_out) {
+    .reg .b64 %rd<5>;
+    .reg .b32 %r<4>;
+    .reg .pred %p<2>;
+    .shared .align 128 .b8 s_buf[128];
+    .shared .align 8 .b8 s_bar[8];
+    ld.param.u64 %rd1, [p_desc];
+    ld.param.u64 %rd2, [p_out];
+    cvta.to.global.u64 %rd3, %rd2;
+    mov.u32 %r1, %tid.x;
+    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra L_WAIT;
+    mov.u32 %r2, s_bar;
+    mov.u32 %r3, s_buf;
+    mbarrier.init.shared::cta.b64 [%r2], 1;
+    tensormap.replace.tile.global_address.global.b1024.b64 [%rd1], %rd3;
+    fence.proxy.async.shared::cta;
+    mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], 128;
+    cp.async.bulk.tensor.1d.shared::cta.global.mbarrier::complete_tx::bytes [%r3], [%rd1, {0}], [%r2];
+L_WAIT:
+    bar.sync 0;
+    ret;
+}
+"#;
+    let tmap_mod_p = tmp.join("tmap_mod.ptx");
+    fs::write(&tmap_mod_p, tmap_mod_ptx).expect("write tmap_mod");
+    let tmap_mod_c = serde_json::json!({
+        "kernel_name": "tmap_mod_k",
+        "block_dim_expr": "1",
+        "threads_per_block": 32,
+        "dims": {},
+        "scalar_bindings": {},
+        "tensors": {
+            "p_desc": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "32",
+                "tma_descriptor": {
+                    "elem_bytes": 4,
+                    "global_dims": ["32"],
+                    "global_strides_bytes": [],
+                    "box_dims": [32],
+                    "elem_strides": [1]
+                }
+            },
+            "p_out": {
+                "access": "read_write",
+                "elem_bytes": 4,
+                "total_elements_expr": "32"
+            }
+        }
+    });
+    let tmap_mod_cp = tmp.join("tmap_mod.contract.json");
+    fs::write(
+        &tmap_mod_cp,
+        serde_json::to_string_pretty(&tmap_mod_c).expect("json"),
+    )
+    .expect("write tmap_mod_cp");
+    let tmap_mod_out = Command::new(&bin)
+        .arg("check")
+        .arg(&tmap_mod_p)
+        .arg("--contract")
+        .arg(&tmap_mod_cp)
+        .args(["--arch", "cuda_sm90a", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run tmap_mod");
+    assert_eq!(tmap_mod_out.status.code(), Some(1));
+    let tmap_mod_rep: serde_json::Value =
+        serde_json::from_slice(&tmap_mod_out.stdout).expect("json");
+    assert_eq!(tmap_mod_rep["verdict"], "REFUTED");
+    assert!(tmap_mod_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["rule_id"] == "MISSING_DATAPATH_COHERENCE"
+            && f["message"]
+                .as_str()
+                .map_or(false, |m| m.contains("tensormap"))));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_v014_paired_ascend_mix_aic_aiv_verification() {
+    let root = workspace_root();
+    let archs_dir = root.join("archs");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v014_mix_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let aic_ok = r#"func.func @paired_gemm_scale_mix_aic(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>> {tt.tensor_kind = 0 : i32}, %arg4: memref<?xf32, #hivm.address_space<gm>> {tt.tensor_kind = 1 : i32}) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, hivm.func_core_type = #hivm.func_core_type<AIC>, hivm.part_of_mix, mix_mode = "mix"} {
+  %c0 = arith.constant 0 : index
+  %c0_i64 = arith.constant 0 : i64
+  %0 = hivm.hir.get_block_idx -> i64
+  %1 = arith.index_cast %0 : i64 to index
+  %off = affine.apply affine_map<()[s0] -> (s0 * 256)>()[%1]
+  %in_gm = memref.reinterpret_cast %arg3 to offset: [%off], sizes: [256], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<256xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  %cb = hivm.hir.pointer_cast(%c0_i64) : memref<256xf32, #hivm.address_space<cbuf>>
+  hivm.hir.load ins(%in_gm : memref<256xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>) outs(%cb : memref<256xf32, #hivm.address_space<cbuf>>)
+  %ws = memref_ext.alloc_workspace() from %arg2 offset = [%c0] : from memref<?xi8, #hivm.address_space<gm>> to memref<256xf32, #hivm.address_space<gm>>
+  %cc = hivm.hir.pointer_cast(%c0_i64) : memref<256xf32, #hivm.address_space<cc>>
+  hivm.hir.fixpipe ins(%cc : memref<256xf32, #hivm.address_space<cc>>) outs(%ws : memref<256xf32, #hivm.address_space<gm>>)
+  hivm.hir.sync_block_set[<CUBE>, <PIPE_FIX>, <PIPE_MTE2>] flag = 0
+  hivm.hir.pipe_barrier[<PIPE_ALL>]
+  return
+}
+"#;
+    let aiv_ok = r#"func.func @paired_gemm_scale_mix_aiv(%arg0: i64 {hacc.arg_type = #hacc.arg_type<ffts_base_address>}, %arg1: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<sync_block_lock>}, %arg2: memref<?xi8, #hivm.address_space<gm>> {hacc.arg_type = #hacc.arg_type<workspace>}, %arg3: memref<?xf32, #hivm.address_space<gm>> {tt.tensor_kind = 0 : i32}, %arg4: memref<?xf32, #hivm.address_space<gm>> {tt.tensor_kind = 1 : i32}) attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>, hivm.func_core_type = #hivm.func_core_type<AIV>, hivm.part_of_mix, mix_mode = "mix"} {
+  %c0 = arith.constant 0 : index
+  %c0_i64 = arith.constant 0 : i64
+  %0 = hivm.hir.get_block_idx -> i64
+  %1 = arith.index_cast %0 : i64 to index
+  %2 = hivm.hir.get_sub_block_idx -> i64
+  %3 = arith.index_cast %2 : i64 to index
+  %sub_off = affine.apply affine_map<()[s0] -> (s0 * 128)>()[%3]
+  %out_off = affine.apply affine_map<()[s0, s1] -> (s0 * 256 + s1 * 128)>()[%1, %3]
+  %ws = memref_ext.alloc_workspace() from %arg2 offset = [%c0] : from memref<?xi8, #hivm.address_space<gm>> to memref<256xf32, #hivm.address_space<gm>>
+  %ws_sub = memref.subview %ws[%sub_off] [128] [1] : memref<256xf32, #hivm.address_space<gm>> to memref<128xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.sync_block_wait[<VECTOR>, <PIPE_FIX>, <PIPE_MTE2>] flag = 0
+  %ub = hivm.hir.pointer_cast(%c0_i64) : memref<128xf32, #hivm.address_space<ub>>
+  hivm.hir.load ins(%ws_sub : memref<128xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>) outs(%ub : memref<128xf32, #hivm.address_space<ub>>)
+  hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE3>, <EVENT_ID0>]
+  hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_MTE3>, <EVENT_ID0>]
+  %out_gm = memref.reinterpret_cast %arg4 to offset: [%out_off], sizes: [128], strides: [1] : memref<?xf32, #hivm.address_space<gm>> to memref<128xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>
+  hivm.hir.store ins(%ub : memref<128xf32, #hivm.address_space<ub>>) outs(%out_gm : memref<128xf32, strided<[1], offset: ?>, #hivm.address_space<gm>>)
+  hivm.hir.pipe_barrier[<PIPE_ALL>]
+  return
+}
+"#;
+    let aic_p = tmp.join("paired_aic.mlir");
+    let aiv_p = tmp.join("paired_aiv.mlir");
+    fs::write(&aic_p, aic_ok).expect("write aic");
+    fs::write(&aiv_p, aiv_ok).expect("write aiv");
+
+    let mix_contract = serde_json::json!({
+        "kernel_name": "paired_gemm_scale_mix_aic",
+        "block_dim_expr": "M",
+        "threads_per_block": 1,
+        "workspace_bytes_per_block_expr": "1024",
+        "launch_grid": {
+            "x": { "expr": "M", "abi_type": "u16" }
+        },
+        "dims": {
+            "M": { "min": 1, "max": 64, "divisible_by": 1 }
+        },
+        "scalar_bindings": {},
+        "tensors": {
+            "In": {
+                "access": "read_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "M * 256"
+            },
+            "Out": {
+                "access": "write_only",
+                "elem_bytes": 4,
+                "total_elements_expr": "M * 256"
+            }
+        }
+    });
+    let mix_cp = tmp.join("mix.contract.json");
+    let mix_smt = tmp.join("mix.smt2");
+    fs::write(
+        &mix_cp,
+        serde_json::to_string_pretty(&mix_contract).expect("json"),
+    )
+    .expect("write mix_cp");
+
+    let single_out = Command::new(&bin)
+        .arg("check")
+        .arg(&aic_p)
+        .arg("--contract")
+        .arg(&mix_cp)
+        .args(["--arch", "ascend_dav_c220_hivm", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run single aic");
+    assert_eq!(single_out.status.code(), Some(2));
+
+    let paired_out = Command::new(&bin)
+        .arg("check")
+        .arg(&aic_p)
+        .arg("--peer-ir")
+        .arg(&aiv_p)
+        .arg("--contract")
+        .arg(&mix_cp)
+        .args(["--arch", "ascend_dav_c220_hivm", "--archs-dir"])
+        .arg(&archs_dir)
+        .arg("--dump-smt2")
+        .arg(&mix_smt)
+        .output()
+        .expect("run paired mix");
+    assert_eq!(paired_out.status.code(), Some(0));
+    let paired_rep: serde_json::Value = serde_json::from_slice(&paired_out.stdout).expect("json");
+    assert_eq!(paired_rep["verdict"], "PROVED");
+    assert_eq!(
+        paired_rep["artifacts"]["peer_ir_sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+    let mix_smt_txt = fs::read_to_string(&mix_smt).expect("read mix smt");
+    assert_manifest(&mix_smt_txt);
+    let z3_mix = Command::new("z3").arg(&mix_smt).output().expect("z3 mix");
+    assert!(z3_mix.status.success());
+    assert!(String::from_utf8(z3_mix.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim() == "unsat"));
+
+    let aiv_bad_flag = aiv_ok.replace("flag = 0", "flag = 1");
+    let aiv_bad_p = tmp.join("paired_aiv_bad_flag.mlir");
+    fs::write(&aiv_bad_p, aiv_bad_flag).expect("write aiv_bad_p");
+    let bad_flag_out = Command::new(&bin)
+        .arg("check")
+        .arg(&aic_p)
+        .arg("--peer-ir")
+        .arg(&aiv_bad_p)
+        .arg("--contract")
+        .arg(&mix_cp)
+        .args(["--arch", "ascend_dav_c220_hivm", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run bad flag mix");
+    assert_eq!(bad_flag_out.status.code(), Some(1));
+    let bad_flag_rep: serde_json::Value =
+        serde_json::from_slice(&bad_flag_out.stdout).expect("json");
+    assert_eq!(bad_flag_rep["verdict"], "REFUTED");
+
+    let same_role_out = Command::new(&bin)
+        .arg("check")
+        .arg(&aic_p)
+        .arg("--peer-ir")
+        .arg(&aic_p)
+        .arg("--contract")
+        .arg(&mix_cp)
+        .args(["--arch", "ascend_dav_c220_hivm", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run same role");
+    assert_eq!(same_role_out.status.code(), Some(1));
+    let same_role_rep: serde_json::Value =
+        serde_json::from_slice(&same_role_out.stdout).expect("json");
+    assert!(same_role_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["rule_id"] == "MIX_CORE_ROLE_MISMATCH"));
+
+    let mut small_ws_c = mix_contract;
+    small_ws_c["workspace_bytes_per_block_expr"] = serde_json::json!("512");
+    let small_ws_cp = tmp.join("small_ws.contract.json");
+    fs::write(
+        &small_ws_cp,
+        serde_json::to_string_pretty(&small_ws_c).expect("json"),
+    )
+    .expect("write small_ws");
+    let small_ws_out = Command::new(&bin)
+        .arg("check")
+        .arg(&aic_p)
+        .arg("--peer-ir")
+        .arg(&aiv_p)
+        .arg("--contract")
+        .arg(&small_ws_cp)
+        .args(["--arch", "ascend_dav_c220_hivm", "--archs-dir"])
+        .arg(&archs_dir)
+        .output()
+        .expect("run small_ws");
+    assert_eq!(small_ws_out.status.code(), Some(1));
+    let small_ws_rep: serde_json::Value =
+        serde_json::from_slice(&small_ws_out.stdout).expect("json");
+    assert!(small_ws_rep["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["rule_id"] == "GM_OUT_OF_BOUNDS"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_v014_synthesize_candidate_contract_evidence_gates() {
+    let root = workspace_root();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kverify"));
+    let tmp = std::env::temp_dir().join(format!("kverify_v014_synth_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let multi_trace = serde_json::json!({
+        "kernel_name": "vec_scale_k",
+        "provenance": {
+            "build_id": "build_v014_synth_01",
+            "compiler": "triton-3.2.0",
+            "compile_options": [],
+            "signature": ["x_ptr", "y_ptr", "n_elems"],
+            "specialization_constants": { "BLOCK_SIZE": 128 }
+        },
+        "observed_launches": [
+            {
+                "build_id": "build_v014_synth_01",
+                "grid": [4, 1, 1],
+                "block": [128, 1, 1],
+                "dynamic_shared_mem_bytes": 0,
+                "scalars": {
+                    "n_elems": { "dtype": "i32", "int_value": 512 }
+                },
+                "tensors": {
+                    "x_ptr": {
+                        "dtype": "f32",
+                        "elem_bytes": 4,
+                        "shape": [512],
+                        "strides": [1],
+                        "storage_offset_elems": 0,
+                        "total_storage_elems": 512,
+                        "alias_group": "g_x",
+                        "access": "read_only"
+                    },
+                    "y_ptr": {
+                        "dtype": "f32",
+                        "elem_bytes": 4,
+                        "shape": [512],
+                        "strides": [1],
+                        "storage_offset_elems": 0,
+                        "total_storage_elems": 512,
+                        "alias_group": "g_y",
+                        "access": "write_only"
+                    }
+                }
+            },
+            {
+                "build_id": "build_v014_synth_01",
+                "grid": [8, 1, 1],
+                "block": [128, 1, 1],
+                "dynamic_shared_mem_bytes": 0,
+                "scalars": {
+                    "n_elems": { "dtype": "i32", "int_value": 1024 }
+                },
+                "tensors": {
+                    "x_ptr": {
+                        "dtype": "f32",
+                        "elem_bytes": 4,
+                        "shape": [1024],
+                        "strides": [1],
+                        "storage_offset_elems": 0,
+                        "total_storage_elems": 1024,
+                        "alias_group": "g_x",
+                        "access": "read_only"
+                    },
+                    "y_ptr": {
+                        "dtype": "f32",
+                        "elem_bytes": 4,
+                        "shape": [1024],
+                        "strides": [1],
+                        "storage_offset_elems": 0,
+                        "total_storage_elems": 1024,
+                        "alias_group": "g_y",
+                        "access": "write_only"
+                    }
+                }
+            }
+        ]
+    });
+    let trace_p = tmp.join("multi.trace.json");
+    let synth_p = tmp.join("synth.contract.json");
+    fs::write(
+        &trace_p,
+        serde_json::to_string_pretty(&multi_trace).expect("json"),
+    )
+    .expect("write trace");
+
+    let synth_out = Command::new(&bin)
+        .arg("synthesize-contract")
+        .arg(&trace_p)
+        .arg("--out-contract")
+        .arg(&synth_p)
+        .output()
+        .expect("run synthesize-contract");
+    assert!(synth_out.status.success());
+    let synth_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&synth_p).expect("read synth")).expect("json");
+    assert_eq!(synth_val["dims"]["dim_n_elems"]["min"], 512);
+    assert_eq!(synth_val["dims"]["dim_n_elems"]["max"], 1024);
+    assert_eq!(synth_val["dims"]["dim_n_elems"]["divisible_by"], 512);
+    assert_eq!(synth_val["block_dim_expr"], "cdiv(dim_n_elems, 128)");
+    assert!(
+        synth_val["generalization_evidence"]
+            .as_array()
+            .expect("generalization_evidence array")
+            .len()
+            >= 3
+    );
+    let parsed_c = kverify_core::contract::parse_contract_str(
+        &fs::read_to_string(&synth_p).expect("s"),
+        "synth",
+    )
+    .expect("valid KernelContract");
+    assert_eq!(parsed_c.observed_launches.len(), 2);
+
+    let mut tampered = synth_val;
+    tampered["generalization_evidence"] = serde_json::json!([]);
+    let tampered_str = serde_json::to_string_pretty(&tampered).expect("json");
+    assert!(kverify_core::contract::parse_contract_str(&tampered_str, "tampered").is_err());
+
+    let py_check = Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import sys, json; sys.path.insert(0, {:?}); from kverify import synthesize_candidate_contract; c = synthesize_candidate_contract(open({:?}).read(), kverify_bin={:?}); assert c['dims']['dim_n_elems']['max'] == 1024",
+            root.join("python"),
+            trace_p,
+            bin
+        ))
+        .output()
+        .expect("run python synthesize_candidate_contract");
+    assert!(
+        py_check.status.success(),
+        "python stderr: {}",
+        String::from_utf8_lossy(&py_check.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

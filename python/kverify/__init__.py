@@ -4,6 +4,7 @@ from .recorder import (
     compute_build_id,
     inspect_scalar_arg,
     inspect_tensor_arg,
+    synthesize_candidate_contract,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "compute_build_id",
     "inspect_scalar_arg",
     "inspect_tensor_arg",
+    "synthesize_candidate_contract",
 ]

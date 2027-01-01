@@ -28,11 +28,11 @@ Coding agents that write or optimize custom kernels typically validate candidate
 ## Features
 
 - **Memory Safety and Launch ABI Verification**: Checks global memory and on-chip SRAM bounds (including hardware DMA alignment granularities and system-reserved SRAM ranges), cross-block physical write races, output write coverage, and host launch-grid integer bit-width limits.
-- **Multi-Engine and Asynchronous Synchronization Verification**: Models CUDA SIMT barriers, `cp.async` commit/wait groups, Hopper/Blackwell `mbarrier` transaction-byte phases, `wgmma`, Tensor Memory (`tcgen05`) lifecycles, and cluster barriers, as well as Ascend DaVinci 7-pipe (`PIPE_S`, `PIPE_V`, `PIPE_M`, `PIPE_MTE1/2/3`, `PIPE_FIX`) event conservation, hardware semaphore capacities, reserved `SyncAll` flags, and scalar-DMA cache coherence.
+- **Multi-Engine, Paired Cross-Core, and Asynchronous Synchronization Verification**: Models CUDA SIMT barriers, `cp.async` commit/wait groups, Hopper/Blackwell TMA `tma_descriptor` layouts and non-unit-stride transaction-byte accounting, dynamic multi-stage `mbarrier` phase-parity flips, separated `fence.proxy.async` vs. `fence.proxy.tensormap` visibility, `wgmma`, Tensor Memory (`tcgen05`) lifecycles, and cluster barriers, as well as Ascend DaVinci 7-pipe (`PIPE_S`, `PIPE_V`, `PIPE_M`, `PIPE_MTE1/2/3`, `PIPE_FIX`) event conservation, hardware semaphore capacities, reserved `SyncAll` flags, scalar-DMA cache coherence, and paired `AIC + AIV` multi-module verification (`check --peer-ir`).
 - **Fixed-Width Integer and IEEE-754 Floating-Point Reasoning**: Checks fixed-width integer overflow and division by zero using `QF_BV` and linear/nonlinear integer arithmetic; combines an outward-rounded IEEE-754 interval domain with bit-exact `QF_FP` / `QF_FPBV` solving (including `fptosi`/`fptoui` and `cmpf` preimage refinement over stored `bf16`/`fp16`/`f32` tensor inputs) to check `NaN`, `±Inf`, zero division, and narrowing conversions.
-- **Structured Source-Mapped Diagnostics and Artifact Provenance**: Emits SHA-256 artifact digests (`artifacts`), per-finding `status` (`"violated"` vs. `"inconclusive"`), 1-based IR line/column coordinates with source-file and multi-frame inline stacks (`locations`), implicated contract paths (`contract_fields`), and stored raw bit/byte input witnesses (`storage_inputs`).
-- **Launch Trace Recording and Point-Contract Binding (`bind-launch` & `kverify.recorder`)**: Records real PyTorch and Triton kernel launches (`LaunchTraceRecorder`) with compiler `provenance` and `observed_launches`, binding observed calls to single-point contracts while enforcing `build_id` consistency, rejecting writable storage alias collisions, and keeping observed runtime values isolated from symbolic domain bounds.
-- **Bilateral Equivalence Checking (`verify-equiv`)**: Compares a baseline kernel IR against an optimized candidate IR under the same contract—exact IEEE-754 comparison by default, or optional directed-rounding per-output `output_tolerances` (`atol`, `rtol`, `symmetric`)—reporting observational equivalence (`PROVED`), concrete separation (`REFUTED`), or inconclusive status (`UNKNOWN`).
+- **Structured Source-Mapped Diagnostics and Artifact Provenance**: Emits SHA-256 artifact digests (`artifacts`, including `baseline_ir_sha256` and `peer_ir_sha256`), per-finding `status` (`"violated"` vs. `"inconclusive"`), 1-based IR line/column coordinates with source-file and multi-frame inline stacks (`locations`), implicated contract paths (`contract_fields`), and stored raw bit/byte input witnesses (`storage_inputs`).
+- **Launch Trace Recording, Point Binding, and Evidence-Gated Contract Synthesis (`bind-launch`, `synthesize-contract`, & `kverify.recorder`)**: Records PyTorch and Triton kernel launches (`LaunchTraceRecorder`) with compiler `provenance` and `observed_launches`, binding a single launch to a point contract (`bind-launch`) or synthesizing an evidence-backed symbolic candidate contract across multiple recorded launches (`synthesize-contract` / `synthesize_candidate_contract`) while enforcing `build_id` consistency, rejecting writable storage alias collisions, and requiring explicit `generalization_evidence` for symbolic bounds.
+- **Bilateral Equivalence Checking (`verify-equiv`)**: Compares a baseline kernel IR against an optimized candidate IR under the same contract—exact IEEE-754 comparison by default, or optional per-output `output_tolerances` (`atol`, `rtol`, `symmetric`) with final-write coordinate matching, shared-memory dependency resolution, and separate error-budget accounting for hardware approximate instructions and parallel reduction-tree reorderings—reporting observational equivalence (`PROVED`), concrete separation (`REFUTED`), or fail-closed inconclusive status (`UNKNOWN`).
 - **Boundary Shape Synthesis (`synthesize-shapes`)**: Extracts boundary dimension tuples (tail-block remainders, loop trip thresholds, alignment boundaries) from kernel control flow and memory expressions to augment hardware test suites.
 - **Standalone SMT-LIB2 Proof Certificates (`--dump-smt2`)**: Exports self-contained SMT-LIB2 query scripts and a numbered obligation manifest where every recorded proof obligation corresponds to an executable `(check-sat)` query (`unsat` for discharged safety, inductive-invariant, numerical, and equivalence obligations; pinned `sat` models for refutations) independently verifiable by external SMT solvers such as `z3`; frontend IR lifting and declarative hardware-intrinsic range specifications define the modeling boundary.
 
@@ -50,7 +50,7 @@ Coding agents that write or optimize custom kernels typically validate candidate
 
 ### Production Evaluation Summary
 
-- **Fixed-Corpus Reproducibility and `v0.1.2 → v0.1.3` Transition Audit (`1,047` verification tasks / `973` distinct input tuples across CUDA PTX, CANN HIVM MLIR, and BiSheng LLVM IR)**: `kverify v0.1.3` achieves `104 PROVED` (`101` distinct), `810 REFUTED` (`745` distinct), `130 UNKNOWN` (`124` distinct), and `3 INPUT_ERROR` on intentionally malformed inputs, with **`0` regressions** from `v0.1.2` (`96 / 96 PROVED → PROVED`, `773 / 773 REFUTED → REFUTED`, `8 UNKNOWN → PROVED`, `37 UNKNOWN → REFUTED`). Plain and `--dump-smt2` runs agree identically across all `1,047` tasks (`2,094` CLI invocations), and all `1,044` exported SMT-LIB2 transcripts (`221,476` `(check-sat)` queries per solver; `442,952` total queries) replay with zero discrepancies across both Z3 `4.13.3` and Z3 `5.4.1`.
+- **Fixed-Corpus Reproducibility and `v0.1.2 → v0.1.4` Transition Audit (`1,047` verification tasks / `973` distinct input tuples across CUDA PTX, CANN HIVM MLIR, and BiSheng LLVM IR)**: `kverify v0.1.4` achieves `104 PROVED` (`101` distinct), `810 REFUTED` (`745` distinct), `130 UNKNOWN` (`124` distinct), and `3 INPUT_ERROR` on intentionally malformed inputs, with **`0` regressions** from `v0.1.2` and `v0.1.3` (`96 / 96 PROVED → PROVED`, `773 / 773 REFUTED → REFUTED`, `8 UNKNOWN → PROVED`, `37 UNKNOWN → REFUTED`). Plain and `--dump-smt2` runs agree identically across all `1,047` tasks (`2,094` CLI invocations), and all `1,044` exported SMT-LIB2 transcripts (`223,983` `(check-sat)` queries per solver; `447,966` total queries) replay with zero discrepancies across both Z3 `4.13.3` and Z3 `5.4.1`.
 - **Large-Scale Huawei Ascend 910B3 Audit (`463` compiled HIVM MLIR kernels / `926` contract-interval tasks)**: Across [`vllm-ascend`](https://github.com/vllm-project/vllm-ascend), [`sgl-kernel-npu`](https://github.com/sgl-project/sgl-kernel-npu), and [`Liger-Kernel`](https://github.com/linkedin/Liger-Kernel), `kverify` audited `917` compiled kernel-contract tasks (`Sub2G` and `Full64G` domains, plus `9` upstream `bishengir-compile` compiler-crash tasks), resolving **`810 / 917 = 88.33%`** of compiled tasks to sound `PROVED` (`58`) or bit-exact `REFUTED` (`752`) verdicts under deterministic solver resource-step budgets while isolating `107` fail-closed `UNKNOWN` tasks (split-file cross-core peer signals, data-dependent reduction orders, and transcendental index preimages).
 - **Production Operator & Compiler Defects Found**: Surfaced previously unreported defects across production Ascend inference kernels and the Huawei `triton-ascend` / `bishengir-compile` compiler backend, including varlen cross-request state corruption and recurrence resets ([`sgl-kernel-npu#1375`](https://github.com/sgl-project/sgl-kernel-npu/pull/1375)), missing `DataCacheCleanAndInvalid` (`dcci`) scalar D-Cache flushes before cross-core barriers and DMA reads ([`sgl-kernel-npu#1376`](https://github.com/sgl-project/sgl-kernel-npu/pull/1376)), unmasked speculative-decoding out-of-bounds reads ([`vllm-ascend#29164`](https://github.com/vllm-project/vllm-ascend/pull/29164)), zero-batch LoRA host division-by-zero crashes ([`vllm-ascend#29163`](https://github.com/vllm-project/vllm-ascend/pull/29163)), `>4 GiB` paged KV-cache `int32` index overflows, and compiler backend miscompilations (`SyncAll` reserved-flag `[11, 13]` collisions, missing compiler-inserted `dcci`, static UB allocation into system-reserved SRAM, and 9 compiler assertion crashes; [`triton-ascend#4132`](https://github.com/triton-lang/triton-ascend/issues/4132)).
 
@@ -159,31 +159,54 @@ kverify synthesize-shapes \
   --out-shapes shapes.json
 ```
 
-### 5. Record a Runtime Launch and Bind a Point Contract
+### 5. Record Runtime Launches, Bind a Point Contract, or Synthesize a Candidate Contract
 
 ```python
-from kverify import LaunchTraceRecorder
+from pathlib import Path
+from kverify import (
+    LaunchTraceRecorder,
+    bind_launch_trace_to_point_contract,
+    synthesize_candidate_contract,
+)
 
 recorder = LaunchTraceRecorder(
-    compiler="triton-ascend",
-    compiler_version="3.2.0",
-    target_arch="ascend_dav_c220_hivm",
-    ir_format="hivm_mlir",
-    ir_sha256="<64-hex-sha256>",
-    build_id="build-001",
+    "vec_scale_kernel",
+    compiler="triton-3.2.0",
+    signature=("x_ptr", "out_ptr", "n_elements"),
     specialization_constants={"BLOCK_SIZE": 128},
 )
 recorder.record_call(
     grid=(16, 1, 1),
-    block=(1, 1, 1),
-    tensors={"x_ptr": tensor_x, "out_ptr": tensor_out},
-    scalars={"n_elements": 2048},
+    block=(128, 1, 1),
+    args={"x_ptr": tensor_x_2k, "out_ptr": tensor_out_2k, "n_elements": 2048},
+    tensor_access={"x_ptr": "read_only", "out_ptr": "write_only"},
 )
-recorder.write_json("launch_trace.json")
+recorder.record_call(
+    grid=(32, 1, 1),
+    block=(128, 1, 1),
+    args={"x_ptr": tensor_x_4k, "out_ptr": tensor_out_4k, "n_elements": 4096},
+    tensor_access={"x_ptr": "read_only", "out_ptr": "write_only"},
+)
+Path("launch_trace.json").write_text(recorder.to_trace_json() + "\n", encoding="utf-8")
+point_contract = bind_launch_trace_to_point_contract(recorder.to_trace_dict(), launch_index=0)
+candidate_contract = synthesize_candidate_contract(recorder.to_trace_dict())
 ```
 
 ```bash
 kverify bind-launch launch_trace.json --out-contract point.contract.json
+kverify synthesize-contract launch_trace.json --out-contract candidate.contract.json
+```
+
+### 6. Check Paired Ascend MIX (`AIC + AIV`) Modules
+
+```bash
+kverify check \
+  kernel_mix_aic.mlir \
+  --peer-ir kernel_mix_aiv.mlir \
+  --contract kernel_mix.contract.json \
+  --arch ascend_dav_c220_hivm \
+  --out-report mix_report.json \
+  --dump-smt2 mix_obligations.smt2
 ```
 
 ## Supported Targets
@@ -204,7 +227,7 @@ Hardware parameters are defined declaratively in [`archs/`](archs/) without vend
 ## Scope and Limitations
 
 - **Contract Dependence**: All `PROVED` results hold relative to the dimension ranges, scalar bindings, tensor sizes, and access roles specified in `contract.json`, and to the hardware model declared in `archs/*.toml`.
-- **Single-File Split Kernels**: On Ascend `MIX` operators where AIC (Cube) and AIV (Vector) pipelines are compiled into separate IR files, single-file analysis checks local pre-wait safety and reports `UNKNOWN` for unresolved cross-core peer signals unless a local prefix violation already refutes the kernel.
+- **Single-File vs. Paired Split Kernels**: On Ascend `MIX` operators where AIC (Cube) and AIV (Vector) pipelines are compiled into separate IR files, pass `--peer-ir` to bind both modules and verify cross-core event matching, acyclic progress, semaphore capacities, and per-block workspace bounds; single-file analysis without `--peer-ir` checks local pre-wait safety and reports `UNKNOWN` for unresolved cross-core peer signals unless a local prefix violation already refutes the kernel.
 - **Data-Dependent Control Flow and Reduction Order**: Loops with data-dependent bounds, unbound indirect index arrays without declared `index_domain` bounds, and floating-point reductions whose overflow behavior depends on an unspecified hardware reduction tree order return `UNKNOWN`.
 
 ## Roadmap

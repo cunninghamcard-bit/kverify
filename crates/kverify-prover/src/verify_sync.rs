@@ -555,6 +555,99 @@ fn copy_unordered(
     (BoolExpr::not(ordered), complete)
 }
 
+fn fold_const_bool_tree(expr: &BoolExpr) -> BoolExpr {
+    if let Some(v) = eval_const_bool(expr) {
+        return BoolExpr::Lit(v);
+    }
+    match expr {
+        BoolExpr::Lit(_)
+        | BoolExpr::Var(_)
+        | BoolExpr::UnknownPred(_)
+        | BoolExpr::Cmp { .. }
+        | BoolExpr::FpCmp { .. } => expr.clone(),
+        BoolExpr::Not(inner) => BoolExpr::not(fold_const_bool_tree(inner)),
+        BoolExpr::And(a, b) => BoolExpr::and(fold_const_bool_tree(a), fold_const_bool_tree(b)),
+        BoolExpr::Or(a, b) => BoolExpr::or(fold_const_bool_tree(a), fold_const_bool_tree(b)),
+        BoolExpr::Xor(a, b) => {
+            let fa = fold_const_bool_tree(a);
+            let fb = fold_const_bool_tree(b);
+            match (&fa, &fb) {
+                (BoolExpr::Lit(x), BoolExpr::Lit(y)) => BoolExpr::Lit(x != y),
+                (BoolExpr::Lit(false), _) => fb,
+                (_, BoolExpr::Lit(false)) => fa,
+                (BoolExpr::Lit(true), _) => BoolExpr::not(fb),
+                (_, BoolExpr::Lit(true)) => BoolExpr::not(fa),
+                _ => BoolExpr::Xor(Box::new(fa), Box::new(fb)),
+            }
+        }
+    }
+}
+
+fn project_tid_zero_bool(expr: &BoolExpr) -> BoolExpr {
+    fold_const_bool_tree(&subst_bool(expr, "tid", &SymExpr::Const(0)))
+}
+
+fn is_unique_cta_leader_guard(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    active_loops: &[usize],
+    guard: &BoolExpr,
+    z3: &mut Z3Process,
+) -> bool {
+    if contract.threads_per_block <= 1 {
+        return false;
+    }
+    let projected = project_tid_zero_bool(guard);
+    if projected == *guard {
+        return false;
+    }
+    let check_res: Result<bool, String> = (|| {
+        let mut ctx = SmtContext::new(contract)?;
+        ctx.bind_exec_domain(arch, kernel, active_loops)?;
+        let non_leader = BoolExpr::cmp(CmpOp::Ge, SymExpr::v("tid"), SymExpr::Const(1));
+        match z3.probe(|z| ctx.check_single(z, guard, &non_leader, &[]))? {
+            SatOutcome::Unsat => Ok(true),
+            SatOutcome::Sat(_) | SatOutcome::Unknown(_) => Ok(false),
+        }
+    })();
+    matches!(check_res, Ok(true))
+}
+
+fn guards_equivalent_in_domain(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    active_loops: &[usize],
+    ga: &BoolExpr,
+    gb: &BoolExpr,
+    z3: &mut Z3Process,
+) -> bool {
+    if ga == gb {
+        return true;
+    }
+    let check_res: Result<bool, String> = (|| {
+        let mut ctx = SmtContext::new(contract)?;
+        ctx.bind_exec_domain(arch, kernel, active_loops)?;
+        let diff = BoolExpr::Xor(Box::new(ga.clone()), Box::new(gb.clone()));
+        match z3.probe(|z| ctx.check_single(z, &BoolExpr::Lit(true), &diff, &[]))? {
+            SatOutcome::Unsat => Ok(true),
+            SatOutcome::Sat(_) | SatOutcome::Unknown(_) => Ok(false),
+        }
+    })();
+    matches!(check_res, Ok(true))
+}
+
+fn eff_mem_guard_ref<'a>(
+    cta_mem_guards: &'a BTreeMap<usize, BoolExpr>,
+    m: &'a LoweredMemOp,
+) -> &'a BoolExpr {
+    match cta_mem_guards.get(&m.op_id) {
+        Some(pg) => pg,
+        None => &m.guard,
+    }
+}
+
 pub fn verify_synchronization(
     kernel: &AnalyzedKernel,
     contract: &KernelContract,
@@ -575,20 +668,106 @@ pub fn verify_synchronization(
         .semaphores
         .values()
         .any(|s| s.protocol == SemaphoreProtocol::MbarrierPhaseTx);
+    let mut cta_sync_guards: BTreeMap<usize, BoolExpr> = BTreeMap::new();
+    let mut cta_lifecycle_guards: BTreeMap<usize, BoolExpr> = BTreeMap::new();
+    let mut cta_mem_guards: BTreeMap<usize, BoolExpr> = BTreeMap::new();
+    if uses_mbarrier_phase_tx {
+        for sop in &kernel.sync_ops {
+            if sop.kind == SyncKind::Signal
+                && arch
+                    .semaphores
+                    .get(&sop.sem_class)
+                    .is_some_and(|s| s.protocol == SemaphoreProtocol::MbarrierPhaseTx)
+                && is_unique_cta_leader_guard(
+                    kernel,
+                    contract,
+                    arch,
+                    &sop.active_loops,
+                    &sop.guard,
+                    z3,
+                )
+            {
+                cta_sync_guards.insert(sop.op_id, project_tid_zero_bool(&sop.guard));
+            }
+        }
+        for lop in &kernel.lifecycle_ops {
+            if matches!(
+                lop.kind,
+                LifecycleKind::BarrierExpectTx | LifecycleKind::BarrierCompleteTx
+            ) && is_unique_cta_leader_guard(
+                kernel,
+                contract,
+                arch,
+                &lop.active_loops,
+                &lop.guard,
+                z3,
+            ) {
+                cta_lifecycle_guards.insert(lop.op_id, project_tid_zero_bool(&lop.guard));
+            }
+        }
+        for mop in &kernel.mem_ops {
+            if arch.is_async_dma_unit(&mop.unit)
+                && is_unique_cta_leader_guard(
+                    kernel,
+                    contract,
+                    arch,
+                    &mop.active_loops,
+                    &mop.guard,
+                    z3,
+                )
+            {
+                cta_mem_guards.insert(mop.op_id, project_tid_zero_bool(&mop.guard));
+            }
+        }
+    }
+    let mut has_unbound_tma_tensor = false;
     if uses_mbarrier_phase_tx {
         let mut phases: BTreeMap<_, Vec<&LoweredLifecycleOp>> = BTreeMap::new();
         for op in &kernel.lifecycle_ops {
-            if op.kind == LifecycleKind::TmaTensorRead {
-                if op.mode_id == 0 {
-                    unknowns
-                        .push("Unproved async proxy fence visibility before tensor copy".into());
-                }
-                if !contract
-                    .tensors
-                    .get(&op.target)
-                    .is_some_and(|t| t.tma_box_bytes_expr.is_some())
-                {
+            if matches!(
+                op.kind,
+                LifecycleKind::TmaTensorRead | LifecycleKind::TmaTensorWrite
+            ) {
+                let has_box = contract.tensors.get(&op.target).is_some_and(|t| {
+                    t.tma_descriptor
+                        .as_ref()
+                        .is_some_and(|td| td.computed_box_bytes().is_ok())
+                        || t.tma_box_bytes_expr.is_some()
+                });
+                if !has_box {
+                    has_unbound_tma_tensor = true;
                     unknowns.push(format!("Missing transaction size for {}", op.target));
+                }
+                if op.mode_id == 0 {
+                    if has_box {
+                        let reach_tmap = SmtContext::new(contract).and_then(|mut ctx| {
+                            ctx.bind_exec_domain(arch, kernel, &op.active_loops)?;
+                            let coords = execution_coordinates(contract);
+                            ctx.check_single(z3, &BoolExpr::Lit(true), &op.guard, &coords)
+                        });
+                        match reach_tmap {
+                            Ok(SatOutcome::Unsat) => {}
+                            Ok(SatOutcome::Sat(witness)) => {
+                                findings.push(
+                                    Finding::violation(
+                                        "sync",
+                                        "MISSING_DATAPATH_COHERENCE",
+                                        format!(
+                                            "Device tensormap modification lacks fence.proxy.tensormap before TMA transfer on '{}'",
+                                            op.target
+                                        ),
+                                        witness,
+                                    )
+                                    .with_locations(sync_op_loc(kernel, op.op_id, "primary")),
+                                );
+                            }
+                            Ok(SatOutcome::Unknown(e)) | Err(e) => unknowns.push(e),
+                        }
+                    } else {
+                        unknowns.push(
+                            "Unproved async proxy fence visibility before tensor copy".into(),
+                        );
+                    }
                 }
             }
             if !matches!(
@@ -603,21 +782,26 @@ pub fn verify_synchronization(
                 .filter(|w| {
                     w.kind == SyncKind::Wait
                         && w.channel == op.target
+                        && w.active_loops == op.active_loops
                         && w.slot_index == op.slot_index
-                        && w.op_id < op.op_id
+                        && w.seq_order < op.seq_order
                 })
-                .map(|w| w.op_id)
+                .map(|w| w.seq_order)
                 .max();
             phases
-                .entry((&op.target, &op.slot_index, preceding))
+                .entry((&op.target, &op.active_loops, &op.slot_index, preceding))
                 .or_default()
                 .push(op);
         }
-        for ((channel, slot, _), events) in phases {
+        for ((channel, _, slot, _), events) in phases {
             let first = events[0];
-            let last = events
+            let first_cta_g = match cta_lifecycle_guards.get(&first.op_id) {
+                Some(pg) => pg,
+                None => &first.guard,
+            };
+            let last_seq = events
                 .iter()
-                .map(|e| e.op_id)
+                .map(|e| e.seq_order)
                 .max()
                 .expect("nonempty transaction phase");
             let wait = kernel
@@ -626,20 +810,35 @@ pub fn verify_synchronization(
                 .filter(|w| {
                     w.kind == SyncKind::Wait
                         && &w.channel == channel
+                        && w.active_loops == first.active_loops
                         && &w.slot_index == slot
-                        && w.op_id > last
+                        && w.seq_order > last_seq
                 })
-                .min_by_key(|w| w.op_id);
-            if !wait.is_some_and(|w| {
-                w.active_loops == first.active_loops
-                    && (w.guard == first.guard || w.guard == BoolExpr::Lit(true))
-            }) || events.iter().any(|e| {
-                e.guard != first.guard
-                    || e.active_loops != first.active_loops
-                    || e.byte_len.is_none()
-            }) || !events
-                .iter()
-                .any(|e| e.kind == LifecycleKind::BarrierExpectTx)
+                .min_by_key(|w| w.seq_order);
+            let wait_matches = wait.is_some_and(|w| {
+                w.guard == BoolExpr::Lit(true)
+                    || guards_equivalent_in_domain(
+                        kernel,
+                        contract,
+                        arch,
+                        &first.active_loops,
+                        first_cta_g,
+                        &w.guard,
+                        z3,
+                    )
+            });
+            let events_uniform = events.iter().all(|e| {
+                let eg = match cta_lifecycle_guards.get(&e.op_id) {
+                    Some(pg) => pg,
+                    None => &e.guard,
+                };
+                eg == first_cta_g && e.active_loops == first.active_loops && e.byte_len.is_some()
+            });
+            if !wait_matches
+                || !events_uniform
+                || !events
+                    .iter()
+                    .any(|e| e.kind == LifecycleKind::BarrierExpectTx)
             {
                 unknowns.push(format!(
                     "Unresolved transaction phase on {channel} at event {}",
@@ -1228,12 +1427,16 @@ pub fn verify_synchronization(
                         );
                     }
                 }
-                if sop.guard != BoolExpr::Lit(true) {
+                let eff_sop_g = match cta_sync_guards.get(&sop.op_id) {
+                    Some(pg) => pg,
+                    None => &sop.guard,
+                };
+                if *eff_sop_g != BoolExpr::Lit(true) {
                     match z3.probe(|z3| {
                         ctx.check_single(
                             z3,
                             &BoolExpr::Lit(true),
-                            &BoolExpr::not(sop.guard.clone()),
+                            &BoolExpr::not(eff_sop_g.clone()),
                             &[],
                         )
                     })? {
@@ -1383,9 +1586,15 @@ pub fn verify_synchronization(
                 && s_op.active_loops == w_op.active_loops
                 && s_op.op_id < w_op.op_id
                 && sigs.iter().zip(&wts).all(|(a, b)| {
-                    a.active_loops == b.active_loops
-                        && a.guard == b.guard
-                        && a.slot_index == b.slot_index
+                    let ga = match cta_sync_guards.get(&a.op_id) {
+                        Some(pg) => pg,
+                        None => &a.guard,
+                    };
+                    let gb = match cta_sync_guards.get(&b.op_id) {
+                        Some(pg) => pg,
+                        None => &b.guard,
+                    };
+                    a.active_loops == b.active_loops && ga == gb && a.slot_index == b.slot_index
                 })
             {
                 matched_event_edges.push((s_op.op_id, w_op.op_id));
@@ -1479,6 +1688,33 @@ pub fn verify_synchronization(
     if z3.record_transcript {
         z3.record(&format!("event_order issue_waits={issue_waits:?} units={events_by_unit:?} simultaneous={matched_event_edges:?} next_iteration={carried_edges:?} conditional={conditional:?}"));
     }
+    let eff_sync_g = |op_id: usize| -> Option<&BoolExpr> {
+        reachable_sync_ops
+            .iter()
+            .find(|s| s.op_id == op_id)
+            .map(|s| match cta_sync_guards.get(&s.op_id) {
+                Some(pg) => pg,
+                None => &s.guard,
+            })
+    };
+    let is_cta_tp_barrier = |op_id: usize| -> bool {
+        arch.issue_unit.is_none()
+            && reachable_sync_ops.iter().any(|s| {
+                s.op_id == op_id
+                    && s.kind == SyncKind::Barrier
+                    && s.src_unit == s.dst_unit
+                    && arch.is_thread_parallel_unit(&s.src_unit)
+            })
+    };
+    let sync_active_for_pair = |op_id: usize, a: &LoweredMemOp, b: &LoweredMemOp| -> bool {
+        if !conditional.contains(&op_id) {
+            return true;
+        }
+        let Some(sg) = eff_sync_g(op_id) else {
+            return false;
+        };
+        sg == eff_mem_guard_ref(&cta_mem_guards, a) || sg == eff_mem_guard_ref(&cta_mem_guards, b)
+    };
     let locally_ordered = |a: &LoweredMemOp, b: &LoweredMemOp| {
         if a.op_id >= b.op_id {
             return false;
@@ -1487,6 +1723,9 @@ pub fn verify_synchronization(
         let mut stack = vec![a.op_id];
         while let Some(id) = stack.pop() {
             if issue_waits.contains(&id) && id < b.op_id {
+                return true;
+            }
+            if arch.is_async_dma_unit(&b.unit) && id < b.op_id && is_cta_tp_barrier(id) {
                 return true;
             }
             for (unit, ids) in &events_by_unit {
@@ -1499,7 +1738,7 @@ pub fn verify_synchronization(
                 for &next in ids {
                     if id < next
                         && next < b.op_id
-                        && !conditional.contains(&next)
+                        && sync_active_for_pair(next, a, b)
                         && !reached.contains(&next)
                         && reachable_sync_ops.iter().any(|s| {
                             s.op_id == next
@@ -1514,7 +1753,7 @@ pub fn verify_synchronization(
             }
             for &(src, next) in &matched_event_edges {
                 if src == id
-                    && !conditional.contains(&next)
+                    && sync_active_for_pair(next, a, b)
                     && next < b.op_id
                     && reachable_sync_ops.iter().any(|s| {
                         s.op_id == next
@@ -1553,102 +1792,109 @@ pub fn verify_synchronization(
                     && arch.is_async_dma_unit(&m.unit)
                     && !event_units.contains(m.unit.as_str())))
     };
-    let ordered_next_path = |a: &LoweredMemOp,
-                             b: &LoweredMemOp|
-     -> Option<Vec<((u8, usize), (u8, usize))>> {
-        if a.active_loops != b.active_loops || a.active_loops.is_empty() {
-            return None;
-        }
-        let scope = &a.active_loops;
-        if let Some(&(u, v)) = matched_event_edges.iter().find(|&&(u, v)| {
-            v < b.op_id
-                && reachable_sync_ops.iter().any(|s| {
-                    s.op_id == u
-                        && s.src_unit == a.unit
-                        && &s.active_loops == scope
-                        && s.guard == b.guard
-                })
-                && reachable_sync_ops.iter().any(|s| {
-                    s.op_id == v
-                        && s.dst_unit == b.unit
-                        && &s.active_loops == scope
-                        && s.guard == b.guard
-                })
-        }) {
-            return Some(vec![
-                ((0, a.op_id), (1, u)),
-                ((1, u), (1, v)),
-                ((1, v), (1, b.op_id)),
-            ]);
-        }
-        let src_node = (0u8, a.op_id);
-        let dst_node = (1u8, b.op_id);
-        let mut seen = BTreeSet::from([src_node]);
-        let mut parent: BTreeMap<(u8, usize), (u8, usize)> = BTreeMap::new();
-        let mut stack = vec![src_node];
-        while let Some((iteration, id)) = stack.pop() {
-            let cur_node = (iteration, id);
-            if cur_node == dst_node
-                || (issue_waits.contains(&id) && (iteration == 0 || id < b.op_id))
-            {
-                let mut steps = Vec::new();
-                if cur_node != dst_node {
-                    steps.push((cur_node, dst_node));
-                }
-                let mut walk = cur_node;
-                while let Some(&prev) = parent.get(&walk) {
-                    steps.push((prev, walk));
-                    walk = prev;
-                }
-                steps.reverse();
-                if !steps.is_empty() {
-                    return Some(steps);
-                }
+    let ordered_next_path =
+        |a: &LoweredMemOp, b: &LoweredMemOp| -> Option<Vec<((u8, usize), (u8, usize))>> {
+            if a.active_loops != b.active_loops || a.active_loops.is_empty() {
+                return None;
             }
-            let mut visit = |i: u8, other: usize| {
-                if seen.insert((i, other)) {
-                    parent.insert((i, other), cur_node);
-                    stack.push((i, other));
+            let scope = &a.active_loops;
+            let bg = eff_mem_guard_ref(&cta_mem_guards, b);
+            if let Some(&(u, v)) = matched_event_edges.iter().find(|&&(u, v)| {
+                v < b.op_id
+                    && reachable_sync_ops.iter().any(|s| {
+                        let sg = match cta_sync_guards.get(&s.op_id) {
+                            Some(pg) => pg,
+                            None => &s.guard,
+                        };
+                        s.op_id == u && s.src_unit == a.unit && &s.active_loops == scope && sg == bg
+                    })
+                    && reachable_sync_ops.iter().any(|s| {
+                        let sg = match cta_sync_guards.get(&s.op_id) {
+                            Some(pg) => pg,
+                            None => &s.guard,
+                        };
+                        s.op_id == v && s.dst_unit == b.unit && &s.active_loops == scope && sg == bg
+                    })
+            }) {
+                return Some(vec![
+                    ((0, a.op_id), (1, u)),
+                    ((1, u), (1, v)),
+                    ((1, v), (1, b.op_id)),
+                ]);
+            }
+            let src_node = (0u8, a.op_id);
+            let dst_node = (1u8, b.op_id);
+            let mut seen = BTreeSet::from([src_node]);
+            let mut parent: BTreeMap<(u8, usize), (u8, usize)> = BTreeMap::new();
+            let mut stack = vec![src_node];
+            while let Some((iteration, id)) = stack.pop() {
+                let cur_node = (iteration, id);
+                if cur_node == dst_node
+                    || (issue_waits.contains(&id) && (iteration == 0 || id < b.op_id))
+                    || (arch.is_async_dma_unit(&b.unit)
+                        && is_cta_tp_barrier(id)
+                        && (iteration == 0 || id < b.op_id))
+                {
+                    let mut steps = Vec::new();
+                    if cur_node != dst_node {
+                        steps.push((cur_node, dst_node));
+                    }
+                    let mut walk = cur_node;
+                    while let Some(&prev) = parent.get(&walk) {
+                        steps.push((prev, walk));
+                        walk = prev;
+                    }
+                    steps.reverse();
+                    if !steps.is_empty() {
+                        return Some(steps);
+                    }
                 }
-            };
-            let local = |other| {
-                kernel.sync_ops.iter().any(|s| {
-                    s.op_id == other && &s.active_loops == scope && !conditional.contains(&other)
-                })
-            };
-            for (unit, ids) in &events_by_unit {
-                if !ids.contains(&id) {
-                    continue;
-                }
-                if unit == &b.unit && (iteration == 0 || id < b.op_id) {
-                    visit(1, b.op_id)
-                }
-                for &other in ids {
-                    if local(other) {
-                        if id < other {
-                            visit(iteration, other)
-                        }
-                        if iteration == 0 {
-                            visit(1, other)
+                let mut visit = |i: u8, other: usize| {
+                    if seen.insert((i, other)) {
+                        parent.insert((i, other), cur_node);
+                        stack.push((i, other));
+                    }
+                };
+                let local = |other| {
+                    kernel.sync_ops.iter().any(|s| {
+                        s.op_id == other
+                            && &s.active_loops == scope
+                            && sync_active_for_pair(other, a, b)
+                    })
+                };
+                for (unit, ids) in &events_by_unit {
+                    if !ids.contains(&id) {
+                        continue;
+                    }
+                    if unit == &b.unit && (iteration == 0 || id < b.op_id) {
+                        visit(1, b.op_id)
+                    }
+                    for &other in ids {
+                        if local(other) {
+                            if id < other {
+                                visit(iteration, other)
+                            }
+                            if iteration == 0 {
+                                visit(1, other)
+                            }
                         }
                     }
                 }
-            }
-            for &(u, v) in &matched_event_edges {
-                if u == id && local(v) {
-                    visit(iteration, v)
-                }
-            }
-            if iteration == 0 {
-                for &(u, v) in &carried_edges {
+                for &(u, v) in &matched_event_edges {
                     if u == id && local(v) {
-                        visit(1, v)
+                        visit(iteration, v)
+                    }
+                }
+                if iteration == 0 {
+                    for &(u, v) in &carried_edges {
+                        if u == id && local(v) {
+                            visit(1, v)
+                        }
                     }
                 }
             }
-        }
-        None
-    };
+            None
+        };
 
     if !kernel.has_unresolved_peer_sync
         && (!signals_by_chan.is_empty() || !waits_by_chan.is_empty())
@@ -1659,6 +1905,8 @@ pub fn verify_synchronization(
             arch,
             &reachable_sync_ops,
             &conditional,
+            &cta_sync_guards,
+            has_unbound_tma_tensor,
             &mut findings,
             &mut unknowns,
             z3,
@@ -1809,9 +2057,13 @@ pub fn verify_synchronization(
                     .iter()
                     .filter(|op| e1.op_id < op.op_id && op.op_id < e2.op_id)
                 {
+                    let op_eff_g = match cta_sync_guards.get(&op.op_id) {
+                        Some(pg) => pg,
+                        None => &op.guard,
+                    };
                     let enabled = !conditional.contains(&op.op_id)
-                        || op.guard == e1.guard
-                        || op.guard == e2.guard;
+                        || op_eff_g == eff_mem_guard_ref(&cta_mem_guards, e1)
+                        || op_eff_g == eff_mem_guard_ref(&cta_mem_guards, e2);
                     if !enabled || !op.active_loops.iter().all(|l| union_loops.contains(l)) {
                         continue;
                     }
@@ -1820,8 +2072,12 @@ pub fn verify_synchronization(
                     }
                     if op.kind == SyncKind::Wait {
                         if let Some(sig) = pending.remove(&(&op.channel, &op.slot_index)) {
+                            let sig_eff_g = match cta_sync_guards.get(&sig.op_id) {
+                                Some(pg) => pg,
+                                None => &sig.guard,
+                            };
                             if sig.active_loops == op.active_loops
-                                && sig.guard == op.guard
+                                && sig_eff_g == op_eff_g
                                 && sig.step_lag == 0
                                 && op.step_lag == 0
                                 && arch
@@ -1834,7 +2090,15 @@ pub fn verify_synchronization(
                                     .iter()
                                     .zip(&waits_by_chan[&op.channel])
                                     .all(|(s, w)| {
-                                        s.guard == w.guard
+                                        let sg = match cta_sync_guards.get(&s.op_id) {
+                                            Some(pg) => pg,
+                                            None => &s.guard,
+                                        };
+                                        let wg = match cta_sync_guards.get(&w.op_id) {
+                                            Some(pg) => pg,
+                                            None => &w.guard,
+                                        };
+                                        sg == wg
                                             && s.active_loops == w.active_loops
                                             && s.op_id < w.op_id
                                             && s.slot_index == w.slot_index
@@ -1873,6 +2137,11 @@ pub fn verify_synchronization(
                         && e1.kind == MemKind::Write
                         && arch.is_async_dma_unit(&e2.unit)
                         && e2.kind == MemKind::Read;
+                    let is_g2s_raw = !has_unbound_tma_tensor
+                        && arch.is_async_dma_unit(&e1.unit)
+                        && e1.kind == MemKind::Write
+                        && arch.is_thread_parallel_unit(&e2.unit)
+                        && e2.kind == MemKind::Read;
                     let is_loop_war_proxy_hazard = req_prim == "proxy_fence"
                         && !e1.active_loops.is_empty()
                         && !e2.active_loops.is_empty()
@@ -1886,7 +2155,7 @@ pub fn verify_synchronization(
                                 && arch.is_async_dma_unit(&e1.unit)
                                 && e1.kind == MemKind::Write));
                     let requires_check = if req_prim == "proxy_fence" {
-                        is_s2g_raw || is_loop_war_proxy_hazard
+                        is_s2g_raw || is_g2s_raw || is_loop_war_proxy_hazard
                     } else {
                         true
                     };
@@ -3741,6 +4010,8 @@ fn check_unrolled_dag_semaphore_capacity(
     arch: &HardwareSpec,
     reachable_sops: &[&LoweredSyncOp],
     conditional: &BTreeSet<usize>,
+    cta_sync_guards: &BTreeMap<usize, BoolExpr>,
+    has_unbound_tma_tensor: bool,
     findings: &mut Vec<Finding>,
     unknowns: &mut Vec<String>,
     z3: &mut Z3Process,
@@ -3762,6 +4033,20 @@ fn check_unrolled_dag_semaphore_capacity(
     }
     if proves_repeated_schedule(&ordered_sops, conditional, arch, z3) {
         z3.record("inductive channel_order");
+        return;
+    }
+    if verify_mbarrier_phase_parity_and_schedule(
+        kernel,
+        contract,
+        arch,
+        &ordered_sops,
+        cta_sync_guards,
+        has_unbound_tma_tensor,
+        findings,
+        unknowns,
+        z3,
+    ) {
+        z3.record("inductive mbarrier_phase_parity");
         return;
     }
     if ordered_sops.iter().any(|o| o.active_loops.len() > 1) {
@@ -3811,7 +4096,10 @@ fn check_unrolled_dag_semaphore_capacity(
             seq_order: op.seq_order,
             active_loops: &op.active_loops,
             guard: if conditional.contains(&op.op_id) {
-                &op.guard
+                match cta_sync_guards.get(&op.op_id) {
+                    Some(pg) => pg,
+                    None => &op.guard,
+                }
             } else {
                 &BoolExpr::Lit(true)
             },
@@ -4419,4 +4707,1229 @@ fn check_unrolled_dag_semaphore_capacity(
             break;
         }
     }
+}
+
+fn infer_mbar_slot_ceiling(
+    slot_expr: &SymExpr,
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    active_loops: &[usize],
+) -> Option<i64> {
+    if let Some(c) = slot_expr.eval_const_i64() {
+        if (0..16).contains(&c) {
+            return Some(c + 1);
+        }
+        return None;
+    }
+    match slot_expr {
+        SymExpr::BitAnd(_, rhs) => {
+            if let Some(m) = rhs.eval_const_i64() {
+                if (0..16).contains(&m) {
+                    return Some(m + 1);
+                }
+            }
+        }
+        SymExpr::Mod(_, m) if *m > 0 && *m <= 16 => return Some(*m),
+        _ => {}
+    }
+    let mut ctx = SmtContext::new(contract).ok()?;
+    ctx.bind_exec_domain(arch, kernel, active_loops).ok()?;
+    let (lo, hi) = ctx.infer_bounds(slot_expr)?;
+    if lo >= 0 && hi < 16 {
+        i64::try_from(hi + 1).ok()
+    } else {
+        None
+    }
+}
+
+fn step_mbar_symbolic_op(
+    kernel: &AnalyzedKernel,
+    op: &LoweredSyncOp,
+    eff_g: &BoolExpr,
+    slot_e: &SymExpr,
+    parity_opt: Option<&SymExpr>,
+    max_slots: i64,
+    pending: &mut BTreeMap<(String, i64), BoolExpr>,
+    parity: &mut BTreeMap<(String, i64), SymExpr>,
+    ctx: &SmtContext<'_>,
+    wrefs: &[&str],
+    findings: &mut Vec<Finding>,
+    unknowns: &mut Vec<String>,
+    z3: &mut Z3Process,
+) -> Result<bool, String> {
+    if *eff_g == BoolExpr::Lit(false) {
+        return Ok(false);
+    }
+    let ch = &op.channel;
+    if op.kind == SyncKind::Signal {
+        let mut already_pending = BoolExpr::Lit(false);
+        for s in 0..max_slots {
+            let p_cur = pending
+                .get(&(ch.clone(), s))
+                .cloned()
+                .ok_or_else(|| format!("Missing mbarrier slot state {ch}[{s}]"))?;
+            already_pending = BoolExpr::or(
+                already_pending,
+                BoolExpr::and(
+                    BoolExpr::cmp(CmpOp::Eq, slot_e.clone(), SymExpr::Const(s)),
+                    p_cur,
+                ),
+            );
+        }
+        let oob_slot = BoolExpr::or(
+            BoolExpr::cmp(CmpOp::Lt, slot_e.clone(), SymExpr::Const(0)),
+            BoolExpr::cmp(CmpOp::Ge, slot_e.clone(), SymExpr::Const(max_slots)),
+        );
+        let viol = BoolExpr::or(oob_slot, already_pending);
+        match ctx.check_single(z3, eff_g, &viol, wrefs)? {
+            SatOutcome::Unsat => {}
+            SatOutcome::Unknown(r) => {
+                unknowns.push(format!("Inconclusive mbarrier arrival check on {ch}: {r}"));
+                return Err(r);
+            }
+            SatOutcome::Sat(witness) => {
+                findings.push(
+                    Finding::violation(
+                        "sync",
+                        "BARRIER_PHASE_IMBALANCE",
+                        format!(
+                            "mbarrier '{ch}' receives overlapping arrival before active phase completion"
+                        ),
+                        witness,
+                    )
+                    .with_locations(sync_op_loc(kernel, op.op_id, "primary")),
+                );
+                return Ok(true);
+            }
+        }
+        for s in 0..max_slots {
+            let key = (ch.clone(), s);
+            let p_cur = pending[&key].clone();
+            let hit = BoolExpr::and(
+                eff_g.clone(),
+                BoolExpr::cmp(CmpOp::Eq, slot_e.clone(), SymExpr::Const(s)),
+            );
+            pending.insert(key, fold_const_bool_tree(&BoolExpr::or(p_cur, hit)));
+        }
+        Ok(false)
+    } else {
+        let mut has_pending = BoolExpr::Lit(false);
+        for s in 0..max_slots {
+            let p_cur = pending
+                .get(&(ch.clone(), s))
+                .cloned()
+                .ok_or_else(|| format!("Missing mbarrier slot state {ch}[{s}]"))?;
+            has_pending = BoolExpr::or(
+                has_pending,
+                BoolExpr::and(
+                    BoolExpr::cmp(CmpOp::Eq, slot_e.clone(), SymExpr::Const(s)),
+                    p_cur,
+                ),
+            );
+        }
+        let missing_arrival = BoolExpr::not(has_pending);
+        match ctx.check_single(z3, eff_g, &missing_arrival, wrefs)? {
+            SatOutcome::Unsat => {}
+            SatOutcome::Unknown(r) => {
+                unknowns.push(format!("Inconclusive mbarrier wait check on {ch}: {r}"));
+                return Err(r);
+            }
+            SatOutcome::Sat(witness) => {
+                findings.push(
+                    Finding::violation(
+                        "sync",
+                        "UNPAIRED_SEMAPHORE_OPERATION",
+                        format!("mbarrier wait on '{ch}' executes without preceding phase arrival"),
+                        witness,
+                    )
+                    .with_locations(sync_op_loc(kernel, op.op_id, "primary")),
+                );
+                return Ok(true);
+            }
+        }
+        if let Some(par_e) = parity_opt {
+            let mut expected_par = SymExpr::Const(0);
+            for s in (0..max_slots).rev() {
+                let s_par = parity[&(ch.clone(), s)].clone();
+                expected_par = SymExpr::Ite {
+                    cond: Box::new(BoolExpr::cmp(CmpOp::Eq, slot_e.clone(), SymExpr::Const(s))),
+                    then_val: Box::new(s_par),
+                    else_val: Box::new(expected_par),
+                };
+            }
+            let par_mismatch = BoolExpr::cmp(CmpOp::Ne, par_e.clone(), expected_par);
+            match ctx.check_single(z3, eff_g, &par_mismatch, wrefs)? {
+                SatOutcome::Unsat => {}
+                SatOutcome::Unknown(r) => {
+                    unknowns.push(format!("Inconclusive mbarrier parity check on {ch}: {r}"));
+                    return Err(r);
+                }
+                SatOutcome::Sat(witness) => {
+                    findings.push(
+                        Finding::violation(
+                            "sync",
+                            "BARRIER_PHASE_IMBALANCE",
+                            format!(
+                                "mbarrier wait phase parity disagrees with dynamic barrier phase on '{ch}'"
+                            ),
+                            witness,
+                        )
+                        .with_locations(sync_op_loc(kernel, op.op_id, "primary")),
+                    );
+                    return Ok(true);
+                }
+            }
+        }
+        for s in 0..max_slots {
+            let key = (ch.clone(), s);
+            let hit = fold_const_bool_tree(&BoolExpr::and(
+                eff_g.clone(),
+                BoolExpr::cmp(CmpOp::Eq, slot_e.clone(), SymExpr::Const(s)),
+            ));
+            let p_cur = pending[&key].clone();
+            pending.insert(
+                key.clone(),
+                fold_const_bool_tree(&BoolExpr::and(p_cur, BoolExpr::not(hit.clone()))),
+            );
+            let cur_par = parity[&key].clone();
+            let flipped = match &cur_par {
+                SymExpr::Const(0) => SymExpr::Const(1),
+                SymExpr::Const(1) => SymExpr::Const(0),
+                other => SymExpr::sub(SymExpr::Const(1), other.clone()),
+            };
+            let next_par = match &hit {
+                BoolExpr::Lit(true) => flipped,
+                BoolExpr::Lit(false) => cur_par,
+                _ => SymExpr::Ite {
+                    cond: Box::new(hit),
+                    then_val: Box::new(flipped),
+                    else_val: Box::new(cur_par),
+                },
+            };
+            parity.insert(key, next_par);
+        }
+        Ok(false)
+    }
+}
+
+fn verify_mbarrier_phase_parity_and_schedule(
+    kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    ordered_sops: &[&LoweredSyncOp],
+    cta_sync_guards: &BTreeMap<usize, BoolExpr>,
+    has_unbound_tma_tensor: bool,
+    findings: &mut Vec<Finding>,
+    unknowns: &mut Vec<String>,
+    z3: &mut Z3Process,
+) -> bool {
+    if has_unbound_tma_tensor || ordered_sops.is_empty() {
+        return false;
+    }
+    if !ordered_sops.iter().all(|op| {
+        matches!(op.kind, SyncKind::Signal | SyncKind::Wait)
+            && op.active_loops.len() <= 1
+            && arch.semaphores.get(&op.sem_class).is_some_and(|sp| {
+                sp.protocol == SemaphoreProtocol::MbarrierPhaseTx && sp.arrival_multiplier == 1
+            })
+    }) {
+        return false;
+    }
+    let mut slots_by_chan: BTreeMap<String, i64> = BTreeMap::new();
+    for op in ordered_sops {
+        let slot_e = match &op.slot_index {
+            Some(e) => e.clone(),
+            None => SymExpr::Const(0),
+        };
+        let Some(ceil_s) =
+            infer_mbar_slot_ceiling(&slot_e, kernel, contract, arch, &op.active_loops)
+        else {
+            return false;
+        };
+        let entry = slots_by_chan.entry(op.channel.clone()).or_insert(1);
+        if ceil_s > *entry {
+            *entry = ceil_s;
+        }
+    }
+    let mut pending: BTreeMap<(String, i64), BoolExpr> = BTreeMap::new();
+    let mut parity: BTreeMap<(String, i64), SymExpr> = BTreeMap::new();
+    for (ch, &max_s) in &slots_by_chan {
+        for s in 0..max_s {
+            pending.insert((ch.clone(), s), BoolExpr::Lit(false));
+            parity.insert((ch.clone(), s), SymExpr::Const(0));
+        }
+    }
+
+    let coords = execution_coordinates(contract);
+    let mut idx = 0usize;
+    while idx < ordered_sops.len() {
+        let seg_loops = &ordered_sops[idx].active_loops;
+        let mut end = idx + 1;
+        while end < ordered_sops.len() && &ordered_sops[end].active_loops == seg_loops {
+            end += 1;
+        }
+        let seg = &ordered_sops[idx..end];
+        idx = end;
+
+        if seg_loops.is_empty() {
+            let Ok(mut ctx) = SmtContext::new(contract) else {
+                return false;
+            };
+            if ctx.bind_exec_domain(arch, kernel, &[]).is_err() {
+                return false;
+            }
+            for op in seg {
+                let eff_g = match cta_sync_guards.get(&op.op_id) {
+                    Some(pg) => pg.clone(),
+                    None => op.guard.clone(),
+                };
+                let slot_e = match &op.slot_index {
+                    Some(e) => e.clone(),
+                    None => SymExpr::Const(0),
+                };
+                let par_opt = kernel.sync_parities.get(&op.op_id);
+                let max_s = slots_by_chan[&op.channel];
+                match step_mbar_symbolic_op(
+                    kernel,
+                    op,
+                    &eff_g,
+                    &slot_e,
+                    par_opt,
+                    max_s,
+                    &mut pending,
+                    &mut parity,
+                    &ctx,
+                    &coords,
+                    findings,
+                    unknowns,
+                    z3,
+                ) {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(_) => return false,
+                }
+            }
+        } else {
+            let lid = seg_loops[0];
+            let lp = &kernel.loops[lid];
+            let Ok(mut base_ctx) = SmtContext::new(contract) else {
+                return false;
+            };
+            if base_ctx.bind_exec_domain(arch, kernel, &[]).is_err() {
+                return false;
+            }
+            let max_trip_opt = base_ctx
+                .infer_bounds(&lp.trip_count)
+                .and_then(|(_, hi)| i64::try_from(hi).ok())
+                .filter(|&hi| hi <= 16);
+
+            if let Some(max_trip) = max_trip_opt {
+                for step_k in 0..max_trip.max(0) {
+                    let iv_sub = SymExpr::add(
+                        lp.lower_bound.clone(),
+                        SymExpr::mul(SymExpr::Const(step_k), SymExpr::Const(lp.step)),
+                    );
+                    let in_trip =
+                        BoolExpr::cmp(CmpOp::Lt, SymExpr::Const(step_k), lp.trip_count.clone());
+                    for op in seg {
+                        let raw_g = match cta_sync_guards.get(&op.op_id) {
+                            Some(pg) => pg,
+                            None => &op.guard,
+                        };
+                        let eff_g = fold_const_bool_tree(&BoolExpr::and(
+                            in_trip.clone(),
+                            subst_bool(raw_g, &lp.iv_name, &iv_sub),
+                        ));
+                        let slot_e = match &op.slot_index {
+                            Some(e) => subst_sym(e, &lp.iv_name, &iv_sub),
+                            None => SymExpr::Const(0),
+                        };
+                        let par_sub = kernel
+                            .sync_parities
+                            .get(&op.op_id)
+                            .map(|pe| subst_sym(pe, &lp.iv_name, &iv_sub));
+                        let max_s = slots_by_chan[&op.channel];
+                        match step_mbar_symbolic_op(
+                            kernel,
+                            op,
+                            &eff_g,
+                            &slot_e,
+                            par_sub.as_ref(),
+                            max_s,
+                            &mut pending,
+                            &mut parity,
+                            &base_ctx,
+                            &coords,
+                            findings,
+                            unknowns,
+                            z3,
+                        ) {
+                            Ok(true) => return true,
+                            Ok(false) => {}
+                            Err(_) => return false,
+                        }
+                    }
+                }
+            } else {
+                let entry_pending = pending.clone();
+                let entry_parity = parity.clone();
+                let Ok(mut lp_ctx) = SmtContext::new(contract) else {
+                    return false;
+                };
+                if lp_ctx.bind_exec_domain(arch, kernel, &[lid]).is_err() {
+                    return false;
+                }
+                let mut lp_wvars = coords.clone();
+                lp_wvars.push(lp.iv_name.as_str());
+                let in_body =
+                    BoolExpr::cmp(CmpOp::Lt, SymExpr::v(&lp.iv_name), lp.trip_count.clone());
+                for op in seg {
+                    let raw_g = match cta_sync_guards.get(&op.op_id) {
+                        Some(pg) => pg,
+                        None => &op.guard,
+                    };
+                    let eff_g =
+                        fold_const_bool_tree(&BoolExpr::and(in_body.clone(), raw_g.clone()));
+                    let slot_e = match &op.slot_index {
+                        Some(e) => e.clone(),
+                        None => SymExpr::Const(0),
+                    };
+                    let par_opt = kernel.sync_parities.get(&op.op_id);
+                    let max_s = slots_by_chan[&op.channel];
+                    match step_mbar_symbolic_op(
+                        kernel,
+                        op,
+                        &eff_g,
+                        &slot_e,
+                        par_opt,
+                        max_s,
+                        &mut pending,
+                        &mut parity,
+                        &lp_ctx,
+                        &lp_wvars,
+                        findings,
+                        unknowns,
+                        z3,
+                    ) {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(_) => return false,
+                    }
+                }
+                let mut changed_disj = BoolExpr::Lit(false);
+                for (key, p_after) in &pending {
+                    let p_before = &entry_pending[key];
+                    changed_disj = BoolExpr::or(
+                        changed_disj,
+                        BoolExpr::Xor(Box::new(p_after.clone()), Box::new(p_before.clone())),
+                    );
+                    changed_disj = BoolExpr::or(
+                        changed_disj,
+                        BoolExpr::cmp(CmpOp::Ne, parity[key].clone(), entry_parity[key].clone()),
+                    );
+                }
+                match lp_ctx.check_single(z3, &in_body, &changed_disj, &lp_wvars) {
+                    Ok(SatOutcome::Unsat) => {
+                        pending = entry_pending;
+                        parity = entry_parity;
+                    }
+                    Ok(SatOutcome::Sat(_)) => {
+                        let mut roll_pending = entry_pending;
+                        let mut roll_parity = entry_parity;
+                        for step_k in 0..2i64 {
+                            let iv_sub = SymExpr::add(
+                                lp.lower_bound.clone(),
+                                SymExpr::mul(SymExpr::Const(step_k), SymExpr::Const(lp.step)),
+                            );
+                            let in_trip = BoolExpr::cmp(
+                                CmpOp::Lt,
+                                SymExpr::Const(step_k),
+                                lp.trip_count.clone(),
+                            );
+                            for op in seg {
+                                let raw_g = match cta_sync_guards.get(&op.op_id) {
+                                    Some(pg) => pg,
+                                    None => &op.guard,
+                                };
+                                let eff_g = fold_const_bool_tree(&BoolExpr::and(
+                                    in_trip.clone(),
+                                    subst_bool(raw_g, &lp.iv_name, &iv_sub),
+                                ));
+                                let slot_e = match &op.slot_index {
+                                    Some(e) => subst_sym(e, &lp.iv_name, &iv_sub),
+                                    None => SymExpr::Const(0),
+                                };
+                                let par_sub = kernel
+                                    .sync_parities
+                                    .get(&op.op_id)
+                                    .map(|pe| subst_sym(pe, &lp.iv_name, &iv_sub));
+                                let max_s = slots_by_chan[&op.channel];
+                                if matches!(
+                                    step_mbar_symbolic_op(
+                                        kernel,
+                                        op,
+                                        &eff_g,
+                                        &slot_e,
+                                        par_sub.as_ref(),
+                                        max_s,
+                                        &mut roll_pending,
+                                        &mut roll_parity,
+                                        &base_ctx,
+                                        &coords,
+                                        findings,
+                                        unknowns,
+                                        z3,
+                                    ),
+                                    Ok(true)
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    Ok(SatOutcome::Unknown(_)) | Err(_) => return false,
+                }
+            }
+        }
+    }
+
+    let Ok(mut exit_ctx) = SmtContext::new(contract) else {
+        return false;
+    };
+    if exit_ctx.bind_exec_domain(arch, kernel, &[]).is_err() {
+        return false;
+    }
+    for ((ch, s), p_exit) in &pending {
+        match exit_ctx.check_single(z3, &BoolExpr::Lit(true), p_exit, &coords) {
+            Ok(SatOutcome::Unsat) => {}
+            Ok(SatOutcome::Sat(witness)) => {
+                let last_sig = ordered_sops
+                    .iter()
+                    .rev()
+                    .find(|o| o.kind == SyncKind::Signal && &o.channel == ch)
+                    .map(|o| o.op_id);
+                let locs = match last_sig {
+                    Some(oid) => sync_op_loc(kernel, oid, "primary"),
+                    None => Vec::new(),
+                };
+                findings.push(
+                    Finding::violation(
+                        "sync",
+                        "UNPAIRED_SEMAPHORE_OPERATION",
+                        format!("mbarrier '{ch}[{s}]' has unconsumed arrival at kernel exit"),
+                        witness,
+                    )
+                    .with_locations(locs),
+                );
+                return true;
+            }
+            Ok(SatOutcome::Unknown(_)) | Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn mod_op_loc(
+    kernel: &AnalyzedKernel,
+    op_id: usize,
+    role: &str,
+    module: &str,
+) -> Vec<IrOpLocation> {
+    match kernel.locations.op_sites.get(&op_id) {
+        Some(sr) => vec![sr.into_module_location(role, module)],
+        None => Vec::new(),
+    }
+}
+
+pub fn verify_paired_mix_synchronization(
+    aic_kernel: &AnalyzedKernel,
+    aiv_kernel: &AnalyzedKernel,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+    z3: &mut Z3Process,
+) -> (Vec<Finding>, Vec<String>) {
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut unknowns: Vec<String> = Vec::new();
+
+    for (core_tag, expected_mode, k) in [("aic", 0i64, aic_kernel), ("aiv", 1i64, aiv_kernel)] {
+        for sop in &k.sync_ops {
+            if matches!(
+                sop.kind,
+                SyncKind::UnresolvedPeerSignal | SyncKind::UnresolvedPeerWait
+            ) {
+                let bad_flag = sop.flag_id < 0
+                    || sop.flag_id > arch.max_crosscore_flag_id
+                    || arch.reserved_crosscore_flags.contains(&sop.flag_id);
+                let bad_mode = sop.mode_id != expected_mode;
+                if bad_flag || bad_mode {
+                    let check_reach = SmtContext::new(contract).and_then(|mut ctx| {
+                        ctx.bind_exec_domain(arch, k, &sop.active_loops)?;
+                        let coords = execution_coordinates(contract);
+                        ctx.check_single(z3, &BoolExpr::Lit(true), &sop.guard, &coords)
+                    });
+                    match check_reach {
+                        Ok(SatOutcome::Unsat) => {}
+                        Ok(SatOutcome::Sat(witness)) => {
+                            let (rule, msg) = if arch
+                                .reserved_crosscore_flags
+                                .contains(&sop.flag_id)
+                            {
+                                (
+                                    "RESERVED_FLAG_CONFLICT",
+                                    format!(
+                                        "Cross-core synchronization in {core_tag} uses hardware-reserved flag {}",
+                                        sop.flag_id
+                                    ),
+                                )
+                            } else if bad_flag {
+                                (
+                                    "ILLEGAL_SEMAPHORE_ID",
+                                    format!(
+                                        "Cross-core flag {} in {core_tag} violates [0, {}]",
+                                        sop.flag_id, arch.max_crosscore_flag_id
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "MIX_CORE_ROLE_MISMATCH",
+                                    format!(
+                                        "Cross-core synchronization mode {} disagrees with {core_tag} core role",
+                                        sop.mode_id
+                                    ),
+                                )
+                            };
+                            findings.push(
+                                Finding::violation("sync", rule, msg, witness)
+                                    .with_locations(mod_op_loc(k, sop.op_id, "primary", core_tag)),
+                            );
+                        }
+                        Ok(SatOutcome::Unknown(e)) | Err(e) => unknowns.push(e),
+                    }
+                }
+            }
+        }
+    }
+    if !findings.is_empty() {
+        return (findings, unknowns);
+    }
+
+    let keep_sync = |s: &LoweredSyncOp| {
+        matches!(
+            s.kind,
+            SyncKind::Signal
+                | SyncKind::Wait
+                | SyncKind::UnresolvedPeerSignal
+                | SyncKind::UnresolvedPeerWait
+        ) || (s.kind == SyncKind::Barrier
+            && (s.src_unit != s.dst_unit || issue_stall(arch, s.kind, &s.src_unit, &s.dst_unit)))
+    };
+
+    let mut aic_ops: Vec<&LoweredSyncOp> = aic_kernel
+        .sync_ops
+        .iter()
+        .filter(|s| keep_sync(s))
+        .collect();
+    aic_ops.sort_by_key(|s| s.seq_order);
+    while aic_ops
+        .last()
+        .is_some_and(|op| op.kind == SyncKind::Barrier && op.active_loops.is_empty())
+    {
+        aic_ops.pop();
+    }
+    let mut aiv_ops: Vec<&LoweredSyncOp> = aiv_kernel
+        .sync_ops
+        .iter()
+        .filter(|s| keep_sync(s))
+        .collect();
+    aiv_ops.sort_by_key(|s| s.seq_order);
+    while aiv_ops
+        .last()
+        .is_some_and(|op| op.kind == SyncKind::Barrier && op.active_loops.is_empty())
+    {
+        aiv_ops.pop();
+    }
+
+    let aic_sched: Vec<_> = aic_ops
+        .iter()
+        .map(|&op| GuardedEvent {
+            seq_order: op.seq_order,
+            active_loops: &op.active_loops,
+            guard: &op.guard,
+            slot_index: op.slot_index.as_ref(),
+            event: op,
+        })
+        .collect();
+    let aiv_sched: Vec<_> = aiv_ops
+        .iter()
+        .map(|&op| GuardedEvent {
+            seq_order: op.seq_order,
+            active_loops: &op.active_loops,
+            guard: &op.guard,
+            slot_index: op.slot_index.as_ref(),
+            event: op,
+        })
+        .collect();
+
+    let mut ctx = match SmtContext::new(contract) {
+        Ok(c) => c,
+        Err(e) => {
+            unknowns.push(e);
+            return (findings, unknowns);
+        }
+    };
+    if let Err(e) = ctx.bind_exec_domain(arch, aic_kernel, &[]) {
+        unknowns.push(e);
+        return (findings, unknowns);
+    }
+    let coords = execution_coordinates(contract);
+    let mut covered: BTreeSet<BoolExpr> = BTreeSet::new();
+    let mut narrow_steps = 0usize;
+    let mut deferred_unknown: Option<String> = None;
+
+    let cc_cap = match arch.semaphores.get("crosscore_flag") {
+        Some(sp) => sp.effective_arrival_capacity().max(1),
+        None => 15,
+    };
+
+    let mut checked_ws_race = false;
+
+    loop {
+        let mut pt = match z3
+            .probe(|z| ctx.check_single(z, &BoolExpr::Lit(true), &BoolExpr::Lit(true), &coords))
+        {
+            Ok(SatOutcome::Unsat) => {
+                if let Some(msg) = deferred_unknown.take() {
+                    unknowns.push(msg);
+                }
+                break;
+            }
+            Ok(SatOutcome::Sat(point)) => point,
+            Ok(SatOutcome::Unknown(e)) => {
+                unknowns.push(format!(
+                    "Paired MIX synchronization coverage inconclusive: {e}"
+                ));
+                break;
+            }
+            Err(e) => {
+                unknowns.push(e);
+                break;
+            }
+        };
+
+        let mut en_aic = Vec::new();
+        let mut conds = BTreeSet::new();
+        let mut pg_aic = 0usize;
+        let res_aic = instantiate_schedule(
+            &aic_sched,
+            0,
+            aic_kernel,
+            contract,
+            &mut pt,
+            &mut ctx,
+            z3,
+            &mut en_aic,
+            &mut conds,
+            &mut pg_aic,
+        );
+        let mut en_aiv = Vec::new();
+        let mut pg_aiv = 0usize;
+        let res_aiv = match res_aic {
+            Ok(()) => instantiate_schedule(
+                &aiv_sched,
+                0,
+                aiv_kernel,
+                contract,
+                &mut pt,
+                &mut ctx,
+                z3,
+                &mut en_aiv,
+                &mut conds,
+                &mut pg_aiv,
+            ),
+            Err(e) => Err(e),
+        };
+
+        match res_aiv {
+            Ok(()) => {}
+            Err(ScheduleError::Hard(msg)) => {
+                unknowns.push(msg);
+                break;
+            }
+            Err(
+                ScheduleError::LoopTripsExceeded { message, .. }
+                | ScheduleError::ProbedGuardsExceeded { message }
+                | ScheduleError::BudgetExceeded { message },
+            ) => {
+                if deferred_unknown.is_none() {
+                    deferred_unknown = Some(message);
+                }
+                if narrow_steps < 4 {
+                    if let Some((lid, trips)) =
+                        max_active_loop_at_point(&aic_sched, aic_kernel, contract, &pt)
+                    {
+                        if trips > 4 {
+                            narrow_steps += 1;
+                            ctx.add_constraint(BoolExpr::cmp(
+                                CmpOp::Le,
+                                aic_kernel.loops[lid].trip_count.clone(),
+                                SymExpr::Const(4),
+                            ));
+                            continue;
+                        }
+                    }
+                    if let Some((lid, trips)) =
+                        max_active_loop_at_point(&aiv_sched, aiv_kernel, contract, &pt)
+                    {
+                        if trips > 4 {
+                            narrow_steps += 1;
+                            ctx.add_constraint(BoolExpr::cmp(
+                                CmpOp::Le,
+                                aiv_kernel.loops[lid].trip_count.clone(),
+                                SymExpr::Const(4),
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                if let Some(msg) = deferred_unknown.take() {
+                    unknowns.push(msg);
+                }
+                break;
+            }
+        }
+
+        let trace = conds.into_iter().fold(BoolExpr::Lit(true), BoolExpr::and);
+        if !covered.insert(trace.clone()) || covered.len() > 64 {
+            unknowns.push("Unproved paired MIX synchronization trace coverage".to_string());
+            break;
+        }
+
+        let n_aic = en_aic.len();
+        let n_tot = n_aic + en_aiv.len();
+        let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut cc_sigs: BTreeMap<(u8, i64), Vec<usize>> = BTreeMap::new();
+        let mut cc_waits: BTreeMap<(u8, i64), Vec<usize>> = BTreeMap::new();
+        let mut intra_bad: Vec<(&str, String, Vec<IrOpLocation>)> = Vec::new();
+
+        for (core_id, core_tag, k, offset, slice) in [
+            (0u8, "aic", aic_kernel, 0usize, en_aic.as_slice()),
+            (1u8, "aiv", aiv_kernel, n_aic, en_aiv.as_slice()),
+        ] {
+            let mut last_on_unit: BTreeMap<String, usize> = BTreeMap::new();
+            let mut last_issue_stall: Option<usize> = None;
+            let mut intra_sigs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            let mut intra_waits: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+            for (local_i, (ev, slot)) in slice.iter().enumerate() {
+                let gid = offset + local_i;
+                if let Some(st) = last_issue_stall {
+                    edges.insert((st, gid));
+                }
+                let is_wait_kind = matches!(ev.kind, SyncKind::Wait | SyncKind::UnresolvedPeerWait);
+                if is_wait_kind && arch.issue_unit.as_deref() == Some(ev.dst_unit.as_str()) {
+                    last_issue_stall = Some(gid);
+                } else if issue_stall(arch, ev.kind, &ev.src_unit, &ev.dst_unit) {
+                    last_issue_stall = Some(gid);
+                }
+
+                match ev.kind {
+                    SyncKind::Signal => {
+                        if let Some(prev) = last_on_unit.insert(ev.src_unit.clone(), gid) {
+                            edges.insert((prev, gid));
+                        }
+                        let ch = match slot {
+                            Some(v) => format!("{}[{v}]", ev.channel),
+                            None => ev.channel.clone(),
+                        };
+                        intra_sigs.entry(ch).or_default().push(gid);
+                    }
+                    SyncKind::Wait => {
+                        if let Some(prev) = last_on_unit.insert(ev.dst_unit.clone(), gid) {
+                            edges.insert((prev, gid));
+                        }
+                        let ch = match slot {
+                            Some(v) => format!("{}[{v}]", ev.channel),
+                            None => ev.channel.clone(),
+                        };
+                        intra_waits.entry(ch).or_default().push(gid);
+                    }
+                    SyncKind::UnresolvedPeerSignal => {
+                        if let Some(prev) = last_on_unit.insert(ev.src_unit.clone(), gid) {
+                            edges.insert((prev, gid));
+                        }
+                        cc_sigs.entry((core_id, ev.flag_id)).or_default().push(gid);
+                    }
+                    SyncKind::UnresolvedPeerWait => {
+                        if let Some(prev) = last_on_unit.insert(ev.dst_unit.clone(), gid) {
+                            edges.insert((prev, gid));
+                        }
+                        let sender_core = 1 - core_id;
+                        cc_waits
+                            .entry((sender_core, ev.flag_id))
+                            .or_default()
+                            .push(gid);
+                    }
+                    SyncKind::Barrier => {
+                        if let Some(&prev) = last_on_unit.get(&ev.src_unit) {
+                            edges.insert((prev, gid));
+                        }
+                        if let Some(&prev) = last_on_unit.get(&ev.dst_unit) {
+                            edges.insert((prev, gid));
+                        }
+                        last_on_unit.insert(ev.src_unit.clone(), gid);
+                        last_on_unit.insert(ev.dst_unit.clone(), gid);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut intra_chans: BTreeSet<String> = intra_sigs.keys().cloned().collect();
+            intra_chans.extend(intra_waits.keys().cloned());
+            for ch in intra_chans {
+                let s_vec = intra_sigs.get(&ch).map_or(&[][..], Vec::as_slice);
+                let w_vec = intra_waits.get(&ch).map_or(&[][..], Vec::as_slice);
+                if s_vec.len() != w_vec.len() {
+                    let first_gid = s_vec.first().or_else(|| w_vec.first()).copied();
+                    let locs = match first_gid {
+                        Some(g) => mod_op_loc(k, slice[g - offset].0.op_id, "primary", core_tag),
+                        None => Vec::new(),
+                    };
+                    intra_bad.push((
+                        "UNPAIRED_SEMAPHORE_OPERATION",
+                        format!(
+                            "Intra-core channel '{ch}' in {core_tag} has {} signals for {} waits",
+                            s_vec.len(),
+                            w_vec.len()
+                        ),
+                        locs,
+                    ));
+                }
+                for (&sg, &wg) in s_vec.iter().zip(w_vec.iter()) {
+                    edges.insert((sg, wg));
+                }
+            }
+        }
+
+        let mut all_cc_keys: BTreeSet<(u8, i64)> = cc_sigs.keys().copied().collect();
+        all_cc_keys.extend(cc_waits.keys().copied());
+        for key in &all_cc_keys {
+            let s_vec = cc_sigs.get(key).map_or(&[][..], Vec::as_slice);
+            let w_vec = cc_waits.get(key).map_or(&[][..], Vec::as_slice);
+            let (src_lbl, dst_lbl) = if key.0 == 0 {
+                ("aic", "aiv")
+            } else {
+                ("aiv", "aic")
+            };
+            if s_vec.len() != w_vec.len() {
+                let mut locs = Vec::new();
+                if let Some(&sg) = s_vec.first() {
+                    let op_id = if sg < n_aic {
+                        en_aic[sg].0.op_id
+                    } else {
+                        en_aiv[sg - n_aic].0.op_id
+                    };
+                    let k = if sg < n_aic { aic_kernel } else { aiv_kernel };
+                    locs.extend(mod_op_loc(k, op_id, "producer", src_lbl));
+                }
+                if let Some(&wg) = w_vec.first() {
+                    let op_id = if wg < n_aic {
+                        en_aic[wg].0.op_id
+                    } else {
+                        en_aiv[wg - n_aic].0.op_id
+                    };
+                    let k = if wg < n_aic { aic_kernel } else { aiv_kernel };
+                    locs.extend(mod_op_loc(k, op_id, "consumer", dst_lbl));
+                }
+                intra_bad.push((
+                    "UNPAIRED_SEMAPHORE_OPERATION",
+                    format!(
+                        "Cross-core flag {} ({src_lbl} -> {dst_lbl}) has {} sync_block_set for {} sync_block_wait",
+                        key.1,
+                        s_vec.len(),
+                        w_vec.len()
+                    ),
+                    locs,
+                ));
+            }
+            for (&sg, &wg) in s_vec.iter().zip(w_vec.iter()) {
+                edges.insert((sg, wg));
+            }
+        }
+
+        let graph = DiGraphMap::<usize, ()>::from_edges(edges.iter().copied());
+        let cyclic = petgraph::algo::is_cyclic_directed(&graph);
+        if cyclic {
+            let mut hb_smt = String::new();
+            for node in 0..n_tot {
+                hb_smt.push_str(&format!("(declare-const __jhb_{node} Int)\n"));
+            }
+            for &(u, v) in &edges {
+                hb_smt.push_str(&format!("(assert (< __jhb_{u} __jhb_{v}))\n"));
+            }
+            let mut locs = Vec::new();
+            if let Some((ev, _)) = en_aic.first() {
+                locs.extend(mod_op_loc(aic_kernel, ev.op_id, "aic_blocked", "aic"));
+            }
+            if let Some((ev, _)) = en_aiv.first() {
+                locs.extend(mod_op_loc(aiv_kernel, ev.op_id, "aiv_blocked", "aiv"));
+            }
+            let _ = crate::smt::verify_raw_smt2_unsat(z3, &hb_smt, 500, false);
+            intra_bad.push((
+                "SYNC_DEADLOCK_CYCLE",
+                "Joint AIC + AIV cross-core synchronization graph contains a deadlock cycle"
+                    .to_string(),
+                locs,
+            ));
+        } else if n_tot > 0 {
+            z3.record("paired_mix_dag_acyclic");
+        }
+
+        if !cyclic {
+            let cap_usize = usize::try_from(cc_cap).expect("positive crosscore capacity");
+            let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n_tot];
+            for &(u, v) in &edges {
+                rev_adj[v].push(u);
+            }
+            for key in &all_cc_keys {
+                let s_vec = cc_sigs.get(key).map_or(&[][..], Vec::as_slice);
+                let w_vec = cc_waits.get(key).map_or(&[][..], Vec::as_slice);
+                if s_vec.len() != w_vec.len() || s_vec.len() <= cap_usize {
+                    continue;
+                }
+                for idx_s in cap_usize..s_vec.len() {
+                    let target_w = w_vec[idx_s - cap_usize];
+                    let cur_s = s_vec[idx_s];
+                    let mut seen_anc = vec![false; n_tot];
+                    let mut q = VecDeque::new();
+                    seen_anc[cur_s] = true;
+                    q.push_back(cur_s);
+                    let mut ordered = false;
+                    while let Some(cur) = q.pop_front() {
+                        if cur == target_w {
+                            ordered = true;
+                            break;
+                        }
+                        for &pr in &rev_adj[cur] {
+                            if !seen_anc[pr] {
+                                seen_anc[pr] = true;
+                                q.push_back(pr);
+                            }
+                        }
+                    }
+                    if !ordered {
+                        let (src_lbl, k, op_id) = if cur_s < n_aic {
+                            ("aic", aic_kernel, en_aic[cur_s].0.op_id)
+                        } else {
+                            ("aiv", aiv_kernel, en_aiv[cur_s - n_aic].0.op_id)
+                        };
+                        intra_bad.push((
+                            "SEMAPHORE_CAPACITY_OVERFLOW",
+                            format!(
+                                "Cross-core flag {} admits more than {} unconsumed signals before wait completion",
+                                key.1, cc_cap
+                            ),
+                            mod_op_loc(k, op_id, "overflow_signal", src_lbl),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !intra_bad.is_empty() {
+            match trace_witness(&ctx, z3, &trace) {
+                Ok(witness) => {
+                    for (rule, msg, locs) in intra_bad {
+                        findings.push(
+                            Finding::violation("sync", rule, msg, witness.clone())
+                                .with_locations(locs),
+                        );
+                    }
+                }
+                Err(e) => unknowns.push(e),
+            }
+            break;
+        }
+
+        if !checked_ws_race {
+            checked_ws_race = true;
+            let aic_ws: Vec<&LoweredMemOp> = aic_kernel
+                .mem_ops
+                .iter()
+                .filter(|m| m.space == "gm" && m.buffer == "__hacc_workspace")
+                .collect();
+            let aiv_ws: Vec<&LoweredMemOp> = aiv_kernel
+                .mem_ops
+                .iter()
+                .filter(|m| m.space == "gm" && m.buffer == "__hacc_workspace")
+                .collect();
+
+            if !aic_ws.is_empty() && !aiv_ws.is_empty() {
+                let mut reach_mat = vec![vec![false; n_tot]; n_tot];
+                let mut fwd_adj = vec![Vec::new(); n_tot];
+                for &(u, v) in &edges {
+                    fwd_adj[u].push(v);
+                }
+                for start in 0..n_tot {
+                    let mut q = VecDeque::new();
+                    reach_mat[start][start] = true;
+                    q.push_back(start);
+                    while let Some(c) = q.pop_front() {
+                        for &nx in &fwd_adj[c] {
+                            if !reach_mat[start][nx] {
+                                reach_mat[start][nx] = true;
+                                q.push_back(nx);
+                            }
+                        }
+                    }
+                }
+
+                let ordered_cross_ws = |m_aic: &LoweredMemOp, m_aiv: &LoweredMemOp| -> bool {
+                    if !m_aic.active_loops.is_empty() || !m_aiv.active_loops.is_empty() {
+                        return false;
+                    }
+                    let mut aic_after_mem = Vec::new();
+                    let mut aic_before_mem = Vec::new();
+                    for (li, (ev, _)) in en_aic.iter().enumerate() {
+                        let gid = li;
+                        let sig_unit =
+                            matches!(ev.kind, SyncKind::Signal | SyncKind::UnresolvedPeerSignal)
+                                && ev.src_unit == m_aic.unit;
+                        let bar_unit = ev.kind == SyncKind::Barrier
+                            && (ev.src_unit == m_aic.unit || ev.dst_unit == m_aic.unit);
+                        if (sig_unit || bar_unit) && ev.seq_order > m_aic.seq_order {
+                            aic_after_mem.push(gid);
+                        }
+                        let wait_unit =
+                            matches!(ev.kind, SyncKind::Wait | SyncKind::UnresolvedPeerWait)
+                                && (ev.dst_unit == m_aic.unit
+                                    || arch.issue_unit.as_deref() == Some(ev.dst_unit.as_str()));
+                        if (wait_unit || bar_unit) && ev.seq_order < m_aic.seq_order {
+                            aic_before_mem.push(gid);
+                        }
+                    }
+                    let mut aiv_after_mem = Vec::new();
+                    let mut aiv_before_mem = Vec::new();
+                    for (li, (ev, _)) in en_aiv.iter().enumerate() {
+                        let gid = n_aic + li;
+                        let sig_unit =
+                            matches!(ev.kind, SyncKind::Signal | SyncKind::UnresolvedPeerSignal)
+                                && ev.src_unit == m_aiv.unit;
+                        let bar_unit = ev.kind == SyncKind::Barrier
+                            && (ev.src_unit == m_aiv.unit || ev.dst_unit == m_aiv.unit);
+                        if (sig_unit || bar_unit) && ev.seq_order > m_aiv.seq_order {
+                            aiv_after_mem.push(gid);
+                        }
+                        let wait_unit =
+                            matches!(ev.kind, SyncKind::Wait | SyncKind::UnresolvedPeerWait)
+                                && (ev.dst_unit == m_aiv.unit
+                                    || arch.issue_unit.as_deref() == Some(ev.dst_unit.as_str()));
+                        if (wait_unit || bar_unit) && ev.seq_order < m_aiv.seq_order {
+                            aiv_before_mem.push(gid);
+                        }
+                    }
+                    for &u in &aic_after_mem {
+                        for &v in &aiv_before_mem {
+                            if reach_mat[u][v] {
+                                return true;
+                            }
+                        }
+                    }
+                    for &u in &aiv_after_mem {
+                        for &v in &aic_before_mem {
+                            if reach_mat[u][v] {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+
+                for m_aic in &aic_ws {
+                    for m_aiv in &aiv_ws {
+                        if m_aic.kind == MemKind::Read && m_aiv.kind == MemKind::Read {
+                            continue;
+                        }
+                        if ordered_cross_ws(m_aic, m_aiv) {
+                            continue;
+                        }
+                        let ws_check: Result<Option<BTreeMap<String, i64>>, String> = (|| {
+                            let mut wctx = SmtContext::new(contract)?;
+                            wctx.bind_exec_domain(arch, aiv_kernel, &m_aiv.active_loops)?;
+                            for &lid in &m_aic.active_loops {
+                                let lp = &aic_kernel.loops[lid];
+                                wctx.declare_var(&lp.iv_name);
+                            }
+                            let overlap = BoolExpr::and(
+                                BoolExpr::cmp(
+                                    CmpOp::Lt,
+                                    m_aic.physical_lo.clone(),
+                                    m_aiv.physical_hi.clone(),
+                                ),
+                                BoolExpr::cmp(
+                                    CmpOp::Lt,
+                                    m_aiv.physical_lo.clone(),
+                                    m_aic.physical_hi.clone(),
+                                ),
+                            );
+                            let g_both = BoolExpr::and(m_aic.guard.clone(), m_aiv.guard.clone());
+                            match wctx.check_single(z3, &g_both, &overlap, &coords)? {
+                                SatOutcome::Unsat => Ok(None),
+                                SatOutcome::Sat(w) => Ok(Some(w)),
+                                SatOutcome::Unknown(r) => Err(format!(
+                                    "Inconclusive cross-core workspace overlap check: {r}"
+                                )),
+                            }
+                        })(
+                        );
+                        match ws_check {
+                            Ok(None) => {}
+                            Ok(Some(witness)) => {
+                                let mut locs =
+                                    mod_op_loc(aic_kernel, m_aic.op_id, "aic_access", "aic");
+                                locs.extend(mod_op_loc(
+                                    aiv_kernel,
+                                    m_aiv.op_id,
+                                    "aiv_access",
+                                    "aiv",
+                                ));
+                                findings.push(
+                                    Finding::violation(
+                                        "sync",
+                                        "CROSS_CORE_WORKSPACE_RACE",
+                                        format!(
+                                            "Unordered AIC ({}) {} and AIV ({}) {} overlap on shared per-block gm:__hacc_workspace",
+                                            m_aic.unit,
+                                            m_aic.kind.as_str(),
+                                            m_aiv.unit,
+                                            m_aiv.kind.as_str()
+                                        ),
+                                        witness,
+                                    )
+                                    .with_locations(locs)
+                                    .with_contract_fields(vec![
+                                        "workspace_bytes_per_block_expr".to_string(),
+                                    ]),
+                                );
+                                break;
+                            }
+                            Err(e) => unknowns.push(e),
+                        }
+                    }
+                    if !findings.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        ctx.add_constraint(BoolExpr::not(trace));
+        if !findings.is_empty() {
+            break;
+        }
+    }
+
+    (findings, unknowns)
 }

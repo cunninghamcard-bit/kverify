@@ -5,11 +5,11 @@ use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiBindingMode, KernelContract, LaunchAxisSpec, LaunchGridSpec};
 use kverify_core::report::{AbiParamBinding, IrSiteRecord, SourceLocation};
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, IrLocationTable, LaunchRequirements, LifecycleKind,
-    MemKind, PtrInfo, SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, CoreRole, IrLocationTable, LaunchRequirements,
+    LifecycleKind, MemKind, PtrInfo, SyncKind, Terminator, TmaTransferRecord,
 };
 use kverify_ir::dom::compute_dominators_from_adj;
-use kverify_ir::expr::{BoolExpr, CmpOp, SymExpr, ValueExpr};
+use kverify_ir::expr::{collect_sym_vars, BoolExpr, CmpOp, SymExpr, ValueExpr};
 
 use crate::ssa_builder::{build_cytron_ssa, RawBlock, RawStmt, RawTerm};
 
@@ -1826,6 +1826,70 @@ fn parse_atom_sym(
     SymExpr::Var(t.to_string())
 }
 
+fn parse_tma_tensor_rank(mnem: &str) -> usize {
+    if mnem.contains(".1d.") {
+        1
+    } else if mnem.contains(".2d.") {
+        2
+    } else if mnem.contains(".3d.") {
+        3
+    } else if mnem.contains(".4d.") {
+        4
+    } else if mnem.contains(".5d.") {
+        5
+    } else {
+        0
+    }
+}
+
+fn parse_tma_coords(
+    tok: &str,
+    use_map: &BTreeMap<String, String>,
+    contract: &KernelContract,
+    arch: &HardwareSpec,
+) -> Vec<SymExpr> {
+    let inner = tok
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    let (Some(ob_idx), Some(cb_idx)) = (inner.find('{'), inner.find('}')) else {
+        return Vec::new();
+    };
+    if ob_idx >= cb_idx {
+        return Vec::new();
+    }
+    inner[ob_idx + 1..cb_idx]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| parse_atom_sym(c, use_map, contract, arch))
+        .collect()
+}
+
+fn append_sym_vars_to_uses(expr: &SymExpr, uses: &mut Vec<String>) {
+    let mut vars = BTreeSet::new();
+    collect_sym_vars(expr, &mut vars);
+    for v in vars {
+        if !uses.contains(&v) {
+            uses.push(v);
+        }
+    }
+}
+
+fn is_smem_dest_bulk_copy(mnem: &str) -> bool {
+    (mnem.starts_with("cp.async.bulk") || mnem.starts_with("cp.reduce.async.bulk"))
+        && mnem.contains(".shared")
+        && !mnem.starts_with("cp.async.bulk.global")
+        && !mnem.starts_with("cp.async.bulk.tensor.1d.global")
+        && !mnem.starts_with("cp.async.bulk.tensor.2d.global")
+        && !mnem.starts_with("cp.async.bulk.tensor.3d.global")
+        && !mnem.starts_with("cp.async.bulk.tensor.4d.global")
+        && !mnem.starts_with("cp.async.bulk.tensor.5d.global")
+        && !mnem.starts_with("cp.reduce.async.bulk.global")
+        && !mnem.starts_with("cp.reduce.async.bulk.tensor")
+}
+
 fn resolve_mem_operand(
     tok: &str,
     use_map: &BTreeMap<String, String>,
@@ -2695,7 +2759,10 @@ pub(crate) fn parse_ptx_with_witness(
     let mut saw_inline_mbar_tx = false;
     let mut wg_pred_unit: BTreeMap<String, String> = BTreeMap::new();
     let mut sym_preview: BTreeMap<String, SymExpr> = BTreeMap::new();
-    let mut proxy_fence_out: Vec<bool> = vec![false; ssa_blocks.len()];
+    let mut proxy_fence_out: Vec<bool> = vec![true; ssa_blocks.len()];
+    let mut tensormap_fence_out: Vec<bool> = vec![true; ssa_blocks.len()];
+    let mut sync_parities: BTreeMap<usize, SymExpr> = BTreeMap::new();
+    let mut tma_transfers: Vec<TmaTransferRecord> = Vec::new();
     let mut cfg_blocks: Vec<BasicBlock> = ssa_blocks
         .iter()
         .map(|sb| BasicBlock {
@@ -2898,11 +2965,81 @@ pub(crate) fn parse_ptx_with_witness(
         }
     }
 
+    let mut proxy_fence_in: Vec<bool> = vec![false; ssa_blocks.len()];
+    let mut tensormap_fence_in: Vec<bool> = vec![true; ssa_blocks.len()];
+    for _df_round in 0..=ssa_blocks.len() {
+        let mut df_changed = false;
+        for &bb in &dom.rpo {
+            let (p_in, tm_in) = if bb == 0 {
+                (false, true)
+            } else {
+                let mut p_acc = true;
+                let mut tm_acc = true;
+                let mut any_pred = false;
+                for &pr in &preds[bb] {
+                    if dom.reachable[pr] {
+                        any_pred = true;
+                        p_acc &= proxy_fence_out[pr];
+                        tm_acc &= tensormap_fence_out[pr];
+                    }
+                }
+                (any_pred && p_acc, tm_acc)
+            };
+            if proxy_fence_in[bb] != p_in || tensormap_fence_in[bb] != tm_in {
+                proxy_fence_in[bb] = p_in;
+                tensormap_fence_in[bb] = tm_in;
+                df_changed = true;
+            }
+            let mut p_cur = p_in;
+            let mut tm_cur = tm_in;
+            for sst in &ssa_blocks[bb].stmts {
+                let pay = &payloads[sst.payload_id];
+                let mn = pay.mnemonic.as_str();
+                if mn.starts_with("fence.proxy.async") {
+                    p_cur = true;
+                } else if mn.starts_with("fence.proxy.tensormap")
+                    || mn.starts_with("tensormap.cp_fenceproxy")
+                {
+                    tm_cur = true;
+                } else if mn.starts_with("tensormap.replace.") {
+                    tm_cur = false;
+                } else if mn.starts_with("mbarrier.init")
+                    || mn.starts_with("stmatrix.")
+                    || is_smem_dest_bulk_copy(mn)
+                {
+                    p_cur = false;
+                } else if mn.starts_with("st.")
+                    && !mn.starts_with("st.param")
+                    && !mn.starts_with("st.local")
+                    && !pay.ops.is_empty()
+                    && (mn.starts_with("st.shared")
+                        || resolve_mem_operand(
+                            &pay.ops[0],
+                            &sst.use_map,
+                            &ptr_env,
+                            &shared_buffers,
+                            contract,
+                            arch,
+                        )
+                        .is_some_and(|pi| pi.space == "smem"))
+                {
+                    p_cur = false;
+                }
+            }
+            if proxy_fence_out[bb] != p_cur || tensormap_fence_out[bb] != tm_cur {
+                proxy_fence_out[bb] = p_cur;
+                tensormap_fence_out[bb] = tm_cur;
+                df_changed = true;
+            }
+        }
+        if !df_changed {
+            break;
+        }
+    }
+
     for &bb in &dom.rpo {
-        let mut proxy_fenced = match dom.idom[bb] {
-            Some(p) if p != bb => proxy_fence_out[p],
-            _ => false,
-        };
+        let mut proxy_fenced = proxy_fence_in[bb];
+        let mut tensormap_fenced = tensormap_fence_in[bb];
         let mut pending_expect_tx: Option<(String, Option<SymExpr>, Option<SymExpr>)> = None;
 
         for phi in &ssa_blocks[bb].phis {
@@ -5349,14 +5486,20 @@ pub(crate) fn parse_ptx_with_witness(
                 || mnem.starts_with("tensormap.cp_fenceproxy")
                 || mnem.starts_with("fence.proxy.tensormap")
             {
-                proxy_fenced = true;
+                let fence_chan = if mnem.starts_with("fence.proxy.async") {
+                    proxy_fenced = true;
+                    "proxy_async"
+                } else {
+                    tensormap_fenced = true;
+                    "proxy_tensormap"
+                };
                 op_counter += 1;
                 bb_insts.push(CfgInst::SyncEvent {
                     op_id: op_counter,
                     kind: SyncKind::ProxyFence,
                     src_unit: unit_hint.clone(),
                     dst_unit: unit_hint,
-                    channel: "proxy_async".to_string(),
+                    channel: fence_chan.to_string(),
                     slot_index: None,
                     sem_class: "mbarrier".to_string(),
                     flag_id: 0,
@@ -5895,7 +6038,7 @@ pub(crate) fn parse_ptx_with_witness(
             }
 
             if mnem.starts_with("tensormap.replace.") {
-                proxy_fenced = false;
+                tensormap_fenced = false;
                 continue;
             }
 
@@ -6171,6 +6314,15 @@ pub(crate) fn parse_ptx_with_witness(
                 } else {
                     ("TMA_ENGINE".to_string(), unit_hint.clone())
                 };
+                let mut wait_uses = collect_uses(&pred_regs);
+                if let Some(ref sl_e) = slot {
+                    append_sym_vars_to_uses(sl_e, &mut wait_uses);
+                }
+                if mnem.contains(".parity") && ops.len() >= 3 && !ops[2].contains('[') {
+                    let parity_e = parse_atom_sym(&ops[2], &sst.use_map, contract, arch);
+                    append_sym_vars_to_uses(&parity_e, &mut wait_uses);
+                    sync_parities.insert(op_counter, parity_e);
+                }
                 bb_insts.push(CfgInst::SyncEvent {
                     op_id: op_counter,
                     kind: SyncKind::Wait,
@@ -6183,7 +6335,7 @@ pub(crate) fn parse_ptx_with_witness(
                     mode_id: 0,
                     explicit_lag: lag,
                     inst_guard: BoolExpr::Lit(true),
-                    uses: collect_uses(&[]),
+                    uses: wait_uses,
                 });
                 continue;
             }
@@ -6239,14 +6391,22 @@ pub(crate) fn parse_ptx_with_witness(
                 let mut expect_bytes_opt = pending_expect_tx
                     .as_ref()
                     .and_then(|(_, _, b_opt)| b_opt.clone());
-                let box_bytes = src_ptr
+                let gm_tensor_spec = src_ptr
                     .as_ref()
                     .filter(|p| p.space == "gm")
                     .or_else(|| dst_ptr.as_ref().filter(|p| p.space == "gm"))
-                    .and_then(|p| contract.tensors.get(&p.buffer))
-                    .and_then(|t| t.tma_box_bytes_expr.as_deref())
-                    .map(kverify_ir::expr::parse_contract_expr)
-                    .transpose()?;
+                    .and_then(|p| contract.tensors.get(&p.buffer));
+                let box_bytes = match gm_tensor_spec {
+                    Some(t) => match &t.tma_descriptor {
+                        Some(td) => td.computed_box_bytes().ok().map(SymExpr::Const),
+                        None => t
+                            .tma_box_bytes_expr
+                            .as_deref()
+                            .map(kverify_ir::expr::parse_contract_expr)
+                            .transpose()?,
+                    },
+                    None => None,
+                };
                 let mut shared_mbar_consumers = 1usize;
                 let mut matched_later_expect = false;
                 if mnem.contains("mbarrier::complete_tx") && ops.len() >= 3 && ops[2].contains('[')
@@ -6395,10 +6555,38 @@ pub(crate) fn parse_ptx_with_witness(
                     }
                 };
                 let fenced_flag = if is_bulk { proxy_fenced } else { true };
+                let tmap_fenced_mode = if tensormap_fenced { 1 } else { 0 };
                 let is_reduce_bulk = mnem.starts_with("cp.reduce.async.bulk");
+                let tma_rank = parse_tma_tensor_rank(mnem);
+                let src_smem_meta = src_ptr
+                    .as_ref()
+                    .filter(|p| p.space == "smem")
+                    .map(|p| (p.buffer.clone(), p.byte_offset.clone()));
+                let dst_smem_meta = dst_ptr
+                    .as_ref()
+                    .filter(|p| p.space == "smem")
+                    .map(|p| (p.buffer.clone(), p.byte_offset.clone()));
                 if let Some(sp) = src_ptr {
                     if is_tensor_bulk && sp.space == "gm" {
+                        let coords = parse_tma_coords(&ops[1], &sst.use_map, contract, arch);
+                        let mut tma_uses = collect_uses(&pred_regs);
+                        for ce in &coords {
+                            append_sym_vars_to_uses(ce, &mut tma_uses);
+                        }
+                        if let Some((_, ref sm_off)) = dst_smem_meta {
+                            append_sym_vars_to_uses(sm_off, &mut tma_uses);
+                        }
+                        append_sym_vars_to_uses(&nbytes, &mut tma_uses);
                         op_counter += 1;
+                        tma_transfers.push(TmaTransferRecord {
+                            op_id: op_counter,
+                            tensor: sp.buffer.clone(),
+                            is_write: false,
+                            rank: tma_rank,
+                            coords,
+                            smem_buffer: dst_smem_meta.as_ref().map(|(b, _)| b.clone()),
+                            smem_offset: dst_smem_meta.as_ref().map(|(_, o)| o.clone()),
+                        });
                         bb_insts.push(CfgInst::LifecycleEvent {
                             op_id: op_counter,
                             kind: LifecycleKind::TmaTensorRead,
@@ -6407,11 +6595,14 @@ pub(crate) fn parse_ptx_with_witness(
                             target: sp.buffer,
                             slot_index: None,
                             byte_len: Some(nbytes.clone()),
-                            mode_id: if fenced_flag { 1 } else { 0 },
+                            mode_id: tmap_fenced_mode,
                             inst_guard: inst_guard.clone(),
-                            uses: collect_uses(&pred_regs),
+                            uses: tma_uses,
                         });
                     } else {
+                        let mut rd_uses = collect_uses(&pred_regs);
+                        append_sym_vars_to_uses(&sp.byte_offset, &mut rd_uses);
+                        append_sym_vars_to_uses(&nbytes, &mut rd_uses);
                         op_counter += 1;
                         bb_insts.push(CfgInst::MemAccess {
                             op_id: op_counter,
@@ -6428,15 +6619,33 @@ pub(crate) fn parse_ptx_with_witness(
                             dcci_covered: false,
                             proxy_fenced: fenced_flag,
                             value_expr: None,
-                            uses: collect_uses(&pred_regs),
+                            uses: rd_uses,
                             val_uses: Vec::new(),
                         });
                     }
                 }
                 if let Some(dp) = dst_ptr {
                     if is_tensor_bulk && dp.space == "gm" {
+                        let coords = parse_tma_coords(&ops[0], &sst.use_map, contract, arch);
+                        let mut tma_uses = collect_uses(&pred_regs);
+                        for ce in &coords {
+                            append_sym_vars_to_uses(ce, &mut tma_uses);
+                        }
+                        if let Some((_, ref sm_off)) = src_smem_meta {
+                            append_sym_vars_to_uses(sm_off, &mut tma_uses);
+                        }
+                        append_sym_vars_to_uses(&nbytes, &mut tma_uses);
                         if is_reduce_bulk {
                             op_counter += 1;
+                            tma_transfers.push(TmaTransferRecord {
+                                op_id: op_counter,
+                                tensor: dp.buffer.clone(),
+                                is_write: false,
+                                rank: tma_rank,
+                                coords: coords.clone(),
+                                smem_buffer: src_smem_meta.as_ref().map(|(b, _)| b.clone()),
+                                smem_offset: src_smem_meta.as_ref().map(|(_, o)| o.clone()),
+                            });
                             bb_insts.push(CfgInst::LifecycleEvent {
                                 op_id: op_counter,
                                 kind: LifecycleKind::TmaTensorRead,
@@ -6445,12 +6654,21 @@ pub(crate) fn parse_ptx_with_witness(
                                 target: dp.buffer.clone(),
                                 slot_index: None,
                                 byte_len: Some(nbytes.clone()),
-                                mode_id: if fenced_flag { 1 } else { 0 },
+                                mode_id: tmap_fenced_mode,
                                 inst_guard: inst_guard.clone(),
-                                uses: collect_uses(&pred_regs),
+                                uses: tma_uses.clone(),
                             });
                         }
                         op_counter += 1;
+                        tma_transfers.push(TmaTransferRecord {
+                            op_id: op_counter,
+                            tensor: dp.buffer.clone(),
+                            is_write: true,
+                            rank: tma_rank,
+                            coords,
+                            smem_buffer: src_smem_meta.as_ref().map(|(b, _)| b.clone()),
+                            smem_offset: src_smem_meta.as_ref().map(|(_, o)| o.clone()),
+                        });
                         bb_insts.push(CfgInst::LifecycleEvent {
                             op_id: op_counter,
                             kind: LifecycleKind::TmaTensorWrite,
@@ -6459,11 +6677,15 @@ pub(crate) fn parse_ptx_with_witness(
                             target: dp.buffer,
                             slot_index: None,
                             byte_len: Some(nbytes),
-                            mode_id: if fenced_flag { 1 } else { 0 },
+                            mode_id: tmap_fenced_mode,
                             inst_guard: inst_guard.clone(),
-                            uses: collect_uses(&pred_regs),
+                            uses: tma_uses,
                         });
                     } else {
+                        let is_smem_dst = dp.space == "smem";
+                        let mut wr_uses = collect_uses(&pred_regs);
+                        append_sym_vars_to_uses(&dp.byte_offset, &mut wr_uses);
+                        append_sym_vars_to_uses(&nbytes, &mut wr_uses);
                         op_counter += 1;
                         bb_insts.push(CfgInst::MemAccess {
                             op_id: op_counter,
@@ -6484,9 +6706,12 @@ pub(crate) fn parse_ptx_with_witness(
                             dcci_covered: false,
                             proxy_fenced: fenced_flag,
                             value_expr: None,
-                            uses: collect_uses(&pred_regs),
+                            uses: wr_uses,
                             val_uses: Vec::new(),
                         });
+                        if is_smem_dst && is_bulk {
+                            proxy_fenced = false;
+                        }
                     }
                 }
                 if mnem.contains("mbarrier::complete_tx")
@@ -7363,12 +7588,14 @@ pub(crate) fn parse_ptx_with_witness(
             scanned_inst_len += 1;
         }
         proxy_fence_out[bb] = proxy_fenced;
+        tensormap_fence_out[bb] = tensormap_fenced;
         cfg_blocks[bb].insts = bb_insts;
     }
 
     let mut prog = CfgProgram {
         name: kernel_name,
         frontend: "ptx".to_string(),
+        core_role: CoreRole::Single,
         entry: 0,
         blocks: cfg_blocks,
         units_used,
@@ -7376,6 +7603,8 @@ pub(crate) fn parse_ptx_with_witness(
         abi_bindings,
         launch_reqs,
         locations: loc_table,
+        sync_parities,
+        tma_transfers,
     };
     prog.recompute_cfg_edges();
     let witness = if strict_abi_errors.is_empty() {

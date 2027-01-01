@@ -32,11 +32,11 @@ fn val_equiv_rules() -> Vec<Rewrite<ValEquivLang, ()>> {
     ]
 }
 
-fn parse_const_f32_bits(lit: &str) -> Option<u32> {
+pub(crate) fn parse_const_f32_bits(lit: &str) -> Option<u32> {
     crate::verify_num::parse_const_f32(lit).map(f32::to_bits)
 }
 
-fn flatten_vec_pack<'a>(ve: &'a ValueExpr, out: &mut Vec<&'a ValueExpr>) {
+pub(crate) fn flatten_vec_pack<'a>(ve: &'a ValueExpr, out: &mut Vec<&'a ValueExpr>) {
     match ve {
         ValueExpr::Binary { op, lhs, rhs, .. } if op == "vec_pack" => {
             flatten_vec_pack(lhs, out);
@@ -324,24 +324,24 @@ fn subst_value_sym(ve: &ValueExpr, target: &str, repl: &SymExpr) -> ValueExpr {
     }
 }
 
-struct QfFpEquivBuilder<'a> {
+pub(crate) struct QfFpEquivBuilder<'a> {
     contract: &'a KernelContract,
     leaf_classes: &'a BTreeMap<(String, SymExpr), usize>,
     class_reps: &'a [(String, SymExpr)],
     fp_format: &'static str,
     allow_untagged_2byte: bool,
     leaf_indices: BTreeMap<(String, SymExpr), usize>,
-    leaves: Vec<(String, SymExpr)>,
-    source_formats: BTreeMap<String, String>,
-    scalar_params: BTreeSet<String>,
-    int_bool_bindings: Vec<(String, BoolExpr)>,
-    approx_decls: BTreeSet<String>,
+    pub(crate) leaves: Vec<(String, SymExpr)>,
+    pub(crate) source_formats: BTreeMap<String, String>,
+    pub(crate) scalar_params: BTreeSet<String>,
+    pub(crate) int_bool_bindings: Vec<(String, BoolExpr)>,
+    pub(crate) approx_decls: BTreeSet<String>,
     let_counter: usize,
-    defs: String,
+    pub(crate) defs: String,
 }
 
 impl<'a> QfFpEquivBuilder<'a> {
-    fn new(
+    pub(crate) fn new(
         contract: &'a KernelContract,
         leaf_classes: &'a BTreeMap<(String, SymExpr), usize>,
         class_reps: &'a [(String, SymExpr)],
@@ -459,7 +459,7 @@ impl<'a> QfFpEquivBuilder<'a> {
         ))
     }
 
-    fn lower_expr(&mut self, expr: &ValueExpr, depth: usize) -> Option<String> {
+    pub(crate) fn lower_expr(&mut self, expr: &ValueExpr, depth: usize) -> Option<String> {
         if depth > 32 {
             return None;
         }
@@ -1882,7 +1882,7 @@ fn nonneg_f64_bits_to_f32_rtn_bits(bits: u64) -> u32 {
     }
 }
 
-fn build_tolerance_violation_assertion_f32(
+pub(crate) fn build_tolerance_violation_assertion_f32(
     b_fp: &str,
     c_fp: &str,
     tol: kverify_core::contract::OutputToleranceSpec,
@@ -1918,7 +1918,7 @@ fn build_tolerance_violation_assertion_f32(
     format!("(assert (or {special_mismatch} (and {b_fin} {c_fin} {fin_exceed})))\n")
 }
 
-fn build_tolerance_violation_assertion_f64(
+pub(crate) fn build_tolerance_violation_assertion_f64(
     b_fp: &str,
     c_fp: &str,
     tol: kverify_core::contract::OutputToleranceSpec,

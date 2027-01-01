@@ -5,9 +5,12 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
-use kverify_core::contract::{bind_observed_launch_to_point_contract_json, Verdict};
+use kverify_core::contract::{
+    bind_observed_launch_to_point_contract_json, synthesize_candidate_contract_from_launches_json,
+    Verdict,
+};
 use kverify_core::report::format_critical_shapes_json;
-use kverify_prover::engine::{synthesize_only_file, verify_equivalence_files, verify_ir_file};
+use kverify_prover::engine::{synthesize_only_file, verify_equivalence_files, verify_ir_files};
 
 #[derive(Debug, Parser)]
 #[command(name = "kverify", version, disable_help_subcommand = true)]
@@ -20,6 +23,8 @@ struct Cli {
 enum Commands {
     Check {
         ir_path: PathBuf,
+        #[arg(long = "peer-ir")]
+        peer_ir_path: Option<PathBuf>,
         #[arg(long = "contract")]
         contract_path: PathBuf,
         #[arg(long = "arch")]
@@ -68,6 +73,12 @@ enum Commands {
         #[arg(long = "out-contract")]
         out_contract: Option<PathBuf>,
     },
+    #[command(name = "synthesize-contract")]
+    SynthesizeContract {
+        trace_path: PathBuf,
+        #[arg(long = "out-contract")]
+        out_contract: Option<PathBuf>,
+    },
 }
 
 fn run_cli() -> Result<i32, String> {
@@ -84,6 +95,7 @@ fn run_cli() -> Result<i32, String> {
     match cli.command {
         Commands::Check {
             ir_path,
+            peer_ir_path,
             contract_path,
             arch_spec,
             archs_dir,
@@ -91,8 +103,9 @@ fn run_cli() -> Result<i32, String> {
             out_shapes,
             dump_smt2,
         } => {
-            let rep = verify_ir_file(
+            let rep = verify_ir_files(
                 &ir_path,
+                peer_ir_path.as_deref(),
                 &contract_path,
                 &arch_spec,
                 archs_dir.as_deref(),
@@ -170,6 +183,30 @@ fn run_cli() -> Result<i32, String> {
             if let Some(cp) = out_contract {
                 fs::write(&cp, format!("{}\n", contract_json)).map_err(|e| {
                     format!("Failed writing point contract '{}': {}", cp.display(), e)
+                })?;
+            }
+            println!("{}", contract_json);
+            Ok(0)
+        }
+        Commands::SynthesizeContract {
+            trace_path,
+            out_contract,
+        } => {
+            let trace_str = fs::read_to_string(&trace_path).map_err(|e| {
+                format!(
+                    "Failed reading launch trace '{}': {}",
+                    trace_path.display(),
+                    e
+                )
+            })?;
+            let contract_json = synthesize_candidate_contract_from_launches_json(&trace_str)?;
+            if let Some(cp) = out_contract {
+                fs::write(&cp, format!("{}\n", contract_json)).map_err(|e| {
+                    format!(
+                        "Failed writing synthesized candidate contract '{}': {}",
+                        cp.display(),
+                        e
+                    )
                 })?;
             }
             println!("{}", contract_json);

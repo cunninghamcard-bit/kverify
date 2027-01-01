@@ -334,3 +334,29 @@ def bind_launch_trace_to_point_contract(
         return json.loads(proc.stdout)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def synthesize_candidate_contract(
+    trace: Mapping[str, Any] | str,
+    *,
+    kverify_bin: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    binary = str(kverify_bin) if kverify_bin is not None else (shutil.which("kverify") or "kverify")
+    payload = trace if isinstance(trace, str) else json.dumps(trace, indent=2)
+    with tempfile.NamedTemporaryFile("w", suffix=".trace.json", delete=False, encoding="utf-8") as tf:
+        tf.write(payload)
+        tmp_path = Path(tf.name)
+    try:
+        proc = subprocess.run(
+            [binary, "synthesize-contract", str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                proc.stderr.strip() or f"kverify synthesize-contract exited with {proc.returncode}"
+            )
+        return json.loads(proc.stdout)
+    finally:
+        tmp_path.unlink(missing_ok=True)

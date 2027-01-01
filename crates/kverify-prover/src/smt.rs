@@ -319,6 +319,20 @@ impl Z3Process {
         })
     }
 
+    pub fn snapshot(&self) -> (usize, usize, usize) {
+        (
+            self.cert_entries.len(),
+            self.obligation_count,
+            self.failed_static,
+        )
+    }
+
+    pub fn restore(&mut self, snap: (usize, usize, usize)) {
+        self.cert_entries.truncate(snap.0);
+        self.obligation_count = snap.1;
+        self.failed_static = snap.2;
+    }
+
     pub fn probe(
         &mut self,
         query: impl FnOnce(&mut Self) -> Result<SatOutcome, String>,

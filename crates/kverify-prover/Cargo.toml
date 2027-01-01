@@ -11,5 +11,7 @@ kverify-core = { path = "../kverify-core" }
 kverify-frontends = { path = "../kverify-frontends" }
 kverify-ir = { path = "../kverify-ir" }
 kverify-middle = { path = "../kverify-middle" }
+num-bigint = { workspace = true }
+num-integer = { workspace = true }
 petgraph = { workspace = true }
 z3 = { workspace = true }

@@ -37,3 +37,10 @@ capacity_unit = "per_arrival"
 arrival_multiplier = 1
 max_capacity = 1
 max_id = 15
+
+[approx_f32_rel_ppb]
+rsqrt = 128
+rcp = 128
+ex2 = 256
+lg2 = 256
+div = 256

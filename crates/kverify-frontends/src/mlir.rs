@@ -4,8 +4,8 @@ use kverify_core::arch::HardwareSpec;
 use kverify_core::contract::{AbiBindingMode, AbiIntType, KernelContract};
 use kverify_core::report::{AbiParamBinding, IrSiteRecord, SourceLocation};
 use kverify_ir::cfg::{
-    BasicBlock, BlockId, CfgInst, CfgProgram, IrLocationTable, LaunchRequirements, MemKind,
-    PhiNode, PtrInfo, StructuredLoopHint, SyncKind, Terminator,
+    BasicBlock, BlockId, CfgInst, CfgProgram, CoreRole, IrLocationTable, LaunchRequirements,
+    MemKind, PhiNode, PtrInfo, StructuredLoopHint, SyncKind, Terminator,
 };
 use kverify_ir::expr::{parse_contract_expr, BoolExpr, CmpOp, ReduceTopology, SymExpr, ValueExpr};
 
@@ -306,10 +306,30 @@ struct MlirCfgBuilder<'a> {
     abi_bindings: Vec<AbiParamBinding>,
     dcci_active: bool,
     is_part_of_mix: bool,
+    core_role: CoreRole,
     op_counter: usize,
     loc_table: IrLocationTable,
     stamped_counts: Vec<usize>,
     active_site: Option<IrSiteRecord>,
+}
+
+fn detect_mlir_core_role(attr_text: &str, kernel_name: &str, is_part_of_mix: bool) -> CoreRole {
+    if !is_part_of_mix {
+        return CoreRole::Single;
+    }
+    if attr_text.contains("func_core_type<AIC>")
+        || attr_text.contains("\"AIC\"")
+        || kernel_name.ends_with("_mix_aic")
+    {
+        CoreRole::MixAic
+    } else if attr_text.contains("func_core_type<AIV>")
+        || attr_text.contains("\"AIV\"")
+        || kernel_name.ends_with("_mix_aiv")
+    {
+        CoreRole::MixAiv
+    } else {
+        CoreRole::Single
+    }
 }
 
 impl<'a> MlirCfgBuilder<'a> {
@@ -344,6 +364,7 @@ impl<'a> MlirCfgBuilder<'a> {
             abi_bindings: Vec::new(),
             dcci_active: false,
             is_part_of_mix: false,
+            core_role: CoreRole::Single,
             op_counter: 0,
             loc_table: IrLocationTable::empty(),
             stamped_counts: vec![0],
@@ -652,6 +673,14 @@ impl<'a> MlirCfgBuilder<'a> {
                     binding_source: "hacc_attr".to_string(),
                 });
                 if ty.contains("memref<") {
+                    let hacc_len = if abi_kind == "workspace" {
+                        match self.contract.workspace_bytes_per_block_expr.as_deref() {
+                            Some(ws_e) => parse_contract_expr(ws_e)?,
+                            None => SymExpr::Const(64),
+                        }
+                    } else {
+                        SymExpr::Const(64)
+                    };
                     self.mem_env.insert(
                         ssa.clone(),
                         MemRefDesc {
@@ -659,7 +688,7 @@ impl<'a> MlirCfgBuilder<'a> {
                             buffer: format!("__hacc_{}", abi_kind),
                             base_byte_offset: SymExpr::Const(0),
                             byte_offset: SymExpr::Const(0),
-                            byte_len: SymExpr::Const(64),
+                            byte_len: hacc_len,
                             elem_bytes: 1,
                             elem_dtype: "i8".to_string(),
                             row_count: None,
@@ -1554,6 +1583,7 @@ impl<'a> MlirCfgBuilder<'a> {
         let mut prog = CfgProgram {
             name: self.kernel_name,
             frontend: "hivm_mlir".to_string(),
+            core_role: self.core_role,
             entry: 0,
             blocks: {
                 let last_id = self.cur_bb;
@@ -1565,6 +1595,8 @@ impl<'a> MlirCfgBuilder<'a> {
             abi_bindings: self.abi_bindings,
             launch_reqs: LaunchRequirements::empty(),
             locations: self.loc_table,
+            sync_parities: BTreeMap::new(),
+            tma_transfers: Vec::new(),
         };
         prog.recompute_cfg_edges();
         prog
@@ -1981,6 +2013,7 @@ fn lower_generic_op_inner(
                 b.kernel_name = sn;
             }
             b.is_part_of_mix = meta.contains("part_of_mix");
+            b.core_role = detect_mlir_core_role(&meta, &b.kernel_name, b.is_part_of_mix);
             if let Some(reg) = op.regions.first() {
                 b.bind_func_arguments(&reg.args)?;
                 for child in &reg.ops {
@@ -2633,6 +2666,13 @@ fn lower_generic_op_inner(
                 && flag_v <= b.arch.max_crosscore_flag_id
                 && !b.arch.reserved_crosscore_flags.contains(&flag_v);
             let is_sig = op.name == "hivm.hir.sync_block_set";
+            if b.is_part_of_mix && b.core_role == CoreRole::Single {
+                b.core_role = if mode_v == 0 {
+                    CoreRole::MixAic
+                } else {
+                    CoreRole::MixAiv
+                };
+            }
             let ev_kind = if b.is_part_of_mix && legal_mix_flag {
                 if is_sig {
                     SyncKind::UnresolvedPeerSignal
@@ -3677,6 +3717,7 @@ pub fn parse_mlir_to_cfg(
         if let Some((fname, fargs)) = extract_pretty_func_header(ln) {
             b.kernel_name = fname;
             b.is_part_of_mix = ln.contains("hivm.part_of_mix");
+            b.core_role = detect_mlir_core_role(ln, &b.kernel_name, b.is_part_of_mix);
             b.bind_func_arguments(&fargs)?;
             in_func = true;
             continue;
@@ -6422,6 +6463,13 @@ pub fn parse_mlir_to_cfg(
                     let legal_mix_flag = flag_v >= 0
                         && flag_v <= b.arch.max_crosscore_flag_id
                         && !b.arch.reserved_crosscore_flags.contains(&flag_v);
+                    if b.is_part_of_mix && b.core_role == CoreRole::Single {
+                        b.core_role = if mode_v == 0 {
+                            CoreRole::MixAic
+                        } else {
+                            CoreRole::MixAiv
+                        };
+                    }
                     let ev_kind = if b.is_part_of_mix && legal_mix_flag {
                         if is_sig {
                             SyncKind::UnresolvedPeerSignal

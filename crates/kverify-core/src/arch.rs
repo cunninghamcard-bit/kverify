@@ -100,6 +100,45 @@ pub struct CoherenceRule {
     pub required_primitive: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TensorMapHardwareSpec {
+    pub max_rank: usize,
+    pub max_box_dim: i64,
+    pub max_elem_stride: i64,
+    pub global_align_bytes: i64,
+    pub box_align_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproxF32RelPpbSpec {
+    pub rsqrt: i64,
+    pub rcp: i64,
+    pub ex2: i64,
+    pub lg2: i64,
+    pub div: i64,
+}
+
+impl ApproxF32RelPpbSpec {
+    pub fn rel_ppb_for_op(&self, op: &str) -> Option<i64> {
+        let low = op.to_ascii_lowercase();
+        if low.starts_with("rsqrt_approx") {
+            Some(self.rsqrt)
+        } else if low.starts_with("rcp_approx") {
+            Some(self.rcp)
+        } else if low.starts_with("ex2_approx") {
+            Some(self.ex2)
+        } else if low.starts_with("lg2_approx") {
+            Some(self.lg2)
+        } else if low.starts_with("div_approx") || low.starts_with("div_full") {
+            Some(self.div)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareSpec {
     pub arch_id: String,
@@ -125,6 +164,8 @@ pub struct HardwareSpec {
     pub sram_pools: BTreeMap<String, SramPoolSpec>,
     pub semaphores: BTreeMap<String, SemaphoreSpec>,
     pub coherence_rules: Vec<CoherenceRule>,
+    pub tensor_map: Option<TensorMapHardwareSpec>,
+    pub approx_f32_rel_ppb: Option<ApproxF32RelPpbSpec>,
 }
 
 impl HardwareSpec {
@@ -182,9 +223,11 @@ struct RawHardwareSpec {
     max_crosscore_flag_id: i64,
     max_repeat_times: i64,
     max_cluster_ctas: i64,
-    sram: BTreeMap<String, RawSramPool>,
-    semaphores: BTreeMap<String, RawSemaphore>,
-    coherence_rules: Vec<CoherenceRule>,
+    pub sram: BTreeMap<String, RawSramPool>,
+    pub semaphores: BTreeMap<String, RawSemaphore>,
+    pub coherence_rules: Vec<CoherenceRule>,
+    pub tensor_map: Option<TensorMapHardwareSpec>,
+    pub approx_f32_rel_ppb: Option<ApproxF32RelPpbSpec>,
 }
 
 pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, String> {
@@ -395,6 +438,28 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
         }
     }
     let coherence_rules = raw.coherence_rules;
+    if let Some(ref tm) = raw.tensor_map {
+        if tm.max_rank == 0
+            || tm.max_box_dim < 1
+            || tm.max_elem_stride < 1
+            || tm.global_align_bytes < 1
+            || tm.box_align_bytes < 1
+        {
+            return Err(
+                ArchSpecError::Validation(format!("Invalid tensor_map bounds in {}", ctx))
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref ap) = raw.approx_f32_rel_ppb {
+        if ap.rsqrt < 1 || ap.rcp < 1 || ap.ex2 < 1 || ap.lg2 < 1 || ap.div < 1 {
+            return Err(ArchSpecError::Validation(format!(
+                "Invalid approx_f32_rel_ppb bounds in {}",
+                ctx
+            ))
+            .to_string());
+        }
+    }
 
     Ok(HardwareSpec {
         arch_id: raw.arch_id,
@@ -420,6 +485,8 @@ pub fn parse_hardware_spec_str(text: &str, ctx: &str) -> Result<HardwareSpec, St
         sram_pools,
         semaphores,
         coherence_rules,
+        tensor_map: raw.tensor_map,
+        approx_f32_rel_ppb: raw.approx_f32_rel_ppb,
     })
 }
 
